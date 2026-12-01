@@ -86,6 +86,14 @@ class ServerKeyTests(unittest.TestCase):
         d = self.http.get('/api/client_config').get_json()
         self.assertEqual((d['vworldKey'], d['vworldConfigured']), ('', False))
 
+    def test_pasted_key_is_cleaned_of_spaces_and_quotes(self):
+        f = appmod._clean_env_key
+        self.assertEqual(f('  ABC-123 \r\n'), 'ABC-123')            # 앞뒤 공백·줄바꿈(실제로 로컬 .env 에서 발생)
+        self.assertEqual(f('"ABC-123"'), 'ABC-123')                  # 따옴표로 감싼 값
+        self.assertEqual(f(" 'ABC-123' "), 'ABC-123')
+        self.assertEqual(f('AB C'), 'AB C')                          # 값 안쪽은 건드리지 않는다
+        self.assertEqual((f(''), f(None)), ('', ''))
+
     def test_server_key_comes_only_from_the_environment(self):
         src = read('app.py')
         self.assertIn("os.environ.get('VWORLD_API_KEY', '')", src)
