@@ -1,6 +1,6 @@
 import requests
 
-key = "D3C0A259-B45A-3CE6-841D-62EFB103D3CB"
+key = __import__('os').environ.get('VWORLD_API_KEY', '')
 domain = "http://127.0.0.1"
 
 def test_layer(layer, filter_param=None):

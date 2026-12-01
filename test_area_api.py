@@ -1,6 +1,6 @@
 import requests
 
-key = "D3C0A259-B45A-3CE6-841D-62EFB103D3CB"
+key = __import__('os').environ.get('VWORLD_API_KEY', '')
 pnu = "4784033042100150002"  # 수륜리 15-2 (Area should be 3838, Jimok 답)
 
 endpoints = [

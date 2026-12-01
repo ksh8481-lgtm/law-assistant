@@ -1,7 +1,7 @@
 import requests
 import urllib.parse
 
-key = "D3C0A259-B45A-3CE6-841D-62EFB103D3CB"
+key = __import__('os').environ.get('VWORLD_API_KEY', '')
 pnu = "1168010100108250001"
 
 # Try Data.go.kr standard endpoint structure but on vworld domain

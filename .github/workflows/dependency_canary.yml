@@ -61,6 +61,7 @@ jobs:
           python test_law_review_page.py
           python test_project_docs.py
           python test_parcel_map.py
+          python test_vworld_key.py
           python test_law_budget.py
           python test_qa_retrieval.py
           python test_pdf_digest.py

@@ -343,6 +343,29 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // 브이월드 키는 코드에 두지 않고 서버(/api/client_config)에서 받는다(2026-12-02: 코드에 박힌 개발키가 만료돼 필지 검증이 조용히 망가졌다).
+    let vworldKeyPromise = null;
+    function getVworldKey() {
+        if (!vworldKeyPromise) {
+            vworldKeyPromise = fetch('/api/client_config', { cache: 'no-store' })
+                .then(r => r.json())
+                .then(d => (d && d.vworldKey) || '')
+                .catch(() => '')
+                .then(k => { if (!k) vworldKeyPromise = null; return k; });   // 실패하면 다음 검증 때 다시 받아 본다
+        }
+        return vworldKeyPromise;
+    }
+
+    // 브이월드가 키·도메인·호출 한도 문제로 거절한 응답인지 보고, 사용자가 알아볼 문장으로 바꾼다. 해당 없으면 ''.
+    const VWORLD_KEY_PROBLEM = /KEY|DOMAIN|LIMIT|AUTH/i;
+    function vworldKeyProblem(code) {
+        const c = String(code || '').replace(/[^A-Za-z_]/g, '').toUpperCase();
+        if (!c || !VWORLD_KEY_PROBLEM.test(c)) return '';
+        if (c === 'EXPIRE_KEY') return '브이월드 인증키가 만료되었습니다. 관리자에게 알려 주세요(운영안내 16장: 새 키 발급 후 VWORLD_API_KEY 교체).';
+        if (c.indexOf('LIMIT') >= 0) return '브이월드 호출 한도를 넘었습니다. 잠시 뒤 다시 시도해 주세요.';
+        return '브이월드 인증키 또는 등록 도메인에 문제가 있어 조회하지 못했습니다(오류 코드 ' + c + '). 관리자에게 알려 주세요.';
+    }
+
     async function verifyRow(row) {
         const statusBadge = row.querySelector('.status-badge');
         if (statusBadge) {
@@ -390,13 +413,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
-            const VWORLD_KEY = atob("RDNDMEEyNTktQjQ1QS0zQ0U2LTg0MUQtNjJFRkIxMDNEM0NC");
+            const VWORLD_KEY = await getVworldKey();
+            if (!VWORLD_KEY) throw new Error('서버에 브이월드 키(VWORLD_API_KEY)가 설정되지 않았습니다. 관리자에게 알려 주세요.');
             let pnu = '';
             
             if (isExcel) {
                 const full_address = reqData.address.trim();
-                const url_search = `https://api.vworld.kr/req/search?service=search&request=search&version=2.0&size=10&page=1&query=${encodeURIComponent(full_address)}&type=address&category=parcel&key=${VWORLD_KEY}&domain=http://127.0.0.1`;
+                const url_search = `https://api.vworld.kr/req/search?service=search&request=search&version=2.0&size=10&page=1&query=${encodeURIComponent(full_address)}&type=address&category=parcel&key=${VWORLD_KEY}&domain=${encodeURIComponent(location.hostname)}`;
                 const res_search = await fetchJSONP(url_search);
+                const searchProblem = res_search?.response?.status === 'ERROR' ? vworldKeyProblem(res_search.response.error?.code) : '';
+                if (searchProblem) throw new Error(searchProblem);
                 const items = res_search?.response?.result?.items || [];
                 
                 if (items.length === 0) {
@@ -442,15 +468,18 @@ document.addEventListener('DOMContentLoaded', () => {
             let jimok = reqData.san === '1' ? '대' : '임야';
             let apiDomainError = false;
             try {
-                const url_char = `https://api.vworld.kr/ned/data/getLandCharacteristics?key=${VWORLD_KEY}&domain=http://127.0.0.1&pnu=${pnu}&numOfRows=50&pageNo=1`;
+                const url_char = `https://api.vworld.kr/ned/data/getLandCharacteristics?key=${VWORLD_KEY}&domain=${encodeURIComponent(location.hostname)}&pnu=${pnu}&numOfRows=50&pageNo=1`;
                 const res_char = await fetchJSONP(url_char);
+                const charProblem = vworldKeyProblem(res_char?.landCharacteristicss?.resultCode);
+                if (charProblem) { const ke = new Error(charProblem); ke.keyProblem = true; throw ke; }   // 지목을 추측값으로 채운 채 '검증 완료'로 넘어가지 않는다
                 const fields = res_char?.landCharacteristicss?.field || [];
                 if (fields.length > 0) {
                     apiArea = fields[0].lndpclAr || '';
                     const jimok_code = fields[0].lndcgrCodeNm || '';
                     if (jimok_code) jimok = jimok_code;
                 }
-            } catch (e) { 
+            } catch (e) {
+                if (e && e.keyProblem) throw e;          // 키 문제는 아래 바깥 catch 가 '검증 실패'와 원인으로 보여 준다
                 console.error("토지특성정보 오류", e);
                 apiDomainError = true;
             }
@@ -465,17 +494,20 @@ document.addEventListener('DOMContentLoaded', () => {
             
             let zoning_list = [];
             try {
-                const url_zoning = `https://api.vworld.kr/ned/data/getLandUseAttr?key=${VWORLD_KEY}&domain=http://127.0.0.1&pnu=${pnu}&numOfRows=50&pageNo=1`;
+                const url_zoning = `https://api.vworld.kr/ned/data/getLandUseAttr?key=${VWORLD_KEY}&domain=${encodeURIComponent(location.hostname)}&pnu=${pnu}&numOfRows=50&pageNo=1`;
                 const res_zoning = await fetchJSONP(url_zoning);
+                const zoningProblem = vworldKeyProblem(res_zoning?.landUses?.resultCode);
+                if (zoningProblem) { const ke = new Error(zoningProblem); ke.keyProblem = true; throw ke; }
                 const fields = res_zoning?.landUses?.field || [];
                 for (const field of fields) {
                     if (field.prposAreaDstrcCodeNm) {
                         zoning_list.push(field.prposAreaDstrcCodeNm);
                     }
                 }
-            } catch (e) { 
+            } catch (e) {
+                if (e && e.keyProblem) throw e;
                 apiDomainError = true;
-                zoning_list.push("VWorld API 도메인 인증 오류 (국토부 사이트에 클라우드타입 주소를 추가해야 합니다)"); 
+                zoning_list.push("VWorld API 도메인 인증 오류 (국토부 사이트에 클라우드타입 주소를 추가해야 합니다)");
             }
             
             row.dataset.verified = 'true';

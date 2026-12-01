@@ -10,7 +10,19 @@
     'use strict';
     var $ = function (id) { return document.getElementById(id); };
     var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
-    var KEY = atob('RDNDMEEyNTktQjQ1QS0zQ0U2LTg0MUQtNjJFRkIxMDNEM0NC');
+    // 브이월드 키는 코드에 두지 않고 서버(/api/client_config, 환경변수 VWORLD_API_KEY)에서 받는다.
+    var KEY = '', keyPromise = null;
+    function ensureKey() {
+        if (KEY) return Promise.resolve(KEY);
+        if (!keyPromise) {
+            keyPromise = fetch('/api/client_config', { cache: 'no-store' })
+                .then(function (r) { return r.json(); })
+                .then(function (d) { KEY = (d && d.vworldKey) || ''; return KEY; })
+                .catch(function () { return ''; })
+                .then(function (k) { if (!k) keyPromise = null; return k; });     // 실패하면 다음에 다시 받아 본다
+        }
+        return keyPromise;
+    }
     var MAX_PNUS = 80;
 
     // 지목 묶음 -> 색(테두리), 이름
@@ -68,6 +80,14 @@
         var wmts = function (layer, ext) { return L.tileLayer('https://api.vworld.kr/req/wmts/1.0.0/' + KEY + '/' + layer + '/{z}/{y}/{x}.' + ext, { maxZoom: 19, maxNativeZoom: 18, attribution: '© VWorld(국토교통부)' }); };
         baseLayers.map = wmts('Base', 'png');
         baseLayers.sat = L.layerGroup([wmts('Satellite', 'jpeg'), wmts('Hybrid', 'png')]);
+        // 배경 지도 타일이 안 불러와지면(인증키 만료·도메인 제한·키 미설정) 이유를 알려 준다. 타일은 수십 장이라 한 번만 알린다.
+        var tileWarned = false;
+        var onTileError = function () {
+            if (tileWarned) return;
+            tileWarned = true;
+            note('배경 지도를 불러오지 못했습니다. 브이월드 인증키가 만료됐거나 등록한 도메인과 다를 수 있습니다(관리자: 운영안내 16장 확인). 필지 경계는 계속 표시됩니다.', 'warn');
+        };
+        baseLayers.map.on('tileerror', onTileError);
         baseLayers.map.addTo(map);
         cadastral = L.tileLayer.wms('https://api.vworld.kr/req/wms', {
             layers: 'lp_pa_cbnd_bubun,lp_pa_cbnd_bonbun', styles: 'lp_pa_cbnd_bubun,lp_pa_cbnd_bonbun', format: 'image/png', transparent: true, version: '1.3.0',
@@ -203,6 +223,7 @@
                 return;
             }
             panel.style.display = 'block';
+            if (!(await ensureKey())) { note('서버에 브이월드 키(VWORLD_API_KEY)가 설정되지 않아 지도를 표시할 수 없습니다. 관리자에게 알려 주세요.', 'error'); return; }
             if (!ensureMap()) return;
             map.invalidateSize();
             var byPnu = {};

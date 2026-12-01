@@ -43,8 +43,9 @@ JOBS.cleanup_stale()
 # API keys from environment variables
 GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
 
-_V = "RDNDMEEyNTktQjQ1QS0zQ0U2LTg0MUQtNjJFRkIxMDNEM0NC"
-VWORLD_KEY = os.environ.get('VWORLD_API_KEY', '') or base64.b64decode(_V).decode('utf-8')
+# 브이월드 키는 코드·저장소에 두지 않는다(2026-12-02: 코드에 박힌 개발키가 만료돼 필지 조회가 12일간 막혔고,
+# 키가 깃허브 기록에 남아 있었다). 환경변수 VWORLD_API_KEY(Cloudtype·로컬 .env)에서만 읽는다.
+VWORLD_KEY = os.environ.get('VWORLD_API_KEY', '').strip()
 # VWorld API 키는 발급 시 등록한 도메인으로만 호출이 허용된다. 예전 코드는 모든 VWorld
 # 호출에 domain=http://127.0.0.1 을 하드코딩했는데, 실제 등록된 도메인은 배포 주소라서
 # ned/data(토지특성정보·지역지구)와 req/data(시군구/읍면동/리 목록) 호출이 전부
@@ -241,9 +242,19 @@ SIDO_DATA = [
 def get_sido():
     return jsonify({"success": True, "data": SIDO_DATA})
 
+@app.route('/api/client_config', methods=['GET'])
+def client_config():
+    """브라우저가 브이월드(지도 타일·주소 검색·토지정보)를 직접 부를 때 쓰는 키를 서버 환경변수에서 내려준다.
+    예전에는 이 키가 script.js·parcel_map.js 에 박혀 있어 저장소에 남았다. 브라우저가 쓰는 키라 방문자에게는 보이지만
+    (브이월드가 그렇게 설계돼 있다) 발급 때 등록한 도메인에서만 동작하므로, 보호는 브이월드의 도메인 제한이 맡는다."""
+    resp = jsonify({"vworldKey": VWORLD_KEY, "vworldConfigured": bool(VWORLD_KEY)})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 @app.route('/api/regions/<layer>', methods=['GET'])
 def get_regions(layer):
-    vworld_key = request.args.get('vworldKey')
+    vworld_key = VWORLD_KEY                      # 클라이언트가 넘긴 키는 쓰지 않는다(서버 키만)
     parent_code = request.args.get('parentCode')
     
     layer_map = {

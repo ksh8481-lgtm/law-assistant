@@ -1,7 +1,7 @@
 import requests
 import time
 
-key = "D3C0A259-B45A-3CE6-841D-62EFB103D3CB"
+key = __import__('os').environ.get('VWORLD_API_KEY', '')
 
 def test_search(query, category):
     start = time.time()

@@ -14,7 +14,7 @@ if idx_start == -1 or idx_end < len(end_str):
     sys.exit(1)
 
 new_try_block = r'''        try {
-            const VWORLD_KEY = atob("RDNDMEEyNTktQjQ1QS0zQ0U2LTg0MUQtNjJFRkIxMDNEM0NC");
+            const VWORLD_KEY = "";
             let pnu = '';
             
             if (isExcel) {
