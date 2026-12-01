@@ -367,10 +367,12 @@
 
         <!-- 진행 상태 창 -->
         <div id="progress-section" class="hidden">
-            <div class="progress-title">⚡ AI 듀얼 엔진(Flash + Pro) 및 KCSC MCP 검토 진행 중...</div>
-            <div class="progress-step" id="step-1" class="active">① [Gemini Flash] 업로드된 설계보고서, 내역서, 도면 텍스트 및 수량 파싱 완료</div>
-            <div class="progress-step" id="step-2">② [KCSC MCP & 법제처 RAG] 공종별 국가건설기준(KDS/KCS) 실시간 대조 중...</div>
-            <div class="progress-step" id="step-3">③ [Gemini Pro] 🔴위반사항, 🟡불일치 의심, 🟢적정 반영 4단계 판정 보고서 작성 중...</div>
+            <div class="progress-title">⚡ 설계도서 검토 진행 중...</div>
+            <div class="progress-step" id="step-1" class="active">① 업로드한 문서를 읽고, 내역서·물량산출서는 프로그램이 검산·대조합니다</div>
+            <div class="progress-step" id="step-2">② 공종별 국가건설기준(KDS/KCS)과 부처 지침을 찾습니다</div>
+            <div class="progress-step" id="step-3">③ AI가 🔴위반사항·🟡불일치 의심·🟢적정 반영 4단계 판정 보고서를 쓰고, 법 조항 인용을 확인합니다</div>
+            <div class="progress-step" id="stage-now" style="display:none; margin-top:0.8rem; color:#fde68a; font-weight:600;"></div>
+            <div class="progress-step" id="stage-time" style="display:none; font-size:0.85rem; color:#94a3b8;"></div>
         </div>
     </div>
     <script src="/static/design_review.js"></script>

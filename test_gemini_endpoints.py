@@ -223,7 +223,9 @@ class EndpointContractTests(unittest.TestCase):
         appmod.run_design_review("dr-fail", "시험 공사", "civil", ["kcsc"], "", {})
         job = appmod.JOBS["dr-fail"]
         self.assertEqual(job["status"], "completed")
-        self.assertIn("오류가 발생했습니다", job["result"])
+        self.assertIn("🔴 [오류]", job["result"])
+        # 예전에는 모호한 "오류가 발생했습니다"만 나왔다. 이제는 원인을 구분한 안내(여기서는 호출 한도 초과)가 나온다(2026-12-02).
+        self.assertIn("1~2분 뒤 다시 시도", job["result"])
 
 
 if __name__ == "__main__":

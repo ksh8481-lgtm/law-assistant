@@ -15,6 +15,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 MAX_FILE_BYTES = 25 * 1024 * 1024          # 파일 하나 25MB
+MAX_XML_BYTES = 60 * 1024 * 1024             # 엑셀 안의 XML 하나를 풀었을 때 최대 크기(압축 폭탄 방지 - 운영 서버 메모리는 512MB)
 MAX_SHEET_ROWS = 260                        # 시트 하나에서 읽는 줄 수(내역서는 수천 줄이 될 수 있어 앞부분 + 집계 시트 위주)
 MAX_CELL_CHARS = 120
 # 시트 이름에 이 말이 있으면 먼저 읽는다(길어서 잘릴 때 총괄·집계가 남도록)
@@ -51,9 +52,34 @@ def _num(v):
 
 
 # ---------------------------------------------------------------- xlsx
+class LimitedStream:
+    """압축된 XML 을 풀면서 읽은 바이트 수를 세고, 한도를 넘으면 UnsupportedDoc 을 낸다(iterparse·fromstring 용)."""
+
+    def __init__(self, f, limit=None):
+        self.f, self.left = f, (MAX_XML_BYTES if limit is None else limit)          # 호출할 때의 값을 쓴다(시험·조정이 반영되게)
+
+    def read(self, n=-1):
+        data = self.f.read(n)
+        self.left -= len(data)
+        if self.left < 0:
+            raise UnsupportedDoc('엑셀 안의 시트 데이터가 너무 커서(압축을 풀면 %dMB 초과) 읽지 못했습니다. 시트를 나누거나 불필요한 서식을 지운 파일로 올려 주세요.' % (MAX_XML_BYTES // (1024 * 1024)))
+        return data
+
+
+def read_member(z, name, limit=None):
+    """zip 안의 파일을 한도 안에서만 읽는다. 선언된 크기와 실제로 푼 크기를 모두 확인한다."""
+    limit = MAX_XML_BYTES if limit is None else limit
+    info = z.getinfo(name)
+    if info.file_size > limit:
+        raise UnsupportedDoc('엑셀 안의 시트 데이터가 너무 커서(압축을 풀면 %dMB 초과) 읽지 못했습니다. 시트를 나누거나 불필요한 서식을 지운 파일로 올려 주세요.' % (limit // (1024 * 1024)))
+    with z.open(name) as f:
+        data = LimitedStream(f, limit).read(limit + 1)
+    return data
+
+
 def _shared_strings(z):
     try:
-        root = ET.fromstring(z.read('xl/sharedStrings.xml'))
+        root = ET.fromstring(read_member(z, 'xl/sharedStrings.xml'))
     except KeyError:
         return []
     out = []
@@ -103,7 +129,7 @@ def xlsx_text(path, max_rows=MAX_SHEET_ROWS):
         sheets.sort(key=rank)                                                                  # 안정 정렬: 같은 등급은 원래 순서
         parts = []
         for name, spath in sheets:
-            root = ET.fromstring(z.read(spath))
+            root = ET.fromstring(read_member(z, spath))
             rows = []
             for row in root.iter(NS_MAIN + 'row'):
                 cells = []

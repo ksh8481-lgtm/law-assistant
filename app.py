@@ -29,6 +29,7 @@ import pq_extract
 import award_engine
 import award_reverse
 from doc_extract import extract_text_from_file
+import estimate_check
 
 app = Flask(__name__)
 CORS(app)
@@ -1558,6 +1559,14 @@ def parse_law_review_json(text):
     return None
 
 
+def _dr_stage(job_id, text):
+    """진행 중인 설계도서 검토 작업의 현재 단계를 화면에 알린다(작업 저장소가 실패해도 검토는 계속한다)."""
+    try:
+        JOBS[job_id] = {"status": "processing", "stage": text}
+    except Exception as e:
+        print("설계도서 검토 단계 기록 실패:", type(e).__name__, e)
+
+
 def _lr_stage(job_id, text):
     """진행 중인 법규 검토 작업의 현재 단계를 화면에 알린다(작업 저장소가 실패해도 분석은 계속한다)."""
     try:
@@ -2359,11 +2368,14 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         filenames_by_category = {cat: [] for cat in DESIGN_DOC_LABELS}
         extracted_text_combined = ""
         uploaded_genai_files = []
+        estimate_inputs, quantity_inputs = [], []          # 코드 대조용 엑셀(내역서·물량산출서) - 대조가 끝날 때까지 임시 파일을 지우지 않는다
 
-        for file_key, file_info in saved_files.items():
+        total_files = len(saved_files)
+        for n, (file_key, file_info) in enumerate(saved_files.items(), 1):
             path = file_info['path']
             fname = file_info['name']
             category = file_info.get('category', 'file_report')
+            _dr_stage(job_id, f"업로드한 문서를 읽는 중입니다 ({n}/{total_files}) - {fname}")
             if os.path.exists(path):
                 try:
                     gfile = upload_file_for_gemini(path, display_name=fname)
@@ -2376,11 +2388,33 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
 
-                try:
-                    os.remove(path)
-                except:
-                    pass
+                if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xls')):
+                    estimate_inputs.append({'path': path, 'name': fname})
+                elif category == 'file_quantity' and fname.lower().endswith(('.xlsx', '.xls')):
+                    quantity_inputs.append({'path': path, 'name': fname})
+                else:
+                    try:
+                        os.remove(path)
+                    except Exception:
+                        pass
 
+        # 내역서·물량산출서를 코드로 검산·대조한다(수량·금액은 AI가 아니라 프로그램이 계산). 실패해도 검토 전체는 계속한다.
+        code_check = {'markdown': '', 'notes': []}
+        if estimate_inputs or quantity_inputs:
+            _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
+            try:
+                code_check = estimate_check.analyze(estimate_inputs, quantity_inputs)
+            except Exception as e:
+                print(f"[Design Review] 코드 대조 실패: {type(e).__name__}: {e}")
+                code_check = {'markdown': '- ⚠️ 내역서·물량산출서 코드 대조 중 오류가 나 건너뛰었습니다. AI 검토 결과만 제공합니다.', 'notes': []}
+            finally:
+                for it in estimate_inputs + quantity_inputs:
+                    try:
+                        os.remove(it['path'])
+                    except Exception:
+                        pass
+
+        _dr_stage(job_id, "국가건설기준(KDS/KCS)과 부처 지침을 찾는 중입니다")
         kcsc_context = ""
         if kcsc_engine:
             kcsc_context = kcsc_engine.build_kcsc_context_for_llm(project_name, project_domain, review_modes, extracted_text_combined)
@@ -2454,6 +2488,17 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             for cat in DESIGN_DOC_LABELS
         )
 
+        # 코드가 계산한 대조 결과는 '사실'로 AI에게 주고, 보고서에도 AI 가 고치지 않은 채로 따로 붙인다(아래 JOBS 저장 부분).
+        code_check_block = ""
+        if code_check.get('markdown'):
+            code_check_block = f"""
+        [프로그램이 직접 계산한 내역서·물량산출서 검산/대조 결과 - 사실로 취급]
+        {code_check['markdown'][:9000]}
+
+        위 결과의 숫자·차이·판정은 프로그램이 엑셀에서 읽어 계산한 값입니다. 다시 계산하거나 바꾸지 말고, 보고서의 등급 판정(🔴/🟡)에는 이 결과 중 중요한 항목을 그대로 인용해 반영하십시오.
+        내역서 ↔ 물량산출서 표를 새로 만들지 말고, "📐 물량 대조 결과"에는 설계도면 기준의 대조만 쓰십시오(이 결과는 보고서 앞부분에 별도로 첨부됩니다).
+        """
+
         prompt = f"""
         [공사 기본 정보]
         - 공사명: {project_name}
@@ -2463,7 +2508,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         [첨부된 문서 종류]
         {doc_summary}
-
+        {code_check_block}
         {kcsc_context}
 
         {guideline_context}
@@ -2480,32 +2525,54 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         content_payload.append(system_instruction + "\n\n" + prompt)
         
         ai_result = ""
+        ai_error = None
+        _dr_stage(job_id, "AI가 검토 보고서를 작성하는 중입니다 (보통 1~3분 걸립니다)")
         try:
             response, _used = gemini_client.generate_with_fallback(
                 content_payload, temperature=LEGAL_GEN_CONFIG["temperature"], label="설계도서 검토")
             ai_result = response.text
         except Exception as e:
+            ai_error = e
             print(f"[Design Review] 모든 모델 실패: {e}")
-                
+
         if not ai_result:
-            ai_result = "🔴 [오류]: 첨부파일 및 AI 분석 과정에서 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+            # 원인을 구분해 알린다(크레딧 소진·키 문제 등은 사용자가 바로 조치할 수 있다)
+            reason = ai_error.user_message if isinstance(ai_error, gemini_client.GeminiError) else None
+            ai_result = "🔴 [오류]: " + (reason or "첨부파일 및 AI 분석 과정에서 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
+
         else:
+
             # 🚨 법조항 인용 검증 패스 (공용 헬퍼: verify_law_citations_via_search 참고).
             # 1차 생성은 도면(이미지) 첨부 때문에 구글 검색 그라운딩을 못 붙이는 구버전
             # SDK로 실행되어 법조항 번호를 AI 기억에만 의존해 답하므로, 여기서 실제 조문을
             # 검색해 검증/수정한다.
+            _dr_stage(job_id, "보고서의 법 조항 인용을 실제 조문과 대조하는 중입니다")
             ai_result = verify_law_citations_via_search(ai_result)
+
+        final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
+        # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
+        if code_check.get('markdown'):
+            final_text = ("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown']
+                          + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + final_text)
 
         JOBS[job_id] = {
             "status": "completed",
-            "result": annotate_unverified_citations(linkify_law_citations(ai_result))
+            "result": final_text
         }
     except Exception as e:
-        print(f"run_design_review error: {e}")
+        print(f"run_design_review error: {type(e).__name__}: {e}")
         JOBS[job_id] = {
             "status": "error",
-            "message": str(e)
+            "message": e.user_message if isinstance(e, gemini_client.GeminiError) else f"설계도서 검토 중 오류가 났습니다({type(e).__name__}). 잠시 후 다시 시도해 주세요."
         }
+    finally:
+        # 어떤 경우에도 업로드한 임시 파일은 서버에 남기지 않는다(개인정보·재산 정보가 들어 있을 수 있다)
+        for info in saved_files.values():
+            try:
+                if os.path.exists(info['path']):
+                    os.remove(info['path'])
+            except Exception:
+                pass
 
 @app.route('/api/analyze/design_review', methods=['POST'])
 def api_design_review():

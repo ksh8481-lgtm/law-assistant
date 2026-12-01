@@ -88,10 +88,29 @@ document.addEventListener('DOMContentLoaded', () => {
             spinner.classList.remove('hidden');
             progressSection.classList.remove('hidden');
 
-            // 스텝 애니메이션 초기화
+            // 스텝 초기화
+            const startedAt = Date.now();
             document.getElementById('step-1').className = 'progress-step active';
             document.getElementById('step-2').className = 'progress-step';
             document.getElementById('step-3').className = 'progress-step';
+            const nowEl = document.getElementById('stage-now'), timeEl = document.getElementById('stage-time');
+            if (nowEl) { nowEl.style.display = 'none'; nowEl.textContent = ''; }
+            if (timeEl) { timeEl.style.display = 'none'; }
+
+            // 서버가 보낸 단계 문장 -> 위쪽 세 단계 중 어디인지 + 지금 하는 일 한 줄
+            function showStage(text, since) {
+                const step = /AI가|인용/.test(text) ? 3 : (/국가건설기준|지침/.test(text) ? 2 : 1);
+                for (let i = 1; i <= 3; i++) {
+                    const el = document.getElementById('step-' + i);
+                    if (el) el.className = 'progress-step' + (i === step ? ' active' : '');
+                }
+                if (nowEl) { nowEl.style.display = 'flex'; nowEl.textContent = '▶ ' + text; }
+                if (timeEl) {
+                    const sec = Math.round((Date.now() - since) / 1000);
+                    timeEl.style.display = 'flex';
+                    timeEl.textContent = `경과 ${Math.floor(sec / 60)}분 ${sec % 60}초 · 이 창을 닫지 말고 기다려 주세요`;
+                }
+            }
 
             try {
                 // 1. 작업 요청
@@ -130,14 +149,6 @@ document.addEventListener('DOMContentLoaded', () => {
                         throw new Error("응답 시간이 너무 오래 걸립니다 (5분 초과). 서버가 지연 중일 수 있으니 잠시 후 다시 시도해주세요.");
                     }
 
-                    if (pollCount == 3) {
-                        document.getElementById('step-1').className = 'progress-step';
-                        document.getElementById('step-2').className = 'progress-step active';
-                    } else if (pollCount == 6) {
-                        document.getElementById('step-2').className = 'progress-step';
-                        document.getElementById('step-3').className = 'progress-step active';
-                    }
-
                     const statusRes = await fetch(`/api/analyze/status/${jobId}`);
                     if (!statusRes.ok) {
                         const errText = await statusRes.text();
@@ -150,6 +161,11 @@ document.addEventListener('DOMContentLoaded', () => {
                         statusData = JSON.parse(statusText);
                     } catch(e) {
                         throw new Error(`서버 응답 파싱 실패: ${statusText.substring(0, 50)}...`);
+                    }
+
+                    // 서버가 알려 주는 실제 진행 단계를 보여 준다(예전에는 시간만 보고 단계를 넘겨 실제와 달랐다)
+                    if (statusData.status === 'processing' && statusData.stage) {
+                        showStage(statusData.stage, startedAt);
                     }
 
                     if (statusData.status === 'completed') {
