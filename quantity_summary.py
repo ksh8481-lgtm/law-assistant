@@ -72,7 +72,8 @@ def parse_summary_sheet(rows):
             cur_kind = kind
         if '여기까지' in norm(spec) or '여기까지' in norm(kind):
             break
-        if norm(spec) in ('합계', '소계', '계') or not (spec or kind):
+        is_subtotal = norm(spec) in ('합계', '소계', '계')
+        if not is_subtotal and not (spec or kind):
             continue
         per = {}
         for t in types:
@@ -81,7 +82,8 @@ def parse_summary_sheet(rows):
                 per[t['name']] = {'unit_qty': u if isinstance(u, float) else None, 'total': tot if isinstance(tot, float) else None}
         if not per:
             continue
-        item = {'공종': cur_kind, '규격': spec, '단위': unit, 'per_type': per, 'sum': cells.get(sum_col) if sum_col and isinstance(cells.get(sum_col), float) else None, 'row': rn}
+        item = {'공종': cur_kind, '규격': spec, '단위': unit, 'per_type': per, 'sum': cells.get(sum_col) if sum_col and isinstance(cells.get(sum_col), float) else None, 'row': rn,
+                'subtotal': is_subtotal}                                        # 합계 행(철근 합계 등)은 내역서 대조용으로만 쓴다
         items.append(item)
         # 스스로 검증
         count_of = {t['name']: t['count'] for t in types}
@@ -180,7 +182,7 @@ def compare_drawing_to_summary(page, summary):
         kind, spec, unit = _kind(m['공종']), _spec(m['규격']), norm(m['단위']).upper().replace('³', '3').replace('²', '2')
         best, best_score = None, 0.0
         for idx, it in enumerate(items):
-            if t['name'] not in it['per_type'] or idx in used:
+            if t['name'] not in it['per_type'] or idx in used or it.get('subtotal'):
                 continue
             ik, isp = _kind(it['공종']), _spec(it['규격'])
             if ik != kind:
@@ -207,3 +209,114 @@ def compare_drawing_to_summary(page, summary):
             row['차이'] = q - m['수량']
         out['rows'].append(row)
     return out
+
+
+# ------------------------------------------------------------------ 집계 합계 <-> 내역서 수량(정수 올림·반올림 허용)
+UNIT_CLASS = {'M3': 'vol', '㎥': 'vol', 'M2': 'area', '㎡': 'area', 'TON': 'weight', '톤': 'weight', 'T': 'weight', 'EA': 'count', '조': 'count', '개': 'count', '개소': 'count', '본': 'count', 'M': 'len'}
+# 집계의 공종·규격 -> 내역서 품명·규격에 들어 있어야 하는 말(여러 개면 하나만 있어도 됨). 건설 실무에서 같은 것으로 쓰는 말만 둔다.
+ITEM_TOKENS = {'콘크리트': ('레미콘', '콘크리트'), '레미콘': ('레미콘', '콘크리트'), '거푸집': None, '철근': ('철근',), '스틸그레이팅': ('스틸그레이팅',), '주철뚜껑': ('주철뚜껑',),
+               '맨홀뚜껑': ('맨홀뚜껑', '주철뚜껑'), '터파기': ('터파기',), '되메우기': ('되메우기',), '잔토': ('잔토', '사토')}
+
+
+def unit_class(u):
+    return UNIT_CLASS.get(norm(u).upper().replace('³', '3').replace('²', '2'), None)
+
+
+def item_tokens(item):
+    kind = norm(item['공종'])
+    toks = ITEM_TOKENS.get(kind)
+    if toks is None and kind == '거푸집':                                      # 거푸집은 규격(유로폼/합판)이 내역서 품명이 된다
+        sp = norm(item['규격'])
+        toks = ('유로폼',) if '유로폼' in sp else (('합판',) if '합판' in sp else ('거푸집',))
+    return toks or ((kind,) if kind else ())
+
+
+def classify_quantity(summary_qty, bill_qty):
+    """집계 합계와 내역서 수량의 관계. (등급, 설명): 0 일치, 1 올림, 2 반올림, 3 버림, 9 차이."""
+    if _close(summary_qty, bill_qty):
+        return 0, '일치'
+    if abs(bill_qty - round(bill_qty)) < 1e-9 and abs(summary_qty - round(summary_qty)) > 1e-9:       # 내역서가 정수 -> 정수 처리(올림 등)를 의심
+        import math
+        if bill_qty == math.ceil(summary_qty):
+            return 1, '일치(올림 처리)'
+        if bill_qty == round(summary_qty):
+            return 2, '일치(반올림 처리)'
+        if bill_qty == math.floor(summary_qty):
+            return 3, '일치(버림 처리)'
+    return 9, '차이'
+
+
+def bill_section_rows(table, keyword):
+    """내역서 표에서 제목 줄(is_heading)에 keyword 가 들어 있는 공종의 항목 줄들(다음 제목 줄 전까지). 못 찾으면 None."""
+    rows, out, on = table['rows'], [], False
+    for r in rows:
+        if r.get('is_heading'):
+            on = keyword in norm(r['name'])
+            continue
+        if on and not r['is_total']:
+            out.append(r)
+    return out or None
+
+
+def compare_summary_to_bill(summary, bill_rows):
+    """집계 시트의 항목별 합계(맨 오른쪽 계)를 내역서 줄들과 대조한다. 이름(토큰)·단위 종류가 같은 줄만 후보로 보고,
+    수량 관계가 가장 좋은 쌍부터 1:1 로 짝짓는다. 돌려주는 값: [{'공종','규격','집계','내역서','판정','내역서줄'}]"""
+    items = [it for it in summary['items'] if it['sum'] is not None]
+    pairs = []
+    for ii, it in enumerate(items):
+        toks = item_tokens(it)
+        uc = unit_class(it['단위'])
+        for bi, b in enumerate(bill_rows):
+            if b['qty'] is None:
+                continue
+            text = norm(b['name']) + norm(b['spec'])
+            if toks and not any(t in text for t in toks):
+                continue
+            if uc and unit_class(b['unit']) and uc != unit_class(b['unit']):
+                continue
+            grade, label = classify_quantity(it['sum'], b['qty'])
+            pairs.append((grade, abs(b['qty'] - it['sum']), ii, bi, label))
+    pairs.sort()
+    taken_i, taken_b, result = set(), set(), {}
+    for grade, diff, ii, bi, label in pairs:
+        if ii in taken_i or bi in taken_b:
+            continue
+        taken_i.add(ii)
+        taken_b.add(bi)
+        result[ii] = (bi, label)
+    out = []
+    for ii, it in enumerate(items):
+        row = {'공종': it['공종'], '규격': it['규격'], '단위': it['단위'], '집계': it['sum']}
+        if ii in result:
+            bi, label = result[ii]
+            b = bill_rows[bi]
+            row.update({'내역서': b['qty'], '판정': label, '내역서줄': f'{b["row"]}행 {b["name"]} {b["spec"]}'.strip()})
+            if label == '차이':
+                row['차이'] = b['qty'] - it['sum']
+        else:
+            row.update({'내역서': None, '판정': '내역서에서 대응 항목을 찾지 못함', '내역서줄': ''})
+        out.append(row)
+    return out
+
+
+def implied_totals(summary):
+    """개소당 수량 x 개소 수를 모두 곱해 다시 합한 값(implied)과 시트에 적힌 합계(recorded)를 비교한다. 다르면 시트의 계산 누락을 의미한다.
+    합계 행(철근 합계 등)은 같은 공종의 규격별 행(H13, H16)을 합쳐 다시 계산한다."""
+    counts = {t['name']: t['count'] for t in summary['types']}
+    out, by_kind = [], {}
+    for it in summary['items']:
+        if it.get('subtotal'):
+            continue
+        implied = sum(v['unit_qty'] * counts[n] for n, v in it['per_type'].items() if v['unit_qty'] is not None)
+        row = {'공종': it['공종'], '규격': it['규격'], '단위': it['단위'], 'recorded': it['sum'], 'implied': implied}
+        out.append(row)
+        by_kind.setdefault(norm(it['공종']), []).append(row)
+    for it in summary['items']:
+        if it.get('subtotal') and by_kind.get(norm(it['공종'])):
+            imp = sum(r['implied'] for r in by_kind[norm(it['공종'])])
+            out.append({'공종': it['공종'], '규격': '합계', '단위': it['단위'], 'recorded': it['sum'], 'implied': imp})
+    for r in out:
+        r['diff'] = None if r['recorded'] is None else r['implied'] - r['recorded']
+        r['mismatch'] = r['diff'] is not None and not _close(r['implied'], r['recorded'])
+    return out
+

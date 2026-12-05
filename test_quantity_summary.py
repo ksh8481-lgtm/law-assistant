@@ -67,7 +67,8 @@ class ParseTests(Base):
         s, why = qs.parse_summary_sheet(self.grid(summary_rows()))
         self.assertIsNone(why)
         self.assertEqual([(t['name'], t['count']) for t in s['types']], [('1.0 x 1.0 x 0.8', 1.0), ('1.0 x 0.8 x 4.2', 2.0)])
-        self.assertEqual([(i['공종'], i['규격']) for i in s['items']], [('터 파 기', '토 사'), ('콘크리트', '25-21-120'), ('콘크리트', '25-18-080'), ('철근', 'H13'), ('스틸그레이팅', '1100x1100x50')])
+        self.assertEqual([(i['공종'], i['규격']) for i in s['items']], [('터 파 기', '토 사'), ('콘크리트', '25-21-120'), ('콘크리트', '25-18-080'), ('철근', 'H13'), ('철근', '합계'), ('스틸그레이팅', '1100x1100x50')])
+        self.assertEqual([i['subtotal'] for i in s['items']], [False, False, False, False, True, False])        # 합계 행은 내역서 대조용으로만 읽는다
         self.assertEqual(s['items'][1]['per_type']['1.0 x 0.8 x 4.2'], {'unit_qty': 4.6, 'total': 9.2})
         self.assertEqual(s['findings'], [])                                           # 개소당 x 개소 = 계, 계의 합 = 합계 모두 맞음
 
@@ -157,6 +158,68 @@ class DrawingComparisonTests(Base):
         self.assertEqual(qs._spec('1100X1100X50'), qs._spec('1100x1100x50'))
         self.assertNotEqual(qs._spec('1100X11000X50'), qs._spec('1100x1100x50'))
         self.assertNotEqual(qs._spec('25-16-080'), qs._spec('25-18-080'))
+
+
+class BillComparisonTests(Base):
+    def bill_rows(self):
+        def r(row, name, spec, unit, qty):
+            return {'row': row, 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'is_total': False}
+        return [r(10, '레미콘타설(펌프카)', '철 근', '㎥', 11.0), r(11, '레미콘타설(펌프카)', '무 근', '㎥', 1.0), r(12, '철근 현장가공 조립', 'TYPE-1', 'Ton', 0.232),
+                r(13, '스틸그레이팅 설치', '1100x1100x50(2)', '조', 3.0)]
+
+    def test_rounding_classes(self):
+        self.assertEqual(qs.classify_quantity(10.8, 11.0)[1], '일치(올림 처리)')
+        self.assertEqual(qs.classify_quantity(10.2, 10.0)[1], '일치(반올림 처리)')
+        self.assertEqual(qs.classify_quantity(10.7, 10.0)[1], '일치(버림 처리)')
+        self.assertEqual(qs.classify_quantity(0.232, 0.232)[1], '일치')
+        self.assertEqual(qs.classify_quantity(10.8, 13.0)[1], '차이')
+        self.assertEqual(qs.classify_quantity(0.232, 0.300)[1], '차이')                     # 소수로 적힌 수량은 정수 처리가 아니므로 정확히 맞아야 한다
+
+    def test_summary_totals_are_paired_with_bill_rows_one_to_one(self):
+        s = qs.parse_summary_sheet(self.grid(summary_rows()))[0]
+        out = {(r['공종'], r['규격']): r for r in qs.compare_summary_to_bill(s, self.bill_rows())}
+        self.assertEqual(out[('콘크리트', '25-21-120')]['판정'], '일치(올림 처리)')            # 합계 10.2 -> 내역서 11
+        self.assertEqual(out[('콘크리트', '25-21-120')]['내역서줄'][:3], '10행')
+        self.assertEqual(out[('콘크리트', '25-18-080')]['판정'], '일치(올림 처리)')            # 합계 0.7 -> 내역서 1 (무근 줄)
+        self.assertEqual(out[('콘크리트', '25-18-080')]['내역서줄'][:3], '11행')
+        self.assertEqual(out[('스틸그레이팅', '1100x1100x50')]['판정'], '일치')
+
+    def test_a_wrong_bill_quantity_is_a_difference(self):
+        s = qs.parse_summary_sheet(self.grid(summary_rows()))[0]
+        rows = self.bill_rows()
+        rows[0]['qty'] = 14.0                                                              # 10.2 인데 14
+        out = {(r['공종'], r['규격']): r for r in qs.compare_summary_to_bill(s, rows)}
+        self.assertEqual(out[('콘크리트', '25-21-120')]['판정'], '차이')
+        self.assertAlmostEqual(out[('콘크리트', '25-21-120')]['차이'], 3.8)
+
+    def test_item_without_a_counterpart_is_reported_not_forced(self):
+        s = qs.parse_summary_sheet(self.grid(summary_rows()))[0]
+        rows = [r for r in self.bill_rows() if '스틸' not in r['name']]
+        out = {(r['공종'], r['규격']): r for r in qs.compare_summary_to_bill(s, rows)}
+        self.assertEqual(out[('스틸그레이팅', '1100x1100x50')]['판정'], '내역서에서 대응 항목을 찾지 못함')
+
+    def test_section_rows_are_taken_from_the_heading(self):
+        table = {'rows': [{'row': 1, 'name': '4.맨홀', 'is_total': True, 'is_heading': True}, {'row': 2, 'name': 'A', 'is_total': False},
+                          {'row': 3, 'name': '5.집 수 정 설 치', 'is_total': True, 'is_heading': True}, {'row': 4, 'name': 'B', 'is_total': False}, {'row': 5, 'name': 'C', 'is_total': False},
+                          {'row': 6, 'name': '6.원형맨홀', 'is_total': True, 'is_heading': True}, {'row': 7, 'name': 'D', 'is_total': False}]}
+        self.assertEqual([r['name'] for r in qs.bill_section_rows(table, '집수정')], ['B', 'C'])
+        self.assertIsNone(qs.bill_section_rows(table, '없는공종'))
+
+
+class ImpliedTotalsTests(Base):
+    def test_totals_that_forgot_the_count_are_detected_with_the_difference(self):
+        s = qs.parse_summary_sheet(self.grid(summary_rows(bad_total=True)))[0]
+        imp = {(r['공종'], r['규격']): r for r in qs.implied_totals(s)}
+        c = imp[('콘크리트', '25-21-120')]
+        self.assertAlmostEqual(c['implied'], 1.0 + 4.6 * 2)
+        self.assertAlmostEqual(c['recorded'], 5.6)
+        self.assertTrue(c['mismatch'])
+        self.assertAlmostEqual(c['diff'], 4.6)                                              # 2개소 중 1개소분이 빠져 있다
+        self.assertFalse(imp[('터 파 기', '토 사')]['mismatch'])
+
+    def test_correct_sheet_has_no_mismatch(self):
+        s = qs.parse_summary_sheet(self.grid(summary_rows()))[0]
+        self.assertFalse(any(r['mismatch'] for r in qs.implied_totals(s)))
 
 
 if __name__ == '__main__':
