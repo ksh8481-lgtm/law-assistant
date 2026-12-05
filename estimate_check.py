@@ -248,6 +248,11 @@ def parse_table(rows, table):
             'amount': {g: to_number(cells.get(c)) for g, c in cols['amount'].items()},
         }
         row['is_total'] = bool(TOTAL_ROW_RE.search(_norm_label(name))) if name else False
+        # 공종 제목·소계 줄: 단위와 수량이 없는데(또는 수량 0) 하위 항목의 합계 금액만 들어 있다(실제 내역서 '가.토 공', '1.횡 배 수 관' 등).
+        # 항목이 아니므로 줄 검산·수량 대조에서 뺀다(2026-12-05 실제 내역서로 확인: 이 줄 때문에 오탐 330건이 났다).
+        if not row['is_total'] and name and not row['unit'] and qty in (None, 0.0) and any((v or 0) != 0 for v in row['amount'].values()):
+            row['is_total'] = True
+            row['is_heading'] = True
         out.append(row)
     return out
 
@@ -256,6 +261,8 @@ def load_tables(path):
     """(표 목록, 건너뛴 시트 안내 목록). 표 = {'sheet', 'rows', 'columns'}"""
     tables, skipped = [], []
     for sheet, rows, truncated in read_grid(path):
+        if '목록' in sheet:                                            # '단가산출 목록' 같은 색인 시트(호표 목록)는 항목이 아니다
+            continue
         found = find_tables(rows)
         if not found:
             if rows and len(rows) >= 5:
@@ -281,18 +288,22 @@ def check_estimate(tables):
             q, pr, am = r['qty'], r['price'], r['amount']
             where = {'sheet': t['sheet'], 'row': r['row'], 'name': r['name'], 'spec': r['spec']}
             comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) is not None and am.get(g) is not None]
+            factor = 0.01 if r['unit'].strip() == '%' else 1.0         # 요율 줄(부가가치세·조달수수료 등)은 수량 칸이 % 값이다(10 = 10%)
+            note = ' x 1/100(요율)' if factor != 1.0 else ''
             if q is not None:
                 for g in comps:
-                    exp = q * pr[g]
+                    if not pr[g]:                                     # 단가가 0·빈 칸: 금액만 적은 집계 줄(총공사비집계표 등) - 검산 대상이 아니다
+                        continue
+                    exp = q * pr[g] * factor
                     if abs(exp - am[g]) > LINE_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원)'})
+                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])}{note} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원)'})
                 tp, ta = pr.get('합계'), am.get('합계')
-                if tp is not None and ta is not None:
-                    exp = q * tp
+                if tp and ta is not None:
+                    exp = q * tp * factor
                     if abs(exp - ta) > SUM_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원)'})
+                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)}{note} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원)'})
             parts = [am[g] for g in ('재료비', '노무비', '경비') if am.get(g) is not None]
-            if len(parts) >= 2 and am.get('합계') is not None and abs(sum(parts) - am['합계']) > SUM_TOL:
+            if len(parts) >= 2 and am.get('합계') is not None and any(parts) and abs(sum(parts) - am['합계']) > SUM_TOL:
                 findings.append({**where, 'kind': '합계 불일치', 'detail': f'재료비+노무비+경비 = {fmt(sum(parts))}, 기재 합계 {fmt(am["합계"])} (차이 {fmt(am["합계"] - sum(parts))}원)'})
             total_amount = am.get('합계')
             if (q is None or q == 0) and total_amount not in (None, 0.0) and r['name']:
@@ -302,7 +313,8 @@ def check_estimate(tables):
             tprice = pr.get('합계')
             if tprice is None and comps:
                 tprice = sum(pr[g] for g in comps)
-            if r['name'] and tprice is not None and q:
+            # 같은 이름이어도 '식'(일식)·'%'(요율) 줄은 줄마다 금액·기준 금액이 다른 것이 정상이라 단가 일치 검사에서 뺀다
+            if r['name'] and tprice is not None and q and r['unit'].strip() not in ('식', '%'):
                 by_key.setdefault(norm_key(r), []).append((r, tprice))
         for key, items in by_key.items():
             prices = [p for _, p in items]
@@ -327,11 +339,12 @@ def estimate_coverage(tables):
             rows += 1
             t_rows += 1
             q, pr, am = r['qty'], r['price'], r['amount']
-            comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) is not None and am.get(g) is not None]
-            if q is not None and (comps or (pr.get('합계') is not None and am.get('합계') is not None)):
+            comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) and am.get(g) is not None]
+            if q is not None and (comps or (pr.get('합계') and am.get('합계') is not None)):
                 line_checked += 1
                 t_checked += 1
-            if len([g for g in ('재료비', '노무비', '경비') if am.get(g) is not None]) >= 2 and am.get('합계') is not None:
+            parts = [am[g] for g in ('재료비', '노무비', '경비') if am.get(g) is not None]
+            if len(parts) >= 2 and am.get('합계') is not None and any(parts):
                 sum_checked += 1
         if t_rows and not t_checked:
             unpriced_sheets.append(t['sheet'])
@@ -355,7 +368,7 @@ def aggregate(tables):
     agg = {}
     for t in tables:
         for r in t['rows']:
-            if r['is_total'] or not r['name'] or r['qty'] is None:
+            if r['is_total'] or not r['name'] or r['qty'] is None or r['unit'].strip() == '%':      # 요율 줄은 수량이 아니라 % 값이다
                 continue
             k = norm_key(r)
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
@@ -519,7 +532,7 @@ def to_markdown(res, limit=LIST_LIMIT):
             lines.append('- ⚠️ 다음 시트는 단가·금액 칸을 읽지 못해 금액 검산에서 빠졌습니다: ' + ', '.join(cov['unpriced_sheets'][:6]))
         if cov['rows'] and cov['line_checked']:
             lines.append(f'- 금액(수량×단가) 검산 {cov["line_checked"]:,}줄 · 재료비+노무비+경비=합계 검산 {cov["sum_checked"]:,}줄 / 전체 {cov["rows"]:,}줄' +
-                         (' (절반 미만만 검산할 수 있었습니다 - 나머지는 열 이름 때문에 읽지 못했을 수 있습니다)' if cov['line_checked'] * 2 < cov['rows'] else ''))
+                         (' (절반 미만만 검산할 수 있었습니다 - 나머지는 단가 칸이 비어 있거나 열 이름을 읽지 못한 줄입니다)' if cov['line_checked'] * 2 < cov['rows'] else ''))
         if not f:
             if cov['line_checked']:
                 lines.append('- 검산할 수 있었던 줄에서 수량 x 단가 = 금액, 재료비+노무비+경비 = 합계, 같은 품목 단가 일치를 확인했고 어긋난 줄은 없습니다.')

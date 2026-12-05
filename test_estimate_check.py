@@ -393,5 +393,77 @@ class CodexReviewFixesTests(Base):
         self.assertIn('앞부분만 읽었습니다', r['markdown'])
 
 
+TWO_ROW_HEAD = [
+    ['품명', '규격', '수량', '단위', '합계', None, '재료비', None, '노무비', None, '경비', None],
+    [None, None, None, None, '단가', '금액', '단가', '금액', '단가', '금액', '단가', '금액'],
+]
+
+
+class RealBillStructureTests(Base):
+    """실제 내역서(2026-12-05 금천지구 조정내역서)에서 확인한 구조: 공종 제목 줄, % 요율 줄, 식 단위 줄, 단가 없는 집계 줄, 목록 시트.
+    처음 버전은 이 구조 때문에 실제 파일에서 339건을 지적했고 대부분 오탐이었다. 같은 구조를 합성 파일로 고정한다."""
+
+    def bill(self, rows, sheet='내역서'):
+        p = self.path('bill.xlsx')
+        make_xlsx(p, {sheet: TWO_ROW_HEAD + rows})
+        return p
+
+    def test_heading_and_subtotal_rows_are_not_items(self):
+        p = self.bill([
+            ['*. 순 공 사 비', None, 0, None, 0, 917944, 0, 310414, 0, 467851, 0, 139679],       # 공종 제목: 단위·수량 없음, 합계 금액만
+            ['가.토 공', None, 0, None, 0, 235440, 0, 68942, 0, 111706, 0, 54791],
+            ['토 사 깍 기', '소규모,굴삭기 1.0M3', 100, '㎥', 1000, 100000, 400, 40000, 500, 50000, 100, 10000],
+            ['흙 쌓 기', '노반다짐', 30, '㎥', 2000, 60000, 800, 24000, 1000, 30000, 200, 6000],
+        ])
+        tabs, _ = ec.load_tables(p)
+        heads = [r['name'] for r in tabs[0]['rows'] if r.get('is_heading')]
+        self.assertEqual(heads, ['*. 순 공 사 비', '가.토 공'])
+        self.assertEqual(ec.check_estimate(tabs), [])                           # 예전에는 제목 줄마다 5건씩 지적
+        self.assertEqual(ec.estimate_coverage(tabs)['rows'], 2)                 # 제목 줄은 품목 수에 세지 않는다
+
+    def test_heading_rows_do_not_enter_the_quantity_comparison(self):
+        e = self.bill([['가.토 공', None, 0, None, 0, 500, 0, 100, 0, 200, 0, 200], ['토 사 깍 기', 'A', 100, '㎥', 10, 1000, 4, 400, 4, 400, 2, 200],
+                       ['흙 쌓 기', 'B', 5, '㎥', 10, 50, 4, 20, 4, 20, 2, 10]])
+        q = self.path('q.xlsx')
+        make_xlsx(q, {'산출': [SIMPLE_HEAD, ['토 사 깍 기', 'A', '㎥', 100, None, None], ['흙 쌓 기', 'B', '㎥', 5, None, None]]})
+        c = ec.compare_quantities(ec.load_tables(e)[0], ec.load_tables(q)[0])
+        self.assertEqual(len(c['equal']), 2)
+        self.assertEqual(c['only_estimate'], [])                                # '가.토 공' 이 "내역서에만 있는 항목"으로 나오지 않는다
+
+    def test_rate_rows_use_percent_not_multiplication(self):
+        p = self.bill([
+            ['부가가치세', '재료비의', 10, '%', 64500000, 6450000, 0, 0, 0, 0, 64500000, 6450000],      # 10% x 64,500,000 = 6,450,000
+            ['조달수수료', '재료비의', 0.54, '%', 550844686, 2974561, 550844686, 2974561, 0, 0, 0, 0],   # 0.54% x 550,844,686 = 2,974,561.2
+            ['콘크리트', '25-24-120', 10, '㎥', 100, 1000, 100, 1000, 0, 0, 0, 0],
+        ])
+        self.assertEqual(ec.check_estimate(ec.load_tables(p)[0]), [])
+        wrong = self.bill([['부가가치세', '재료비의', 10, '%', 64500000, 7000000, 0, 0, 0, 0, 64500000, 7000000], ['콘크리트', None, 10, '㎥', 100, 1000, 100, 1000, 0, 0, 0, 0]])
+        f = ec.check_estimate(ec.load_tables(wrong)[0])
+        self.assertTrue(f and all(x['kind'] == '금액 불일치' for x in f))        # 요율 줄도 진짜 틀리면 잡는다
+        self.assertIn('요율', f[0]['detail'])
+
+    def test_lump_sum_and_rate_rows_with_the_same_name_may_have_different_amounts(self):
+        p = self.bill([['다. 조 정 액', None, 1, '식', 753, 753, 753, 753, 0, 0, 0, 0], ['다. 조 정 액', None, 1, '식', 8739, 8739, 8739, 8739, 0, 0, 0, 0],
+                       ['유 로 폼', '간 단', 10, '㎡', 36130, 361300, 20000, 200000, 16130, 161300, 0, 0]])
+        self.assertEqual([x['kind'] for x in ec.check_estimate(ec.load_tables(p)[0])], [])
+
+    def test_same_item_price_difference_is_still_reported_with_spacing_differences(self):
+        p = self.bill([['유 로 폼', '간 단', 1, '㎡', 36130, 36130, 20000, 20000, 16130, 16130, 0, 0], ['유 로 폼', '간단', 66, '㎡', 46473, 3067218, 30000, 1980000, 16473, 1087218, 0, 0]])
+        f = ec.check_estimate(ec.load_tables(p)[0])
+        self.assertEqual([x['kind'] for x in f], ['같은 품목 단가 다름'])          # '간 단' 과 '간단' 은 같은 규격으로 본다
+
+    def test_summary_rows_without_unit_prices_are_not_checked(self):
+        p = self.bill([['7. 간 접 노 무 비', None, 1, '식', 0, 90295257, 0, 0, 0, 0, 0, 0], ['8. 산 재 보 험 료', None, 1, '식', 0, 19870009, 0, 0, 0, 0, 0, 0],
+                       ['콘크리트', None, 10, '㎥', 100, 1000, 100, 1000, 0, 0, 0, 0]], sheet='총공사비집계표')
+        r = ec.analyze([{'path': p, 'name': 'bill.xlsx'}], [])
+        self.assertEqual(r['estimate_findings'], [])                             # 예전에는 이런 줄마다 2건씩(48건) 지적
+        self.assertIn('검산 1줄', r['markdown'])                                  # 검산한 줄 수를 알린다
+        self.assertIn('단가 칸이 비어 있', r['markdown'])
+
+    def test_index_sheets_named_list_are_ignored(self):
+        p = self.bill([['오거', None, None, '대', 0, 22653, 0, 0, 0, 22653, 0, 0], ['굴삭기', None, None, '대', 0, 1000, 0, 0, 0, 1000, 0, 0]], sheet='건설기계 목록')
+        self.assertEqual(ec.load_tables(p)[0], [])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
