@@ -1,0 +1,336 @@
+"""설계도서 검토의 '도면 대조' 단계: 도면 PDF(여러 쪽) -> 물량산출서 집계 시트 -> 내역서를 이어서 대조하고 보고서 절(마크다운)을 만든다.
+
+[역할 분담] 도면 표 읽기만 AI(drawing_tables), 나머지는 모두 코드: 도면 안 검산, 물량산출서 집계 시트 읽기·자체 산술(quantity_summary), 도면 개소당 수량 대조, 집계 합계 <-> 내역서(정수 올림 허용).
+[AI 오판독 대응] 같은 쪽을 해상도·설정을 바꿔 두 번 읽고, 두 번 모두 같은 값만 '확정'으로 보고한다. 값이 다르면 '판독 불확실'로 따로 모아 원본 확인을 요청한다.
+[안전장치] 한 쪽을 못 읽어도 나머지는 계속한다(이유를 알림). 크레딧 소진·키 오류처럼 계속해도 같은 결과일 오류는 즉시 멈춘다. 파일 크기·쪽 수·동시 호출 수를 제한한다.
+[한계] PDF 만 읽는다(DWG·DXF 는 안내만). 재료표가 있는 구조물 상세도와 서식이 맞는 물량산출서 집계 시트 위주이고 평면도·횡단면도의 길이·면적 물량은 아직 못 한다. 결과는 사실(숫자가 다르다)과 근거 위치만 보고하며 원인 해석은 하지 않는다.
+"""
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import drawing_tables as dt
+import estimate_check as ec
+import quantity_summary as qs
+
+MAX_PDF_BYTES = 12 * 1024 * 1024        # 파일 하나(운영 메모리 512MB, 쪽 하나를 170~230dpi 로 그리면 20~35MB)
+MAX_PAGES_PER_FILE = 30
+MAX_TOTAL_PAGES = 120
+WORKERS = 3                              # 쪽 하나를 그리는 데 최대 30MB(10백만 화소) + 인코딩이 들어 동시에 3개까지만(운영 메모리 512MB)
+LIST_LIMIT = 40
+
+
+def _default_read_page(path, index):
+    """(1차, 2차 또는 None, 2차 실패 이유 또는 None)"""
+    return dt.read_page_twice(path, index)
+
+
+def _pdf_page_count(path):
+    import pymupdf
+    d = pymupdf.open(path)
+    try:
+        return len(d)
+    finally:
+        d.close()
+
+
+def collect_pages(drawing_inputs, notes):
+    """읽을 (파일 이름, 경로, 쪽 번호) 목록. 지원하지 않는 형식·너무 큰 파일은 notes 에 이유를 적는다."""
+    tasks = []
+    for d in drawing_inputs:
+        name, path = d['name'], d['path']
+        low = name.lower()
+        if low.endswith(('.dwg', '.dxf')):
+            notes.append(f'도면 "{name}": CAD 파일({os.path.splitext(name)[1].upper()})은 읽지 못합니다. CAD 에서 PDF 로 출력해 올려 주세요(도면 안의 표는 PDF 로 읽습니다).')
+            continue
+        if not low.endswith('.pdf'):
+            continue
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if size > MAX_PDF_BYTES:
+            notes.append(f'도면 "{name}": 파일이 {size / 1024 / 1024:.0f}MB 로 너무 커서({MAX_PDF_BYTES // 1024 // 1024}MB 초과) 건너뛰었습니다.')
+            continue
+        try:
+            n = _pdf_page_count(path)
+        except Exception:
+            notes.append(f'도면 "{name}": PDF 를 열지 못해 건너뛰었습니다.')
+            continue
+        if n > MAX_PAGES_PER_FILE:
+            notes.append(f'도면 "{name}": {n}쪽 중 앞의 {MAX_PAGES_PER_FILE}쪽만 읽습니다.')
+        for i in range(min(n, MAX_PAGES_PER_FILE)):
+            tasks.append((name, path, i))
+    if len(tasks) > MAX_TOTAL_PAGES:
+        notes.append(f'도면이 모두 {len(tasks)}쪽이라 앞의 {MAX_TOTAL_PAGES}쪽만 읽습니다.')
+        tasks = tasks[:MAX_TOTAL_PAGES]
+    return tasks
+
+
+def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS):
+    """도면 쪽들을 병렬로 두 번씩 읽고 합의까지 한다. 표(재료표·철근표)가 있는 쪽만 돌려준다: [{'file','page','analysis','cons'}]"""
+    read_page = read_page or _default_read_page
+    results, done, total = [], [0], len(tasks)
+    abort = {}
+
+    def work(task):
+        name, path, idx = task
+        if abort:
+            return task, None, None
+        try:
+            return task, read_page(path, idx), None
+        except Exception as e:
+            if getattr(e, 'kind', None) in ('credits', 'key'):          # 같은 키·계정이라 다른 쪽도 똑같이 실패한다
+                abort.setdefault('why', getattr(e, 'user_message', None) or str(e))
+            return task, None, e
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for task, got, err in ex.map(work, tasks):
+            done[0] += 1
+            if progress:
+                progress(f'도면 {done[0]}/{total}쪽을 읽는 중입니다 (쪽마다 두 번 읽어 확인)')
+            name, path, idx = task
+            if err is not None:
+                if not abort:
+                    notes.append(f'도면 "{name}" {idx + 1}쪽: 읽지 못했습니다({getattr(err, "user_message", None) or type(err).__name__}).')
+                continue
+            if got is None:
+                continue
+            a, b, why = got
+            try:                                                           # AI 응답 형식이 깨진 쪽 하나가 다른 쪽의 대조까지 막지 않게 쪽 단위로 격리한다
+                cons = dt.consensus(a, b)
+            except Exception as e:
+                notes.append(f'도면 "{name}" {idx + 1}쪽: 읽은 내용을 해석하지 못해 건너뛰었습니다({type(e).__name__}).')
+                continue
+            if why:
+                notes.append(f'도면 "{name}" {idx + 1}쪽: 두 번째 읽기에 실패해 이 쪽의 지적은 "확인되지 않음"으로 표시합니다({why}).')
+            analysis = cons['analysis']
+            if analysis.get('dropped_tables'):
+                notes.append(f'도면 "{name}" {idx + 1}쪽: AI 응답 중 형식이 올바르지 않은 표 {analysis["dropped_tables"]}개는 무시했습니다.')
+            if analysis['material'] or analysis['rebar']:
+                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons})
+    if abort:
+        notes.append('도면 읽기를 중단했습니다: ' + abort['why'])
+    return results, abort.get('why')
+
+
+# ------------------------------------------------------------------ 물량산출서에서 집계·조서 시트 찾기
+def _base_name(sheet):
+    """'집수정집계' -> '집수정', '집수정조서' -> '집수정'. 같은 구조물의 집계·조서를 짝짓는 데 쓴다."""
+    t = qs.norm(sheet)
+    for w in ('수량집계', '집계표', '집계', '위치조서', '조서', '수량'):
+        t = t.replace(w, '')
+    return t
+
+
+def find_summaries(quantity_inputs, notes):
+    """물량산출서 xlsx 들에서 유형별 집계 시트를 모두 찾는다. [{'file','sheet','summary','location','base'}]"""
+    found, unread = [], []
+    for q in quantity_inputs:
+        name = q['name']
+        if not name.lower().endswith('.xlsx'):
+            continue
+        try:
+            grid = ec.read_grid(q['path'])
+        except ec.EstimateError as e:
+            notes.append(f'물량산출서 "{name}": {e}')
+            continue
+        except Exception as e:
+            notes.append(f'물량산출서 "{name}": 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
+            continue
+        by_sheet = {sheet: rows for sheet, rows, _ in grid}
+        locations = {}
+        for sheet, rows in by_sheet.items():
+            if '조서' in sheet:
+                tot, _why = qs.parse_location_totals(rows)
+                if tot:
+                    locations[_base_name(sheet)] = tot
+        for sheet, rows in by_sheet.items():
+            if '집계' not in sheet:
+                continue
+            summary, why = qs.parse_summary_sheet(rows)
+            if summary and summary['items']:
+                found.append({'file': name, 'sheet': sheet, 'summary': summary, 'location': locations.get(_base_name(sheet)), 'base': _base_name(sheet)})
+            else:
+                unread.append(f'{name} / {sheet}')
+    if unread:
+        notes.append('물량산출서의 다음 집계 시트는 서식이 달라 읽지 못했습니다(그 부분은 대조하지 않았습니다): ' + ', '.join(unread[:8]) + (f' 외 {len(unread) - 8}개' if len(unread) > 8 else ''))
+    return found
+
+
+def find_bill_tables(estimate_inputs, notes):
+    tabs = []
+    for e in estimate_inputs:
+        if not e['name'].lower().endswith('.xlsx'):
+            continue
+        try:
+            t, _skipped = ec.load_tables(e['path'])
+            tabs.extend(t)
+        except Exception as ex:
+            notes.append(f'내역서 "{e["name"]}": 읽는 중 오류가 나 도면 대조에서 제외했습니다({type(ex).__name__}).')
+    return tabs
+
+
+# ------------------------------------------------------------------ 전체 흐름
+def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=None, read_page=None, workers=WORKERS):
+    notes = []
+    tasks = collect_pages(drawing_inputs, notes)
+    pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers) if tasks else ([], None)
+    if progress:
+        progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
+    summaries = find_summaries(quantity_inputs, notes)
+    bill_tables = find_bill_tables(estimate_inputs, notes)
+    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted)}
+    # 도면 재료표 <-> 집계(같은 치수 유형). 두 번 읽은 값이 다른 항목은 판독 불확실로 표시한다.
+    for p in pages:
+        a, cons = p['analysis'], p['cons']
+        key = qs.type_key(a.get('structure'))
+        if not a['material'] or key is None:
+            continue
+        shaky = {(qs.norm(d['공종']), qs.norm(d['규격']).upper()): d for d in cons['disagreements']}
+        entry = {'file': p['file'], 'page': p['page'], 'title': a.get('title'), 'structure': a.get('structure'), 'sheet': None,
+                 'cmp': {'type': None, 'rows': [], 'notes': ['물량산출서 집계 시트에 같은 치수의 유형이 없습니다.']}}
+        for s in summaries:
+            if any(t['key'] == key for t in s['summary']['types']):
+                cmp_ = qs.compare_drawing_to_summary(a, s['summary'])
+                for r in cmp_['rows']:
+                    d = shaky.get((qs.norm(r['공종']), qs.norm(r['규격']).upper()))
+                    if d:                                                   # 1차가 '일치'로 나왔어도 두 번 읽은 값이 다르면 일치로 믿지 않는다
+                        r['판정'] = '판독 불확실'
+                        r['메모'] = f'같은 쪽을 두 번 읽은 값이 달랐습니다({_fmt(d["1차"])} / {_fmt(d["2차"])}). 원본 도면 확인 필요'
+                entry.update({'sheet': s['sheet'], 'cmp': cmp_})
+                break
+        if entry['sheet'] is not None or summaries:
+            result['drawing_vs_summary'].append(entry)
+    # 집계 합계 <-> 내역서
+    for s in summaries:
+        rows = None
+        for t in bill_tables:
+            rows = qs.bill_section_rows(t, s['base'])
+            if rows:
+                break
+        if rows:
+            result['bill'].append({'sheet': s['sheet'], 'rows': qs.compare_summary_to_bill(s['summary'], rows)})
+        elif bill_tables:
+            result['bill'].append({'sheet': s['sheet'], 'rows': None})
+    result['markdown'] = to_markdown(result)
+    return result
+
+
+# ------------------------------------------------------------------ 보고서 글
+def _cell(s):
+    return str(s if s is not None else '').replace('|', '/').replace('\n', ' ').strip()
+
+
+def _fmt(v):
+    return ec.fmt(v) if isinstance(v, (int, float)) else _cell(v)
+
+
+def to_markdown(res):
+    L = []
+    pages, summaries = res['pages'], res['summaries']
+    if not pages and not summaries:
+        return ('\n'.join('- ' + n for n in res['notes'])) if res['notes'] else ''
+    L.append('도면 안의 표는 **AI가 이미지에서 옮겨 적은 값**이고(쪽마다 두 번 읽어 두 번 모두 같은 값만 확정), 그 값의 검산·대조·합계는 **프로그램이 계산**했습니다. '
+             '아래는 숫자가 서로 다르다는 사실과 근거 위치이며, 원인(설계 변경 미반영 등)은 추정하지 않았습니다. 지적된 칸은 원본 도면에서 확인하세요.')
+    if res.get('partial'):
+        L.append('- 🚫 **도면 읽기가 중간에 중단되어 일부 쪽만 대조했습니다(전체 도면에 대한 검토가 아닙니다).** 아래 결과는 중단되기 전에 읽은 쪽에 한합니다.')
+    for n in res['notes']:
+        L.append('- ⚠️ ' + n)
+    L.append(f'- 읽은 도면 {res["pages_read"]}쪽 중 표(재료표·철근표)가 있는 쪽 {len(pages)}쪽 · 읽은 물량산출서 집계 시트 {len(summaries)}개')
+
+    # ① 확정된 도면 안 불일치
+    confirmed = [(p, f) for p in pages for f in p['cons']['confirmed']]
+    L += ['', f'**① 도면 안의 불일치(두 번 읽어 확정)** ({len(confirmed)}건)']
+    if not confirmed:
+        L.append('- 철근표·재료표 안의 산술(길이x본수, 소계, 중량, 합계), 재료표↔철근표, 철근 상세도 표기↔철근표 대조에서 확정된 불일치는 없습니다.')
+    else:
+        L += ['', '| 도면 | 구분 | 내용 |', '|---|---|---|']
+        for p, f in confirmed[:LIST_LIMIT]:
+            L.append(f'| {_cell(p["file"])} ({_cell((p["analysis"].get("title") or "").strip())}) | {f["kind"]} | {_cell(f["detail"])} [{_cell(f["where"])}] |')
+        if len(confirmed) > LIST_LIMIT:
+            L.append(f'\n(앞의 {LIST_LIMIT}건만 표시, {len(confirmed) - LIST_LIMIT}건 더 있음)')
+
+    # ② 판독 불확실
+    unsure = [(p, f) for p in pages for f in p['cons']['uncertain']]
+    dis = [(p, d) for p in pages for d in p['cons']['disagreements']]
+    if unsure or dis:
+        L += ['', f'**② 판독이 불확실해 원본 확인이 필요한 곳** (지적 {len(unsure)}건, 두 번 읽은 수량이 다른 재료표 항목 {len(dis)}개)']
+        L += ['', '| 도면 | 내용 | 이유 |', '|---|---|---|']
+        for p, f in unsure[:LIST_LIMIT]:
+            L.append(f'| {_cell(p["file"])} | {f["kind"]}: {_cell(f["detail"])} | {_cell(f.get("why"))} |')
+        for p, d in dis[:LIST_LIMIT]:
+            spec = f' (규격 글자도 다르게 읽힘: {_cell(d["규격"])} / {_cell(d["spec2"])})' if d.get('spec2') else ''
+            why = '두 번 읽은 수량이 다름' if d['1차'] != d['2차'] else '두 번 읽은 규격 글자가 다름(수량은 같음)'
+            L.append(f'| {_cell(p["file"])} | 재료표 {_cell(d["공종"])} {_cell(d["규격"])}: 1차 {_fmt(d["1차"])} / 2차 {_fmt(d["2차"])}{spec} | {why} |')
+
+    # ③ 도면 재료표 <-> 집계
+    if res['drawing_vs_summary']:
+        rows = []
+        n_equal = n_notype = 0
+        for d in res['drawing_vs_summary']:
+            c = d['cmp']
+            if not c['type']:
+                n_notype += 1
+                rows.append((d, None, c['notes'][0] if c['notes'] else '유형을 짝짓지 못함'))
+                continue
+            for r in c['rows']:
+                if r['판정'] == '일치':
+                    n_equal += 1
+                else:
+                    rows.append((d, r, None))
+        n_bad = len([x for x in rows if x[1] is not None])
+        L += ['', f'**③ 도면 재료표 ↔ 물량산출서 집계(유형별 단위당 수량)**: 일치 {n_equal}개 항목, 어긋난 항목 {n_bad}개, 유형을 짝짓지 못한 도면 {n_notype}쪽']
+        if rows:
+            L += ['', '| 도면 | 구조물 | 항목 | 도면 | 물량산출서 | 판정 |', '|---|---|---|---|---|---|']
+            for d, r, why in rows[:LIST_LIMIT]:
+                head = f'{_cell(d["file"])}'
+                if r is None:
+                    L.append(f'| {head} | {_cell(d["structure"])} | - | - | - | {_cell(why)} |')
+                else:
+                    memo = f' ({_cell(r["메모"])})' if r.get('메모') else (f' ({_cell(r["공종메모"])})' if r.get('공종메모') else '')
+                    L.append(f'| {head} | {_cell(d["structure"])} | {_cell(r["공종"])} {_cell(r["규격"])} | {_fmt(r["도면"])} | {_fmt(r["집계"])} | {r["판정"]}{memo} |')
+            if len(rows) > LIST_LIMIT:
+                L.append(f'\n(앞의 {LIST_LIMIT}건만 표시, {len(rows) - LIST_LIMIT}건 더 있음)')
+
+    # ④ 집계 시트 점검
+    L += ['', '**④ 물량산출서 집계 시트 점검**']
+    any_issue = False
+    for s in summaries:
+        sm = s['summary']
+        issues = list(sm['findings'])
+        loc = qs.check_types_vs_locations(sm, s['location']) if s['location'] else []
+        implied = [r for r in qs.implied_totals(sm) if r['mismatch']]
+        if not (issues or loc or implied):
+            continue
+        any_issue = True
+        L.append(f'- **{_cell(s["file"])} / {_cell(s["sheet"])}**')
+        for f in issues[:LIST_LIMIT]:
+            L.append(f'  - {f["kind"]}: {_cell(f["detail"])} ({_cell(f["where"])})')
+        for f in loc:
+            L.append(f'  - {f["kind"]}: {_cell(f["detail"])}')
+        if implied:
+            L += ['', '  개소당 수량 x 개소 수를 모두 곱해 다시 합하면 기재된 합계와 다릅니다:', '', '  | 항목 | 기재 합계 | 다시 계산 | 차이 |', '  |---|---|---|---|']
+            for r in implied[:LIST_LIMIT]:
+                L.append(f'  | {_cell(r["공종"])} {_cell(r["규격"])} ({_cell(r["단위"])}) | {_fmt(r["recorded"])} | {r["implied"]:.3f} | {r["diff"]:+.3f} |')
+    if not any_issue:
+        L.append('- 읽은 집계 시트에서 곱셈·합계·위치조서와의 유형·개소 수 모두 어긋난 곳이 없습니다.')
+
+    # ⑤ 집계 합계 <-> 내역서
+    if res['bill']:
+        L += ['', '**⑤ 물량산출서 집계 합계 ↔ 내역서** (내역서 수량이 정수면 올림·반올림 처리는 일치로 봄)']
+        for b in res['bill']:
+            if b['rows'] is None:
+                L.append(f'- {_cell(b["sheet"])}: 내역서에서 같은 이름의 공종(제목 줄)을 찾지 못해 대조하지 못했습니다.')
+                continue
+            ok = [r for r in b['rows'] if r['판정'].startswith('일치')]
+            diff = [r for r in b['rows'] if r['판정'] == '차이']
+            miss = [r for r in b['rows'] if r['판정'].startswith('내역서에서 대응') and (r['집계'] or 0) != 0]
+            L.append(f'- **{_cell(b["sheet"])}**: 일치 {len(ok)}개(정수 처리 {len([r for r in ok if "처리" in r["판정"]])}개 포함), 차이 {len(diff)}개, 내역서에서 짝을 찾지 못한 항목 {len(miss)}개')
+            if diff:
+                L += ['', '  | 항목 | 집계 합계 | 내역서 | 차이 | 내역서 줄 |', '  |---|---|---|---|---|']
+                for r in diff[:LIST_LIMIT]:
+                    L.append(f'  | {_cell(r["공종"])} {_cell(r["규격"])} | {_fmt(r["집계"])} | {_fmt(r["내역서"])} | {_fmt(r["차이"])} | {_cell(r["내역서줄"])} |')
+            if miss:
+                L.append('  - 짝을 찾지 못한 항목(내역서에서 구조물별로 나누지 않고 다른 공종에 합산했을 수 있음): ' + ', '.join(f'{_cell(r["공종"])} {_cell(r["규격"])}' for r in miss[:12]))
+    L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도·횡단면도의 길이·면적 물량(포장, 측구 연장 등)은 아직 대조하지 못했습니다.']
+    return '\n'.join(L)

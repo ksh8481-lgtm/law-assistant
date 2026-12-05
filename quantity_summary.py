@@ -16,58 +16,91 @@ def norm(s):
     return re.sub(r'\s+', '', str(s or ''))
 
 
+DIM_RE = re.compile(r'\d+(?:\.\d+)?(?:\s*[xX×*]\s*\d+(?:\.\d+)?)+')
+
+
 def type_key(name):
-    """'1.0 x 0.8 x 3.2' / '( 1.0 X 0.8 X 3.2 )' / '1.0x0.8x3.2' -> (1.0, 0.8, 3.2). 치수가 없으면 None."""
-    nums = NUM_RE.findall(str(name or ''))
-    if len(nums) < 2:
+    """'1.0 x 0.8 x 3.2' / '( 1.0 X 0.8 X 3.2 )' / '1번 유형 (1.2x1.2x1.5)' -> 치수 튜플. 'a x b (x c)' 형식의 치수가 없으면 None(이름 속 다른 숫자는 읽지 않는다)."""
+    m = DIM_RE.search(str(name or ''))
+    if not m:
         return None
-    return tuple(float(n) for n in nums)
+    return tuple(float(n) for n in NUM_RE.findall(m.group(0)))
 
 
 def _close(a, b):
     return abs(a - b) <= max(QTY_TOL_ABS, QTY_TOL_REL * max(abs(a), abs(b)))
 
 
-def parse_summary_sheet(rows):
-    """read_grid 의 한 시트 rows([(줄번호, {열: 값})]) -> {'types': [...], 'items': [...], 'findings': [...]} 또는 (None, 이유)."""
-    header_i = None
-    for i, (rn, cells) in enumerate(rows):
-        type_cols = [c for c, v in cells.items() if isinstance(v, str) and TYPE_RE.match(v)]
-        if len(type_cols) >= 2:
-            header_i = i
-            break
-    if header_i is None:
-        return None, '유형 이름(1.0 x 0.8 x 3.2 같은 치수)이 있는 머리줄을 찾지 못했습니다.'
-    rn_h, hcells = rows[header_i]
-    type_cols = sorted(c for c, v in hcells.items() if isinstance(v, str) and TYPE_RE.match(v))
-    # 개소 수 줄: 바로 아래에서 유형 열에 숫자가 있는 줄
-    counts, count_i = {}, None
-    for j in range(header_i + 1, min(header_i + 4, len(rows))):
-        cells = rows[j][1]
-        if all(isinstance(cells.get(c), float) for c in type_cols[:2]):
-            counts = {c: cells[c] for c in type_cols if isinstance(cells.get(c), float)}
-            count_i = j
-            break
-    if count_i is None:
-        return None, '유형별 개소 수 줄을 찾지 못했습니다.'
-    # 공종·규격·단위·계 열 위치는 머리줄 위쪽의 라벨 줄에서
-    label_cols = {}
-    for k in range(max(0, header_i - 3), header_i + 1):
-        for c, v in rows[k][1].items():
+LABEL_WORDS = ('번호', '공종', '규격', '구분', '단위', '계', '합계', '비고', '품명')
+MAX_FAIL_RATIO = 0.30        # 읽은 칸 중 자체 산술이 이만큼 넘게 틀리면 서식을 잘못 이해한 것으로 보고 읽지 않는다(오탐 방지)
+
+
+def is_count_basis(x):
+    """수량 기준 값이 정수 개소 수(1, 2, 7 ...)인지. 연장(177.4m, 7.5m)이면 항목이 일부 구간에만 적용될 수 있어 '단위당 x 기준 = 계'가 항상 성립하지는 않는다."""
+    return abs(x - round(x)) < 1e-9 and 0 < x <= 200
+
+
+def _label_columns(rows):
+    """'공종·규격(또는 구분)·단위' 라벨이 있는 줄과 열 위치. -> (줄 index, {라벨: 열}) 또는 (None, None)"""
+    for i, (rn, cells) in enumerate(rows[:12]):
+        found = {}
+        for c, v in cells.items():
             if isinstance(v, str):
                 t = norm(v)
-                for key, words in (('공종', ('공종',)), ('규격', ('규격',)), ('단위', ('단위',)), ('계', ('계',))):
-                    if t in words and key not in label_cols:
-                        label_cols[key] = c
-    if not all(k in label_cols for k in ('공종', '규격', '단위')):
-        return None, '공종·규격·단위 열 머리글을 찾지 못했습니다.'
+                for key, words in (('공종', ('공종',)), ('규격', ('규격', '구분')), ('단위', ('단위',)), ('계', ('계', '합계'))):
+                    if t in words and key not in found:
+                        found[key] = c
+        if all(k in found for k in ('공종', '규격', '단위')):
+            return i, found
+    return None, None
+
+
+def parse_summary_sheet(rows):
+    """유형별 집계 시트를 읽는다. 라벨 줄(공종·규격·단위·계) 아래의 '수치만 있는 한 줄'을 수량 기준 줄(개소 수 또는 연장)로 보고,
+    그 열마다 (단위당 수량, 계) 두 칸으로 읽는다. 서식을 확신할 수 없으면 (None, 이유)를 돌려준다."""
+    li, label_cols = _label_columns(rows)
+    if li is None:
+        return None, '공종·규격·단위 라벨이 있는 머리줄을 찾지 못했습니다.'
+    unit_col = label_cols['단위']
     sum_col = label_cols.get('계')
-    types = [{'name': re.sub(r'\s+', ' ', hcells[c]).strip(), 'key': type_key(hcells[c]), 'count': counts[c], 'col': c} for c in type_cols if c in counts]
+    # 수량 기준 줄: 라벨 줄 아래 6줄 안에서 라벨 열이 비어 있고 숫자만 있는 줄
+    numeric_rows = []
+    for j in range(li + 1, min(li + 7, len(rows))):
+        cells = rows[j][1]
+        label_filled = any(isinstance(cells.get(label_cols[k]), (str, float)) for k in ('공종', '규격', '단위') if k in label_cols) or isinstance(cells.get(label_cols['공종'] - 1), (str, float))
+        nums = {c: v for c, v in cells.items() if isinstance(v, float) and c > unit_col and (sum_col is None or c < sum_col)}
+        if nums and not label_filled and not any(isinstance(v, str) for c, v in cells.items() if c > unit_col):
+            numeric_rows.append((j, nums))
+        elif label_filled and numeric_rows:
+            break
+    if len(numeric_rows) != 1:
+        return None, ('수량 기준(개소 수·연장) 줄을 찾지 못했습니다.' if not numeric_rows else '수량 기준 줄이 여러 개라 서식을 확신할 수 없습니다.')
+    count_i, nums = numeric_rows[0]
+    type_cols = sorted(nums)
+    if any(b - a < 2 for a, b in zip(type_cols, type_cols[1:])):
+        return None, '유형 열이 (단위당 수량, 계) 두 칸씩 놓여 있지 않습니다.'
+    # 유형 이름: 라벨 줄과 수량 기준 줄 사이의 글자(치수가 있으면 우선), 없으면 라벨 줄의 같은 열 글자
+    types = []
+    for c in type_cols:
+        between = ' '.join(re.sub(r'\s+', ' ', str(rows[k][1][c])).strip() for k in range(li + 1, count_i) if isinstance(rows[k][1].get(c), str))
+        head = re.sub(r'\s+', ' ', str(rows[li][1].get(c, ''))).strip() if isinstance(rows[li][1].get(c), str) and norm(rows[li][1].get(c)) not in LABEL_WORDS else ''
+        if type_key(between):
+            name, key = between, type_key(between)
+        elif type_key(head):
+            name, key = (head + (' ' + between if between else '')).strip(), type_key(head)
+        else:
+            name, key = (head + ' ' + between).strip() or f'열 {c}', None
+        types.append({'name': name, 'key': key, 'count': nums[c], 'col': c})
+    names = [t['name'] for t in types]
+    if len(set(names)) != len(names):                                       # 같은 이름이 있으면 열 위치로 구분한다
+        for t in types:
+            t['name'] = f'{t["name"]} (열 {t["col"]})'
     items, findings, cur_kind = [], [], ''
+    checked = failed = 0
     for rn, cells in rows[count_i + 1:]:
         spec = str(cells.get(label_cols['규격'], '')).strip()
         kind = str(cells.get(label_cols['공종'], '')).strip()
-        unit = str(cells.get(label_cols['단위'], '')).strip()
+        unit = str(cells.get(unit_col, '')).strip()
         if kind:
             cur_kind = kind
         if '여기까지' in norm(spec) or '여기까지' in norm(kind):
@@ -85,17 +118,29 @@ def parse_summary_sheet(rows):
         item = {'공종': cur_kind, '규격': spec, '단위': unit, 'per_type': per, 'sum': cells.get(sum_col) if sum_col and isinstance(cells.get(sum_col), float) else None, 'row': rn,
                 'subtotal': is_subtotal}                                        # 합계 행(철근 합계 등)은 내역서 대조용으로만 쓴다
         items.append(item)
-        # 스스로 검증
         count_of = {t['name']: t['count'] for t in types}
         total_sum = 0.0
         for name, v in per.items():
-            if v['unit_qty'] is not None and v['total'] is not None and not _close(v['unit_qty'] * count_of[name], v['total']):
-                findings.append({'kind': '집계 산술 불일치', 'detail': f'{cur_kind} {spec} / 유형 {name}: 개소당 {v["unit_qty"]:g} x {count_of[name]:g}개소 = {v["unit_qty"] * count_of[name]:.3f}, 기재 계 {v["total"]:g}', 'where': f'행 {rn}'})
+            if v['unit_qty'] is not None and v['total'] is not None:
+                checked += 1
+                if not _close(v['unit_qty'] * count_of[name], v['total']):
+                    failed += 1
+                    by_count = is_count_basis(count_of[name])
+                    findings.append({'kind': '집계 산술 불일치' if by_count else '집계 산술 차이(참고)',
+                                     'detail': f'{cur_kind} {spec} / 유형 {name}: 단위당 {v["unit_qty"]:g} x {count_of[name]:g} = {v["unit_qty"] * count_of[name]:.3f}, 기재 계 {v["total"]:g}'
+                                               + ('' if by_count else ' (연장 기준 시트라 일부 구간에만 적용하는 항목일 수 있음)'), 'where': f'행 {rn}'})
             if v['total'] is not None:
                 total_sum += v['total']
-        if item['sum'] is not None and not _close(total_sum, item['sum']):
-            findings.append({'kind': '집계 합계 불일치', 'detail': f'{cur_kind} {spec}: 유형별 계의 합 {total_sum:.3f}, 기재 합계 {item["sum"]:g}', 'where': f'행 {rn}'})
-    return {'types': types, 'items': items, 'findings': findings, 'has_sum_col': sum_col is not None}, None
+        if item['sum'] is not None and not is_subtotal:
+            checked += 1
+            if not _close(total_sum, item['sum']):
+                failed += 1
+                findings.append({'kind': '집계 합계 불일치', 'detail': f'{cur_kind} {spec}: 유형별 계의 합 {total_sum:.3f}, 기재 합계 {item["sum"]:g}', 'where': f'행 {rn}'})
+    if not items:
+        return None, '항목 줄을 찾지 못했습니다.'
+    if checked >= 6 and failed >= 3 and failed / checked > MAX_FAIL_RATIO:
+        return None, f'자체 산술이 {failed}/{checked}칸에서 맞지 않아 서식을 잘못 이해했을 가능성이 커 읽지 않았습니다.'
+    return {'types': types, 'items': items, 'findings': findings, 'has_sum_col': sum_col is not None, 'checked': checked}, None
 
 
 # ------------------------------------------------------------------ 위치조서(개소 수의 근거) <-> 집계 시트
@@ -104,9 +149,8 @@ def parse_location_totals(rows):
     header = None
     for rn, cells in rows:
         tcols = {c: v for c, v in cells.items() if isinstance(v, str) and TYPE_RE.match(v)}
-        if len(tcols) >= 2:
+        if len(tcols) >= 2 and (header is None or len(tcols) > len(header)):             # 유형 이름이 가장 많이 늘어선 줄(위쪽에 2~3개짜리 곁줄이 있을 수 있다)
             header = tcols
-            break
     if header is None:
         return None, '유형 이름이 있는 머리줄을 찾지 못했습니다.'
     for rn, cells in rows:
@@ -179,14 +223,24 @@ def compare_drawing_to_summary(page, summary):
     items = summary['items']
     used = set()
     for m in page.get('material') or []:
-        kind, spec, unit = _kind(m['공종']), _spec(m['규격']), norm(m['단위']).upper().replace('³', '3').replace('²', '2')
+        kind, spec = _kind(m['공종']), _spec(m['규격'])
         best, best_score = None, 0.0
+        if not spec:                                                            # 규격이 없는 항목은 같은 공종의 규격 없는 항목이 하나뿐일 때만 짝짓는다(여럿이면 어느 것인지 알 수 없다)
+            same = [idx for idx, it in enumerate(items) if t['name'] in it['per_type'] and idx not in used and not it.get('subtotal') and _kind(it['공종']) == kind and not _spec(it['규격'])]
+            if len(same) > 1:
+                out['rows'].append({'공종': m['공종'], '규격': m['규격'], '도면': m['수량'], '집계': None, '판정': '짝짓기 모호(규격 없음)'})
+                continue
+            if len(same) == 1:
+                best, best_score = same[0], 1.0
         for idx, it in enumerate(items):
+            if best is not None:
+                break
             if t['name'] not in it['per_type'] or idx in used or it.get('subtotal'):
                 continue
             ik, isp = _kind(it['공종']), _spec(it['규격'])
             if ik != kind:
-                continue
+                if not (isp == spec and _similar(ik, kind) >= 0.66):                  # AI 가 글자를 잘못 읽은 경우(거푸집 -> 거부집)는 규격이 같으면 같은 공종으로 본다
+                    continue
             score = 1.0 if isp == spec else _similar(isp, spec)
             if score > best_score:
                 best, best_score = idx, score
@@ -197,6 +251,14 @@ def compare_drawing_to_summary(page, summary):
         it = items[best]
         q = it['per_type'][t['name']]['unit_qty']
         row = {'공종': m['공종'], '규격': m['규격'], '도면': m['수량'], '집계': q, '집계규격': it['규격'], '단위': m['단위']}
+        du, su = unit_class(m['단위']), unit_class(it['단위'])
+        if du and su and du != su:                                              # 단위 종류가 다르면(KG 대 TON 등) 수량을 비교하지 않는다
+            row['판정'] = '단위 다름'
+            row['메모'] = f'도면 단위 {m["단위"]} / 집계 단위 {it["단위"]}'
+            out['rows'].append(row)
+            continue
+        if _kind(it['공종']) != kind:
+            row['공종메모'] = f'도면 공종명 {m["공종"]} / 집계 {it["공종"]} (글자 판독 차이로 보고 같은 항목으로 짝지음)'
         if best_score < 1.0:
             row['판정'] = '규격 다름'
             row['메모'] = f'도면 규격 {m["규격"]} / 집계 규격 {it["규격"]}'
@@ -212,7 +274,7 @@ def compare_drawing_to_summary(page, summary):
 
 
 # ------------------------------------------------------------------ 집계 합계 <-> 내역서 수량(정수 올림·반올림 허용)
-UNIT_CLASS = {'M3': 'vol', '㎥': 'vol', 'M2': 'area', '㎡': 'area', 'TON': 'weight', '톤': 'weight', 'T': 'weight', 'EA': 'count', '조': 'count', '개': 'count', '개소': 'count', '본': 'count', 'M': 'len'}
+UNIT_CLASS = {'M3': 'vol', '㎥': 'vol', 'M2': 'area', '㎡': 'area', 'TON': 'weight', '톤': 'weight', 'T': 'weight', 'KG': 'weight_kg', '㎏': 'weight_kg', 'EA': 'count', '조': 'count', '개': 'count', '개소': 'count', '본': 'count', 'M': 'len'}
 # 집계의 공종·규격 -> 내역서 품명·규격에 들어 있어야 하는 말(여러 개면 하나만 있어도 됨). 건설 실무에서 같은 것으로 쓰는 말만 둔다.
 ITEM_TOKENS = {'콘크리트': ('레미콘', '콘크리트'), '레미콘': ('레미콘', '콘크리트'), '거푸집': None, '철근': ('철근',), '스틸그레이팅': ('스틸그레이팅',), '주철뚜껑': ('주철뚜껑',),
                '맨홀뚜껑': ('맨홀뚜껑', '주철뚜껑'), '터파기': ('터파기',), '되메우기': ('되메우기',), '잔토': ('잔토', '사토')}
@@ -276,12 +338,16 @@ def compare_summary_to_bill(summary, bill_rows):
                 continue
             grade, label = classify_quantity(it['sum'], b['qty'])
             pairs.append((grade, abs(b['qty'] - it['sum']), ii, bi, label))
-    pairs.sort()
-    taken_i, taken_b, result = set(), set(), {}
+    # 후보가 적은 항목부터 가장 좋은 짝을 배정한다(탐욕 배정이 후보 많은 항목에게 유일한 짝을 빼앗기지 않게)
+    cands = {}
     for grade, diff, ii, bi, label in pairs:
-        if ii in taken_i or bi in taken_b:
+        cands.setdefault(ii, []).append((grade, diff, bi, label))
+    taken_b, result = set(), {}
+    for ii in sorted(cands, key=lambda k: (len(cands[k]), min(c[0] for c in cands[k]), k)):
+        free = [c for c in cands[ii] if c[2] not in taken_b]
+        if not free:
             continue
-        taken_i.add(ii)
+        grade, diff, bi, label = min(free)
         taken_b.add(bi)
         result[ii] = (bi, label)
     out = []
@@ -307,6 +373,8 @@ def implied_totals(summary):
     for it in summary['items']:
         if it.get('subtotal'):
             continue
+        if not all(is_count_basis(counts[n]) for n, v in it['per_type'].items() if v['unit_qty'] is not None):
+            continue                                                                  # 연장 기준 시트는 다시 곱해 합하지 않는다(일부 구간 적용 항목이 있을 수 있음)
         implied = sum(v['unit_qty'] * counts[n] for n, v in it['per_type'].items() if v['unit_qty'] is not None)
         row = {'공종': it['공종'], '규격': it['규격'], '단위': it['단위'], 'recorded': it['sum'], 'implied': implied}
         out.append(row)

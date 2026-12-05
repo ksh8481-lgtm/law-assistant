@@ -30,6 +30,7 @@ import award_engine
 import award_reverse
 from doc_extract import extract_text_from_file
 import estimate_check
+import drawing_pipeline
 
 app = Flask(__name__)
 CORS(app)
@@ -2368,7 +2369,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         filenames_by_category = {cat: [] for cat in DESIGN_DOC_LABELS}
         extracted_text_combined = ""
         uploaded_genai_files = []
-        estimate_inputs, quantity_inputs = [], []          # 코드 대조용 엑셀(내역서·물량산출서) - 대조가 끝날 때까지 임시 파일을 지우지 않는다
+        estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
 
         total_files = len(saved_files)
         for n, (file_key, file_info) in enumerate(saved_files.items(), 1):
@@ -2392,27 +2393,37 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     estimate_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_quantity' and fname.lower().endswith(('.xlsx', '.xls')):
                     quantity_inputs.append({'path': path, 'name': fname})
+                elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
+                    drawing_inputs.append({'path': path, 'name': fname})
                 else:
                     try:
                         os.remove(path)
                     except Exception:
                         pass
 
-        # 내역서·물량산출서를 코드로 검산·대조한다(수량·금액은 AI가 아니라 프로그램이 계산). 실패해도 검토 전체는 계속한다.
+        # 내역서·물량산출서·도면을 코드로 검산·대조한다(수량·금액은 AI가 아니라 프로그램이 계산, AI 는 도면 표 글자 옮겨 적기만). 실패해도 검토 전체는 계속한다.
         code_check = {'markdown': '', 'notes': []}
-        if estimate_inputs or quantity_inputs:
-            _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
-            try:
-                code_check = estimate_check.analyze(estimate_inputs, quantity_inputs)
-            except Exception as e:
-                print(f"[Design Review] 코드 대조 실패: {type(e).__name__}: {e}")
-                code_check = {'markdown': '- ⚠️ 내역서·물량산출서 코드 대조 중 오류가 나 건너뛰었습니다. AI 검토 결과만 제공합니다.', 'notes': []}
-            finally:
-                for it in estimate_inputs + quantity_inputs:
-                    try:
-                        os.remove(it['path'])
-                    except Exception:
-                        pass
+        drawing_check = {'markdown': '', 'notes': []}
+        try:
+            if estimate_inputs or quantity_inputs:
+                _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
+                try:
+                    code_check = estimate_check.analyze(estimate_inputs, quantity_inputs)
+                except Exception as e:
+                    print(f"[Design Review] 코드 대조 실패: {type(e).__name__}: {e}")
+                    code_check = {'markdown': '- ⚠️ 내역서·물량산출서 코드 대조 중 오류가 나 건너뛰었습니다. AI 검토 결과만 제공합니다.', 'notes': []}
+            if drawing_inputs or quantity_inputs:
+                try:
+                    drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
+                except Exception as e:
+                    print(f"[Design Review] 도면 대조 실패: {type(e).__name__}: {e}")
+                    drawing_check = {'markdown': '- ⚠️ 도면 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.', 'notes': []}
+        finally:
+            for it in estimate_inputs + quantity_inputs + drawing_inputs:
+                try:
+                    os.remove(it['path'])
+                except Exception:
+                    pass
 
         _dr_stage(job_id, "국가건설기준(KDS/KCS)과 부처 지침을 찾는 중입니다")
         kcsc_context = ""
@@ -2468,6 +2479,14 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         - {' 및 '.join(missing)}이(가) 첨부되지 않아 물량 대조가 불가능합니다. "📐 물량 대조 결과" 섹션에는 어떤 자료가 부족해서 대조를 못 했는지만 명시하고, 표는 만들지 마십시오(자료 없이 물량을 추정해서 표를 지어내지 마십시오).
         """
 
+        if drawing_check.get('markdown') and has_drawing:
+            quantity_check_instruction = """
+        [물량 대조 검증 - 프로그램 도면 대조 결과 사용]
+        - 프로그램이 도면의 재료표·철근표를 읽어 물량산출서·내역서와 대조한 결과가 아래 "[프로그램이 직접 계산한 도면 대조 결과]"에 있습니다. 이 결과가 도면 기준 물량 대조의 근거이므로, 도면 이미지를 직접 보고 개략 물량을 산출하는 표는 만들지 마십시오.
+        - "📐 물량 대조 결과" 섹션에는 그 결과 중 중요한 불일치(수량 차이, 개소 수 누락, 규격 오기 등)를 등급 판정(🔴/🟡)에 맞춰 요약·해석만 쓰십시오. 숫자는 결과에 있는 값을 그대로 인용하고 새로 계산하지 마십시오.
+        - 프로그램이 대조하지 못한 항목(평면도·횡단면도의 길이·면적 등)은 "확인불가"로 표기하고 임의로 숫자를 만들어내지 마십시오.
+        """
+
         system_instruction = f"""
         당신은 대한민국 최고 권위의 국가기술자격 기술사(토목/건축/안전)이자 건설공사 설계도서 심사 위원장입니다.
         제공된 설계 성과물(설계보고서/설계내역서/물량산출서/설계도면)과 KCSC 국가건설기준(KDS/KCS) 데이터, 그리고 업로드된 부처별 실무 지침을 바탕으로 정밀 교차 검증을 수행하세요.
@@ -2499,6 +2518,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         내역서 ↔ 물량산출서 표를 새로 만들지 말고, "📐 물량 대조 결과"에는 설계도면 기준의 대조만 쓰십시오(이 결과는 보고서 앞부분에 별도로 첨부됩니다).
         """
 
+        drawing_check_block = ""
+        if drawing_check.get('markdown'):
+            drawing_check_block = f"""
+        [프로그램이 직접 계산한 도면 대조 결과 - 사실로 취급(도면의 표 글자는 AI 가 옮겨 적었고 두 번 읽어 같은 값만 확정)]
+        {drawing_check['markdown'][:12000]}
+
+        위 결과의 숫자·차이·판정은 프로그램이 계산한 값입니다. 다시 계산하거나 바꾸지 말고, '판독 불확실'로 분류된 항목은 단정하지 말고 원본 도면 확인이 필요하다고 쓰십시오.
+        """
+
         prompt = f"""
         [공사 기본 정보]
         - 공사명: {project_name}
@@ -2509,6 +2537,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         [첨부된 문서 종류]
         {doc_summary}
         {code_check_block}
+        {drawing_check_block}
         {kcsc_context}
 
         {guideline_context}
@@ -2551,9 +2580,13 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
+        front = []
         if code_check.get('markdown'):
-            final_text = ("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown']
-                          + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + final_text)
+            front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
+        if drawing_check.get('markdown'):
+            front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (도면 표 글자는 AI 판독, 대조·계산은 프로그램)\n\n" + drawing_check['markdown'])
+        if front:
+            final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + final_text
 
         JOBS[job_id] = {
             "status": "completed",

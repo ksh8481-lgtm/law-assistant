@@ -66,6 +66,7 @@ jobs:
           python test_design_review.py
           python test_drawing_tables.py
           python test_quantity_summary.py
+          python test_drawing_pipeline.py
           python test_law_budget.py
           python test_qa_retrieval.py
           python test_pdf_digest.py

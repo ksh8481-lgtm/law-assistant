@@ -12,7 +12,7 @@ import unittest
 import app as appmod
 import doc_extract
 import gemini_client as gc
-from test_estimate_check import SIMPLE_HEAD, make_xlsx
+from test_estimate_check import SIMPLE_HEAD, TWO_ROW_HEAD, make_xlsx
 
 
 class FakeResp:
@@ -156,6 +156,107 @@ class DesignReviewFlowTests(FlowBase):
         d = self.run_review([('file_estimate', old, '옛내역서.xls')])
         self.assertIn('.xls', d['result'])
         self.assertIn('xlsx', d['result'])
+
+
+class DrawingFlowTests(FlowBase):
+    """도면 PDF + 물량산출서 + 내역서를 함께 올리는 전체 흐름(AI 는 가짜). 실제 도면 대조 로직은 test_drawing_pipeline.py 에서 시험한다."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        import drawing_pipeline as dp
+        from test_drawing_pipeline import page_data
+        self.dp, self.page_data = dp, page_data
+        self._read = dp._default_read_page
+        self.reads = []
+
+        def fake_read(path, idx):
+            self.reads.append(idx)
+            d = self.page_data(callouts=[{'mark': '1', 'dia': 'H13', 'length': '4,600', 'count': '9'}])
+            return d, d, None
+        dp._default_read_page = fake_read
+
+    def tearDown(self):
+        self.dp._default_read_page = self._read
+        super().tearDown()
+
+    def files(self, with_pdf=True):
+        import pymupdf
+        from test_quantity_summary import location_rows, summary_rows
+        out = []
+        if with_pdf:
+            doc = pymupdf.open()
+            doc.new_page(width=420, height=297)
+            p = os.path.join(self.dir, 'd.pdf')
+            doc.save(p)
+            doc.close()
+            out.append(('file_drawing', p, '집수정상세도.pdf'))
+        q = os.path.join(self.dir, 'q.xlsx')
+        make_xlsx(q, {'집수정집계': summary_rows(), '집수정조서': location_rows()})
+        b = os.path.join(self.dir, 'b.xlsx')
+        make_xlsx(b, {'내역서': TWO_ROW_HEAD + [['5.집 수 정 설 치', None, 0, None, 0, 500, 0, 100, 0, 200, 0, 200],
+                                                  ['레미콘타설(펌프카)', '철 근', 11, '㎥', 100, 1100, 100, 1100, 0, 0, 0, 0],
+                                                  ['레미콘타설(펌프카)', '무 근', 1, '㎥', 100, 100, 100, 100, 0, 0, 0, 0]]})
+        return out + [('file_quantity', q, '배수공.xlsx'), ('file_estimate', b, '내역서.xlsx')]
+
+    def test_drawing_comparison_section_is_attached_after_the_spreadsheet_check(self):
+        d = self.run_review(self.files())
+        self.assertEqual(d['status'], 'completed', d)
+        res = d['result']
+        self.assertIn('## 🧮 프로그램 검산·대조 결과', res)
+        self.assertIn('## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조', res)
+        self.assertTrue(res.index('🧮') < res.index('📐') < res.index('AI 설계도서 검토 의견') < res.index('## AI 의견'))
+        self.assertIn('본수 표기 9 / 표 21', res)                                              # 도면 안 불일치(두 번 읽어 확정)
+        self.assertEqual(self.reads, [0])
+        prompt = self.prompts[0]
+        self.assertIn('프로그램이 직접 계산한 도면 대조 결과', prompt)
+        self.assertIn('도면 이미지를 직접 보고 개략 물량을 산출하는 표는 만들지 마십시오', prompt)      # AI 눈대중 물량 표 대신 프로그램 결과 사용
+
+    def test_stage_reports_drawing_pages_and_temp_files_are_removed(self):
+        self.run_review(self.files())
+        time.sleep(0.2)
+        self.assertTrue(any('도면 1/1쪽' in s for s in self.stages), self.stages)
+        self.assertEqual([p for p in self.temp_paths if os.path.exists(p)], [])
+
+    def test_spreadsheets_without_drawings_still_get_summary_and_bill_checks(self):
+        d = self.run_review(self.files(with_pdf=False))
+        res = d['result']
+        self.assertIn('## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조', res)
+        self.assertIn('④ 물량산출서 집계 시트 점검', res)
+        self.assertIn('⑤ 물량산출서 집계 합계 ↔ 내역서', res)
+        self.assertEqual(self.reads, [])
+
+    def test_a_crash_in_the_drawing_step_does_not_stop_the_review(self):
+        orig = self.dp.analyze_project
+        self.dp.analyze_project = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('boom'))
+        try:
+            d = self.run_review(self.files())
+        finally:
+            self.dp.analyze_project = orig
+        self.assertEqual(d['status'], 'completed')
+        self.assertIn('도면 대조 중 오류가 나 건너뛰었습니다', d['result'])
+        self.assertIn('## AI 의견', d['result'])
+        time.sleep(0.2)
+        self.assertEqual([p for p in self.temp_paths if os.path.exists(p)], [])
+
+    def test_cad_drawings_are_explained(self):
+        dwg = os.path.join(self.dir, 'a.dwg')
+        with open(dwg, 'wb') as f:
+            f.write(b'AC1015')
+        d = self.run_review([('file_drawing', dwg, '도면.dwg')])
+        self.assertIn('CAD 에서 PDF 로 출력', d['result'])
+        self.assertEqual(self.reads, [])
+
+    def test_without_any_comparable_input_the_report_is_just_the_ai_text(self):
+        txt = os.path.join(self.dir, 'r.txt')
+        with open(txt, 'w', encoding='utf-8') as f:
+            f.write('설계보고서')
+        d = self.run_review([('file_report', txt, '보고서.txt')])
+        self.assertEqual(d['result'], self.ai_text)
+        self.assertNotIn('도면 대조 결과', self.prompts[0])
 
 
 class SpreadsheetReadingTests(FlowBase):

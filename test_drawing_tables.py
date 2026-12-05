@@ -226,5 +226,161 @@ class ReadingTests(unittest.TestCase):
         os.rmdir(d)
 
 
+class ConsensusTests(unittest.TestCase):
+    def page(self, h16='0.025'):
+        mat = json.loads(json.dumps(MATERIAL))
+        mat['rows'][3][3] = h16
+        return {'title': '집수정 시험', 'structure': '1.0 X 1.0', 'tables': [mat, rebar_table(good_rebar_rows())], 'rebar_callouts': []}
+
+    def test_a_finding_seen_in_both_reads_is_confirmed(self):
+        c = dt.consensus(self.page('0.020'), self.page('0.020'))
+        self.assertEqual([f['kind'] for f in c['confirmed']], ['재료표 철근량 != 철근표'])
+        self.assertEqual(c['uncertain'], [])
+        self.assertEqual(c['disagreements'], [])
+
+    def test_a_misread_that_appears_once_is_uncertain_not_confirmed(self):
+        """실제 사례: 한 번은 0.183 으로(오독) 읽어 철근표와 같아 보였고, 한 번은 0.163 으로 읽었다."""
+        c = dt.consensus(self.page('0.025'), self.page('0.020'))
+        self.assertEqual(c['confirmed'], [])
+        self.assertEqual([f['kind'] for f in c['uncertain']], ['재료표 철근량 != 철근표'])
+        self.assertIn('두 번째 읽기에서만', c['uncertain'][0]['why'])
+        self.assertEqual([(d['규격'], d['1차'], d['2차']) for d in c['disagreements']], [('H16', 0.025, 0.020)])
+
+    def test_without_a_second_read_nothing_is_confirmed(self):
+        c = dt.consensus(self.page('0.020'), None)
+        self.assertFalse(c['second_read'])
+        self.assertEqual(c['confirmed'], [])
+        self.assertIn('두 번째 읽기를 하지 못해', c['uncertain'][0]['why'])
+
+    def test_missing_item_in_second_read_is_a_disagreement(self):
+        b = self.page()
+        b['tables'][0]['rows'] = b['tables'][0]['rows'][:3]                           # 2차에서는 H16 줄이 빠짐
+        c = dt.consensus(self.page(), b)
+        self.assertEqual([d['규격'] for d in c['disagreements']], ['H16'])
+
+    def test_same_finding_with_comma_versus_period_notation_is_still_confirmed(self):
+        """AI 가 5,200 을 한 번은 5,200 으로, 한 번은 5.200 으로 옮겨도 같은 지적이다(표기만 다름)."""
+        def page(text):
+            p = {'title': 't', 'tables': [rebar_table(good_rebar_rows())], 'rebar_callouts': [{'mark': '2', 'dia': 'H16', 'length': text, 'count': '5'}]}
+            return p
+        c = dt.consensus(page('2,500'), page('2.500'))
+        self.assertEqual(len(c['confirmed']), 1)
+        self.assertEqual(c['uncertain'], [])
+
+    def test_spec_text_that_changes_between_reads_is_reported_but_quantity_agreement_is_visible(self):
+        a, b = self.page(), self.page()
+        a['tables'][0]['rows'].append(['주철뚜껑', '1300X13000X70', '조', '1.00', ''])
+        b['tables'][0]['rows'].append(['주철뚜껑', '1300X1300X70', '조', '1.00', ''])
+        c = dt.consensus(a, b)
+        self.assertEqual(len(c['disagreements']), 1)
+        d = c['disagreements'][0]
+        self.assertEqual((d['1차'], d['2차']), (1.0, 1.0))                                  # 수량은 같고
+        self.assertEqual(d['spec2'], '1300X1300X70')                                       # 규격 글자만 다르게 읽힘
+
+    def test_second_read_uses_a_different_resolution_and_level(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'x.pdf')
+        doc = pymupdf.open()
+        doc.new_page(width=420, height=297)
+        doc.save(p)
+        doc.close()
+        sizes = []
+
+        def fake(png, prompt):
+            sizes.append(len(png))
+            return json.dumps({'upright': True, 'title': 't', 'tables': [{'name': '재료표', 'columns': ['공종', '규격', '단위', '수량'], 'rows': [['레미콘', 'A', 'M3', '1']]}]})
+        a, b, why = dt.read_page_twice(p, generate=fake)
+        self.assertIsNone(why)
+        self.assertEqual(len(sizes), 2)
+        self.assertGreater(sizes[1], sizes[0])                                           # 2차는 더 높은 해상도
+        self.assertEqual(b['rotation_used'], a['rotation_used'])
+        os.remove(p)
+        os.rmdir(d)
+
+    def test_failure_of_the_second_read_is_reported_but_first_is_kept(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'y.pdf')
+        doc = pymupdf.open()
+        doc.new_page(width=420, height=297)
+        doc.save(p)
+        doc.close()
+        calls = []
+
+        def fake(png, prompt):
+            calls.append(1)
+            if len(calls) > 1:
+                raise RuntimeError('boom')
+            return json.dumps({'upright': True, 'tables': [{'name': '재료표', 'columns': ['공종', '규격', '단위', '수량'], 'rows': [['레미콘', 'A', 'M3', '1']]}]})
+        a, b, why = dt.read_page_twice(p, generate=fake)
+        self.assertIsNone(b)
+        self.assertIn('RuntimeError', why)
+        self.assertTrue(a['tables'])
+        os.remove(p)
+        os.rmdir(d)
+
+
+class CodexReviewTests(unittest.TestCase):
+    """2026-12-05 Codex 검토 지적을 재현하는 시험."""
+
+    def test_both_total_rows_are_checked_and_a_disagreement_between_them_is_reported(self):
+        rows = good_rebar_rows()
+        rows[5][6] = '0.055'                                                    # 합계 줄
+        rows[6][6] = '0.057 Ton'                                                # TOTAL 줄이 다름
+        f = dt.check_rebar_table(rebar_table(rows))['findings']
+        self.assertTrue(any(x['kind'] == '합계 중량 불일치' for x in f), f)
+
+    def test_wrong_sum_row_is_reported_even_when_the_total_row_is_right(self):
+        rows = good_rebar_rows()
+        rows[5][6] = '0.058'                                                    # 합계 줄이 틀리고 TOTAL 줄(0.055)은 맞음
+        f = dt.check_rebar_table(rebar_table(rows))['findings']
+        self.assertTrue(any(x['kind'] == '합계 중량 불일치' and '합계는' in x['detail'] for x in f), f)
+
+    def test_large_pages_are_rendered_within_a_pixel_budget(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'big.pdf')
+        doc = pymupdf.open()
+        doc.new_page(width=2384, height=3370)                                   # A0
+        doc.save(p)
+        doc.close()
+        png = dt.render_page_png(p, 0, dpi=230, rotation=0)
+        pix = pymupdf.Pixmap(png)
+        self.assertLessEqual(pix.width * pix.height, dt.MAX_RENDER_PIXELS * 1.02)
+        os.remove(p)
+        os.rmdir(d)
+
+    def test_a_normal_a3_page_keeps_the_requested_resolution(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'a3.pdf')
+        doc = pymupdf.open()
+        doc.new_page(width=842, height=1191)
+        doc.save(p)
+        doc.close()
+        pix = pymupdf.Pixmap(dt.render_page_png(p, 0, dpi=170, rotation=0))
+        self.assertAlmostEqual(pix.width, 842 / 72 * 170, delta=2)              # 보통 크기 쪽은 해상도를 낮추지 않는다(올림으로 1픽셀 차이는 있을 수 있다)
+        os.remove(p)
+        os.rmdir(d)
+
+    def test_malformed_ai_structure_raises_a_clear_error_instead_of_a_crash_in_analysis(self):
+        bad = {'title': 't', 'tables': [{'name': '철근표', 'columns': None, 'rows': None}, 'x', None]}
+        r = dt.analyze_page(bad)                                                # 예외 없이 빈 결과
+        self.assertEqual(r['findings'], [])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

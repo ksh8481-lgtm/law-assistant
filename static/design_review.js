@@ -139,14 +139,14 @@ document.addEventListener('DOMContentLoaded', () => {
                 const jobId = data.jobId;
 
                 // 2. 상태 폴링 (Polling, 2초 간격, 최대 5분 = 150회 시도 후 포기)
-                const MAX_POLL_ATTEMPTS = 150;
+                const MAX_POLL_ATTEMPTS = 450;      // 2초 간격 x 450 = 15분(도면 수십 쪽을 두 번씩 읽으면 8분 이상 걸릴 수 있다. 예전 5분 한도는 작은 입력에도 196초가 걸린 실측으로 부족했다)
                 let pollCount = 0;
                 while (true) {
                     await new Promise(resolve => setTimeout(resolve, 2000));
                     pollCount++;
 
                     if (pollCount > MAX_POLL_ATTEMPTS) {
-                        throw new Error("응답 시간이 너무 오래 걸립니다 (5분 초과). 서버가 지연 중일 수 있으니 잠시 후 다시 시도해주세요.");
+                        throw new Error("응답 시간이 너무 오래 걸립니다 (15분 초과). 서버가 지연 중일 수 있으니 잠시 후 다시 시도해주세요.");
                     }
 
                     const statusRes = await fetch(`/api/analyze/status/${jobId}`);

@@ -11,6 +11,7 @@ import math
 import re
 
 DEFAULT_DPI = 170
+MAX_RENDER_PIXELS = 10_000_000       # 쪽 하나를 그릴 때 최대 화소(RGB 약 30MB). A0 도면을 230dpi 로 그리면 8천만 화소라 메모리 512MB 를 넘는다 -> 큰 쪽은 해상도를 낮춘다
 ROTATIONS = (270, 0, 90, 180)         # 실측: 이 공사 도면은 가로 도면이 세로 용지에 90° 돌아가 있어 270 으로 세운다. 다르면 AI 가 알려 주는 대로 다시 시도한다.
 WEIGHT_TOL = 0.0011                   # 톤. 도면의 중량은 소수 셋째 자리까지 적는다(예: 0.1445 -> 0.145). 반올림 차이만 허용
 LENGTH_TOL_M = 0.0006                 # 미터. 도면은 길이를 mm 또는 소수 셋째 자리(m)까지 적는다
@@ -94,12 +95,15 @@ def render_page_png(pdf_path, page_index=0, dpi=DEFAULT_DPI, rotation=270):
     try:
         pg = doc[page_index]
         pg.set_rotation(rotation)
+        w_in, h_in = pg.rect.width / 72.0, pg.rect.height / 72.0
+        if w_in * h_in * dpi * dpi > MAX_RENDER_PIXELS:                      # 큰 도면은 화소 수 상한에 맞춰 해상도를 낮춘다(작은 글자는 덜 또렷해질 수 있다)
+            dpi = max(60, int((MAX_RENDER_PIXELS / (w_in * h_in)) ** 0.5))
         return pg.get_pixmap(dpi=dpi).tobytes('png')
     finally:
         doc.close()
 
 
-def read_tables(png_bytes, generate=None, model=None):
+def read_tables(png_bytes, generate=None, model=None, thinking_level='low'):
     """이미지에서 표를 옮겨 적는다. 돌려주는 값: AI 가 준 dict(검증 전). generate 는 시험용 가짜 주입.
     비용·시간 실측(gemini-3.8-flash, 2813x1989 PNG 283KB, thinking low): 약 7초, 입력 1.3k 출력 0.6k 토큰."""
     if generate is None:
@@ -108,7 +112,7 @@ def read_tables(png_bytes, generate=None, model=None):
 
         def generate(png, prompt):
             r = gc.generate([types.Part.from_bytes(data=png, mime_type='image/png'), prompt], model=model or gc.main_model(),
-                            json_mode=True, temperature=0, label='도면 표 판독', thinking_level='low')
+                            json_mode=True, temperature=0, label='도면 표 판독', thinking_level=thinking_level)
             return r.text
     raw = generate(png_bytes, PROMPT)
     try:
@@ -124,11 +128,11 @@ class DrawingReadError(Exception):
     """사용자에게 그대로 보여 줄 수 있는 말."""
 
 
-def read_pdf_page(pdf_path, page_index=0, generate=None, rotations=ROTATIONS):
+def read_pdf_page(pdf_path, page_index=0, generate=None, rotations=ROTATIONS, dpi=DEFAULT_DPI, thinking_level='low'):
     """PDF 한 쪽을 세워서 읽는다. AI 가 '똑바로 안 읽힌다(upright=false)'고 하면 다른 각도로 한 번씩 다시 시도한다(최대 len(rotations)번)."""
     last = None
     for rot in rotations:
-        data = read_tables(render_page_png(pdf_path, page_index, rotation=rot), generate=generate)
+        data = read_tables(render_page_png(pdf_path, page_index, dpi=dpi, rotation=rot), generate=generate, thinking_level=thinking_level)
         last = data
         if data.get('upright', True) is not False and data.get('tables'):
             data['rotation_used'] = rot
@@ -200,7 +204,7 @@ def check_rebar_table(table):
                 i_l = i
     i_uw, i_w = _find(cols, '단위중량'), _find(cols, '총중량')
     findings, groups, cur, all_rows = [], [], [], []
-    total_text = None
+    total_text, sum_text = None, None
 
     def get(row, i):
         return row[i] if i is not None and i < len(row) else None
@@ -215,7 +219,7 @@ def check_rebar_table(table):
             continue
         if '합계' in row_text and '소계' not in row_text:
             tw = get(row, i_w) or next((c for c in reversed(row) if c and re.search(r'\d', str(c))), None)
-            total_text = tw if tw is not None else total_text
+            sum_text = tw if tw is not None else sum_text
             groups.append({'합계행': True, 'text': tw, 'where': where(row)})
             continue
         if '소계' in row_text:
@@ -240,12 +244,12 @@ def check_rebar_table(table):
             findings.append({'kind': '길이x본수 불일치', 'detail': f'길이 {l_text} x 본수 {n_text} = {expected_m:,.3f}m 인데 총길이는 {t_text}', 'where': where(row)})
         cur.append({'직경': (str(d).strip() if d else ''), 'length_m': expected_m, 'text': t_text})
         all_rows.append({'mark': _norm(get(row, i_no)), 'dia': (str(d).strip() if d else ''), 'length_m': L_m, 'count': N, 'where': where(row)})
-    out = _finish_rebar(groups, findings, total_text)
+    out = _finish_rebar(groups, findings, total_text, sum_text)
     out['rows'] = all_rows
     return out
 
 
-def _finish_rebar(groups, findings, total_text):
+def _finish_rebar(groups, findings, total_text, sum_text=None):
     out_groups, sub_weights = [], []
     for g in groups:
         if not g.get('소계행'):
@@ -264,8 +268,12 @@ def _finish_rebar(groups, findings, total_text):
             sub_weights.append(weight)
         out_groups.append({'diameters': diameters, 'length_m': length_m, 'unit_weight': uw, 'weight': weight, 'computed': computed})
     total = parse_number(total_text)
-    if total is not None and sub_weights and abs(sum(sub_weights) - total) > WEIGHT_TOL:
-        findings.append({'kind': '합계 중량 불일치', 'detail': f'소계 {" + ".join(f"{w:.3f}" for w in sub_weights)} = {sum(sub_weights):.3f}톤 인데 합계는 {total_text}', 'where': '합계/TOTAL'})
+    for label, text in (('TOTAL', total_text), ('합계', sum_text)):                 # 표에 '합계' 줄과 'TOTAL' 줄이 둘 다 있으면 각각 소계의 합과 대조한다
+        val = parse_number(text)
+        if val is not None and sub_weights and abs(sum(sub_weights) - val) > WEIGHT_TOL:
+            findings.append({'kind': '합계 중량 불일치', 'detail': f'소계 {" + ".join(f"{w:.3f}" for w in sub_weights)} = {sum(sub_weights):.3f}톤 인데 {label}는 {text}', 'where': '합계/TOTAL'})
+    if total is None:
+        total = parse_number(sum_text)
     return {'groups': out_groups, 'total': total, 'findings': findings}
 
 
@@ -313,19 +321,107 @@ def check_material_vs_rebar(material, rebar):
     return findings
 
 
+def sanitize_tables(data):
+    """AI 가 준 구조가 약속과 다를 수 있다(열이 문자열 목록이 아님, 줄이 목록이 아님 등). 형식이 맞는 표만 남기고 버린 개수를 센다."""
+    clean, dropped = [], 0
+    raw = data.get('tables') if isinstance(data, dict) else None
+    for t in raw if isinstance(raw, list) else []:
+        if not isinstance(t, dict) or not isinstance(t.get('rows'), list) or not isinstance(t.get('columns'), list):
+            dropped += 1
+            continue
+        rows = [r for r in t['rows'] if isinstance(r, list)]
+        if len(rows) != len(t['rows']):
+            dropped += 1
+            continue
+        clean.append({'name': str(t.get('name') or ''), 'columns': [str(c) if c is not None else '' for c in t['columns']],
+                      'rows': [[c if isinstance(c, (str, int, float)) or c is None else str(c) for c in r] for r in rows]})
+    return clean, dropped
+
+
 def analyze_page(data):
     """read_pdf_page 결과 -> 검산 결과. 도면 안의 표만 사용한다."""
-    tables = data.get('tables') or []
+    tables, dropped = sanitize_tables(data)
     material_t = find_table(tables, '규격', '수량')
     rebar_t = find_table(tables, '직경', '본수')
     material = material_rows(material_t) if material_t else []
     result = {'title': data.get('title'), 'structure': data.get('structure'), 'scale': data.get('scale'),
-              'material': material, 'rebar': None, 'findings': []}
+              'material': material, 'rebar': None, 'findings': [], 'dropped_tables': dropped}
     if rebar_t:
         rebar = check_rebar_table(rebar_t)
         result['rebar'] = rebar
         result['findings'].extend(rebar['findings'])
-        result['findings'].extend(check_callouts_vs_table(data.get('rebar_callouts'), rebar))
+        callouts = [c for c in (data.get('rebar_callouts') or []) if isinstance(c, dict)] if isinstance(data.get('rebar_callouts'), list) else []
+        result['findings'].extend(check_callouts_vs_table(callouts, rebar))
         if material:
             result['findings'].extend(check_material_vs_rebar(material, rebar))
     return result
+
+
+# ------------------------------------------------------------------ 이중 읽기와 합의
+SECOND_DPI = 230
+SECOND_LEVEL = 'medium'
+
+
+def read_page_twice(pdf_path, page_index=0, generate=None, generate_b=None):
+    """같은 쪽을 두 번 읽는다(1차: 170dpi·사고 low, 2차: 230dpi·사고 medium). 돌려주는 값: (1차 결과, 2차 결과 또는 None, 2차 실패 이유 또는 None).
+    실측(금천지구 집수정 상세도 9-5): 1차 설정으로는 재료표 H16 0.163 을 0.183 으로 두 번 연속 잘못 읽었다(같은 이미지라 같은 오류).
+    그래서 해상도와 설정을 바꿔 한 번 더 읽고, 두 번 모두 같은 값만 확정으로 본다."""
+    a = read_pdf_page(pdf_path, page_index, generate=generate)
+    rot = a.get('rotation_used')
+    try:
+        b = read_pdf_page(pdf_path, page_index, generate=generate_b or generate, rotations=(rot,) if rot is not None else ROTATIONS, dpi=SECOND_DPI, thinking_level=SECOND_LEVEL)
+        return a, b, None
+    except Exception as e:                                           # 2차가 실패해도 1차 결과는 쓰되 '확정 아님'으로 표시한다
+        if getattr(e, 'kind', None) in ('credits', 'key'):
+            raise
+        return a, None, (getattr(e, 'user_message', None) or type(e).__name__)
+
+
+def _material_key(m):
+    return (_norm(m['공종']), _norm(m['규격']).upper())
+
+
+def consensus(data_a, data_b):
+    """두 번 읽은 결과를 합친다. 1차 분석을 기본으로 하고:
+    - confirmed: 두 번 모두 같은 지적(구분·내용 같음)
+    - uncertain: 한 번만 나온 지적(읽은 값이 달라서 생긴 것일 수 있음)
+    - disagreements: 재료표에서 두 번 읽은 수량이 서로 다른 항목(이 항목은 다른 표와의 불일치 판정에서 믿지 않는다)
+    data_b 가 None 이면 확정할 수 없으므로 모든 지적을 uncertain 으로 둔다."""
+    a = analyze_page(data_a)
+    out = {'analysis': a, 'second_read': data_b is not None, 'confirmed': [], 'uncertain': [], 'disagreements': []}
+    if data_b is None:
+        out['uncertain'] = [{**f, 'why': '두 번째 읽기를 하지 못해 확인되지 않음'} for f in a['findings']]
+        return out
+    b = analyze_page(data_b)
+    key = lambda f: (f['kind'], re.sub(r'(?<=\d)[.,](?=\d{3}(?!\d))', '', re.sub(r'\s+', '', f['detail'])))      # 5,200 과 5.200 은 같은 숫자(AI 가 쉼표/마침표를 다르게 옮김)
+    keys_b = {key(f) for f in b['findings']}
+    keys_a = {key(f) for f in a['findings']}
+    for f in a['findings']:
+        (out['confirmed'] if key(f) in keys_b else out['uncertain']).append(f if key(f) in keys_b else {**f, 'why': '두 번째 읽기에서는 나오지 않음(읽은 값이 달랐음)'})
+    for f in b['findings']:
+        if key(f) not in keys_a:
+            out['uncertain'].append({**f, 'why': '두 번째 읽기에서만 나옴(읽은 값이 달랐음)'})
+    import difflib
+    mb = {_material_key(m): m for m in b['material']}
+    used_b = set()
+    for m in a['material']:
+        other = mb.get(_material_key(m))
+        if other is None:                                            # 규격 글자가 읽을 때마다 조금 달라지는 경우: 같은 공종에서 가장 비슷한 규격
+            best, best_r = None, 0.0
+            for k, cand in mb.items():
+                if k in used_b or k[0] != _norm(m['공종']):
+                    continue
+                r = difflib.SequenceMatcher(None, k[1], _norm(m['규격']).upper()).ratio()
+                if r > best_r:
+                    best, best_r = cand, r
+            other = best if best_r >= 0.8 else None
+        if other is None:
+            out['disagreements'].append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': None})
+            continue
+        used_b.add(_material_key(other))
+        spec_diff = _norm(m['규격']).upper() != _norm(other['규격']).upper()
+        qty_diff = (m['수량'] is None) != (other['수량'] is None) or (m['수량'] is not None and abs(m['수량'] - other['수량']) > 1e-9)
+        if qty_diff or spec_diff:
+            out['disagreements'].append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': other['수량'], 'spec2': other['규격'] if spec_diff else None})
+    return out
+
