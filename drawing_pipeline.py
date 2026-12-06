@@ -134,6 +134,12 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS,
             analysis = cons['analysis']
             if analysis.get('dropped_tables'):
                 notes.append(f'도면 "{name}" {idx + 1}쪽: AI 응답 중 형식이 올바르지 않은 표 {analysis["dropped_tables"]}개는 무시했습니다.')
+            for key, msg in (('callouts_unresolved', '철근 상세도 표기 {n}개는 철근표 줄과 정확히 짝지을 수 없어(번호가 없고, 철근표가 없거나 일치하는 줄이 없음) 지적하지 않았습니다(확인 불가, 원본 도면에서 확인).'),):
+                n = analysis.get(key)
+                if n:
+                    notes.append(f'도면 "{name}" {idx + 1}쪽({(a.get("title") or "").strip()}): ' + msg.format(n=n))
+            if isinstance(a, dict) and a.get('callouts_unplaced'):
+                notes.append(f'도면 "{name}" {idx + 1}쪽({(a.get("title") or "").strip()}): 철근 상세도 표기 {a["callouts_unplaced"]}개는 이 장 또는 이웃 장의 것인데 어느 쪽인지 정할 수 없어 비교하지 않았습니다(이웃 장 쪽에도 같은 안내가 나올 수 있습니다).')
             if analysis['blocks'] or analysis['rebar']:
                 results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if str(path).lower().endswith('.dxf') else 'pdf'})
             elif skipped is not None:
@@ -210,7 +216,7 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
     finally:
         dxt.clear_cache()
     if any(p.get('source') == 'dxf' for p in pages):
-        notes.append('DXF 도면은 철근 상세도에 적힌 철근 표기(번호·직경·길이·본수)와 철근표의 대조를 하지 않았습니다(PDF 도면은 합니다). 재료표↔철근표, 철근표 산술, 물량산출서 집계와의 대조는 했습니다.')
+        notes.append('DXF 도면의 철근 상세도 표기는 직경·길이·본수가 한 줄에 모두 적힌 것(예: H16 L=5,200 N=14)만 비교했습니다. 번호(①)가 도형 안에 있어 읽지 못하므로, 직경·길이·본수가 모두 같은 철근표 줄이 있으면 일치로 보고 하나만 다른 줄이 딱 하나일 때만 불일치로 지적했습니다(그 밖의 표기는 확인 불가). 일부만 적힌 표기와 그림으로 된 표기는 비교하지 않았습니다.')
     if progress:
         progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
     summaries = find_summaries(quantity_inputs, notes)

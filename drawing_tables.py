@@ -326,6 +326,66 @@ def check_callouts_vs_table(callouts, rebar):
     return findings
 
 
+def check_unmarked_callouts_vs_table(callouts, rebar):
+    """번호(①)가 없는 철근 표기('H16 L=5,200 N=14')와 철근표 줄을 직경·길이·본수로 짝지어 대조한다(DXF 도면: 번호가 도형 안에 있어 글자로 읽히지 않음).
+    - 직경·길이·본수가 모두 같은 철근표 줄이 있으면 일치.
+    - 일치하지 않는 표기는, 아직 짝이 없는 줄 중 '직경·길이·본수 중 하나만 다른' 줄이 **딱 하나**이고 그 줄도 다른 표기의 후보가 아닐 때만 불일치로 지적한다.
+    - 그 밖에는 어느 줄의 표기인지 정할 수 없으므로 지적하지 않고 개수만 알린다(확인 불가).
+    반환: (지적 목록, 확인하지 못한 표기 수)."""
+    rows = [r for r in (rebar or {}).get('rows', []) if r.get('dia') and r.get('length_m') is not None and r.get('count') is not None]
+    cs, seen = [], set()
+    for c in callouts or []:
+        if _norm(c.get('mark')):
+            continue                                                       # 번호가 있는 표기는 check_callouts_vs_table 이 본다
+        key = (_norm(c.get('dia')).upper(), _norm(c.get('length')), _norm(c.get('count')))
+        cl, cn = meter_candidates(c.get('length')), parse_number(c.get('count'))
+        if not key[0] or not cl or cn is None or key in seen:
+            continue
+        seen.add(key)
+        cs.append({'dia': key[0], 'cl': cl, 'cn': cn, 'length': c.get('length'), 'count': c.get('count')})
+    if not cs:
+        return [], 0
+    if not rows:
+        return [], len(cs)                                                 # 비교할 철근표 줄이 없다: 대조하지 못했음을 알린다
+
+    def diff(c, r):
+        d = _norm(r['dia']).upper() != c['dia']
+        l = not any(abs(a - r['length_m']) <= LENGTH_TOL_M for a in c['cl'])
+        n = abs(c['cn'] - r['count']) > 1e-9
+        return d, l, n
+
+    used, rest = set(), []
+    for c in cs:
+        ex = [i for i, r in enumerate(rows) if not any(diff(c, r))]
+        if ex:
+            used.update(ex)
+        else:
+            rest.append(c)
+    cand = {}
+    for ci, c in enumerate(rest):
+        cand[ci] = [(i, diff(c, rows[i])) for i in range(len(rows)) if i not in used and sum(diff(c, rows[i])) == 1]
+    findings, unresolved = [], 0
+    for ci, c in enumerate(rest):
+        if len(cand[ci]) != 1:
+            unresolved += 1
+            continue
+        i, (d, l, n) = cand[ci][0]
+        if sum(1 for cj in cand if any(k == i for k, _ in cand[cj])) != 1:
+            unresolved += 1
+            continue
+        r = rows[i]
+        what = []
+        if d:
+            what.append(f'직경 표기 {c["dia"]} / 표 {r["dia"]}')
+        if l:
+            what.append(f'길이 표기 {c["length"]} / 표 {r["length_m"] * 1000:,.0f}mm')
+        if n:
+            what.append(f'본수 표기 {c["count"]} / 표 {r["count"]:g}')
+        findings.append({'kind': '철근 상세도 표기 != 철근표', 'detail': f'표기 {c["dia"]} L={c["length"]} N={c["count"]} (번호가 없어 나머지 값이 같은 철근표 줄로 짝지음): ' + ', '.join(what)
+                         + (f' [번호 {r["mark"]}]' if r.get('mark') else ''), 'where': r['where']})
+    return findings, unresolved
+
+
 # ------------------------------------------------------------------ 표끼리 대조(재료표 철근 <-> 철근표)
 def check_material_vs_rebar(material, rebar):
     """재료표의 철근 수량(톤)을 철근표 소계(직경별)와 대조한다. 직경 하나로 된 묶음만 직접 비교한다(여러 직경이 섞인 소계는 비교하지 않고 알린다)."""
@@ -391,12 +451,18 @@ def analyze_page(data):
     result = {'title': data.get('title'), 'structure': data.get('structure'), 'scale': data.get('scale'),
               'material': material, 'blocks': blocks, 'rebar': None, 'rebar_block': None, 'findings': [], 'dropped_tables': dropped,
               'other_tables': [t.get('name', '') for t in tables if t not in material_ts and t is not rebar_t]}
+    if not rebar_t and data.get('source') == 'dxf':
+        _, result['callouts_unresolved'] = check_unmarked_callouts_vs_table(data.get('rebar_callouts') if isinstance(data.get('rebar_callouts'), list) else [], None)
     if rebar_t:
         rebar = check_rebar_table(rebar_t)
         result['rebar'] = rebar
         result['findings'].extend(rebar['findings'])
         callouts = [c for c in (data.get('rebar_callouts') or []) if isinstance(c, dict)] if isinstance(data.get('rebar_callouts'), list) else []
         result['findings'].extend(check_callouts_vs_table(callouts, rebar))
+        if data.get('source') == 'dxf':                                     # 번호가 글자로 읽히지 않는 DXF 에서만(PDF 는 AI 가 번호까지 읽어 위의 검사를 쓴다)
+            unmarked, unresolved = check_unmarked_callouts_vs_table(callouts, rebar)
+            result['findings'].extend(unmarked)
+            result['callouts_unresolved'] = unresolved
         pick = None
         if len(blocks) == 1:
             pick = 0

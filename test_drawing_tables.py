@@ -150,6 +150,73 @@ class CalloutTests(unittest.TestCase):
         self.assertIn('rebar_callouts', dt.PROMPT)
 
 
+class UnmarkedCalloutTests(unittest.TestCase):
+    """DXF 는 번호(①)가 도형 안에 있어 글자로 읽히지 않는다. 직경·길이·본수로 철근표 줄과 짝지어 대조하되, 짝이 하나로 정해질 때만 지적한다."""
+
+    def rebar(self):
+        return dt.check_rebar_table(rebar_table(good_rebar_rows()))       # 1: H13 3,000 x10 / 2: H16 2,000 x5 / 3: H16 1,500 x4
+
+    def co(self, dia, length, count, mark=''):
+        return {'mark': mark, 'dia': dia, 'length': length, 'count': count}
+
+    def test_all_three_values_equal_is_a_match(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3,000', '10'), self.co('H16', '2,000', '5'), self.co('H16', '1,500', '4')], self.rebar())
+        self.assertEqual((f, n), ([], 0))
+
+    def test_one_differing_value_with_a_single_candidate_row_is_reported(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3,000', '12')], self.rebar())
+        self.assertEqual(n, 0)
+        self.assertEqual(len(f), 1)
+        self.assertIn('본수 표기 12 / 표 10', f[0]['detail'])
+        self.assertIn('번호 1', f[0]['detail'])
+        f, _ = dt.check_unmarked_callouts_vs_table([self.co('H13', '2,000', '5')], self.rebar())
+        self.assertIn('직경 표기 H13 / 표 H16', f[0]['detail'])
+
+    def test_two_candidate_rows_are_not_guessed(self):
+        # H16 L=1,800 N=5: 줄 2 는 길이만 다르고 줄 3 은 길이·본수가 다르다 -> 후보는 줄 2 하나
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H16', '1,800', '5')], self.rebar())
+        self.assertEqual(len(f), 1)
+        self.assertIn('번호 2', f[0]['detail'])
+        rows_two = dt.check_rebar_table(rebar_table(good_rebar_rows()))
+        rows_two['rows'].append(dict(rows_two['rows'][1], mark='9'))      # 줄 2 와 똑같은 줄이 하나 더 있으면 어느 줄인지 정할 수 없다
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H16', '2,000', '7')], rows_two)
+        self.assertEqual((f, n), ([], 1))
+
+    def test_two_values_differing_is_not_matched_to_any_row(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3,300', '12')], self.rebar())
+        self.assertEqual((f, n), ([], 1))
+
+    def test_two_callouts_competing_for_the_same_row_are_not_guessed(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3,000', '12'), self.co('H13', '3,000', '8')], self.rebar())
+        self.assertEqual((f, n), ([], 2))
+
+    def test_marked_and_partial_callouts_are_left_to_the_other_check(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3,000', '12', mark='1'), {'mark': '', 'dia': 'H13', 'length': '200', 'count': ''}], self.rebar())
+        self.assertEqual((f, n), ([], 0))
+
+    def test_period_notation_and_duplicates_are_tolerated(self):
+        f, n = dt.check_unmarked_callouts_vs_table([self.co('H13', '3.000', '10'), self.co('H13', '3.000', '10')], self.rebar())
+        self.assertEqual((f, n), ([], 0))
+
+    def test_analyze_page_includes_unmarked_findings_and_the_unresolved_count(self):
+        page = {'title': 't', 'source': 'dxf', 'tables': [rebar_table(good_rebar_rows())], 'rebar_callouts': [self.co('H16', '2,000', '9'), self.co('H13', '3,300', '12')]}
+        a = dt.analyze_page(page)
+        self.assertEqual([x['kind'] for x in a['findings']], ['철근 상세도 표기 != 철근표'])
+        self.assertEqual(a['callouts_unresolved'], 1)
+
+    def test_pdf_pages_do_not_get_the_unmarked_check(self):
+        page = {'title': 't', 'tables': [rebar_table(good_rebar_rows())], 'rebar_callouts': [self.co('H16', '2,000', '9')]}
+        a = dt.analyze_page(page)
+        self.assertEqual(a['findings'], [])
+        self.assertNotIn('callouts_unresolved', a)
+
+    def test_callouts_without_any_rebar_table_are_counted_as_unconfirmed(self):
+        self.assertEqual(dt.check_unmarked_callouts_vs_table([self.co('H16', '2,000', '9')], {'rows': []}), ([], 1))
+        mat = {'name': '재료표', 'columns': ['공종', '규격', '단위', '수량'], 'rows': [['철근', 'H16', 'TON', '0.039']]}
+        a = dt.analyze_page({'title': 't', 'source': 'dxf', 'tables': [mat], 'rebar_callouts': [self.co('H16', '2,000', '9'), self.co('H13', '1,000', '3')]})
+        self.assertEqual(a['callouts_unresolved'], 2)
+
+
 class MaterialVsRebarTests(unittest.TestCase):
     def analyze(self, rebar_rows, material=MATERIAL):
         return dt.analyze_page({'title': '집수정 시험', 'structure': '1.0 X 1.0', 'scale': 'S=1:30', 'tables': [material, rebar_table(rebar_rows)]})

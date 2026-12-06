@@ -181,7 +181,7 @@ class PipelineTests(Base):
         self.assertIn('CAD 파일에 적힌 글자를 프로그램이 그대로 읽은 값', r['markdown'])
         self.assertNotIn('AI가 이미지에서 옮겨 적은', r['markdown'])
         self.assertEqual(r['pages'][0]['source'], 'dxf')
-        self.assertTrue(any('철근 상세도에 적힌 철근 표기' in n for n in r['notes']))
+        self.assertTrue(any('철근 상세도 표기는 직경·길이·본수가 한 줄에' in n for n in r['notes']))
         self.assertEqual(dx._CACHE, {})                                                 # 읽은 도면 내용을 메모리에 남기지 않는다
 
     def test_dwg_is_only_a_message_and_a_broken_dxf_is_noted_and_skipped(self):
@@ -306,6 +306,53 @@ class LabelTests(Base):
         pages = dx.read_sheets(self.write(dxf(body)))
         self.assertEqual([p['title'] for p in pages], ['집수정상세도(9-1)'])
         self.assertEqual(len(pages[0]['tables']), 2)
+
+
+class CalloutTests(Base):
+    def sheet_with(self, x0, no, callouts):
+        body = SheetTests.sheet(self, x0, no, '1.0 X 1.0 X 0.8', '0.039')               # 철근표: 1 / H16 / 5,000 / 5
+        for i, c in enumerate(callouts):
+            body += text(x0 + 2 + i * 0.01, 3.5 - i * 0.1, c, 0.06)
+        return body
+
+    def test_callouts_are_read_per_sheet_and_partial_ones_are_skipped(self):
+        body = self.sheet_with(0, '9-1', ['H16 L=5,000 N= 5', 'H13 L=200', 'H13 N=13', 'L=150']) + self.sheet_with(30, '9-2', ['H13 L=1,600 N=5EA'])
+        pages = dx.read_sheets(self.write(dxf(body)))
+        self.assertEqual([[(c['dia'], c['length'], c['count']) for c in p['rebar_callouts']] for p in pages],
+                         [[('H16', '5,000', '5')], [('H13', '1,600', '5')]])
+
+    def test_a_callout_that_differs_from_the_rebar_table_is_found_end_to_end(self):
+        import drawing_pipeline as dp
+        body = self.sheet_with(0, '9-1', ['H16 L=5,000 N= 4'])                       # 표는 본수 5
+        r = dp.analyze_project([{'path': self.write(dxf(body), 'c.dxf'), 'name': 'c.dxf'}], [], [])
+        self.assertIn('본수 표기 4 / 표 5', r['markdown'])
+        ok = dp.analyze_project([{'path': self.write(dxf(self.sheet_with(0, '9-1', ['H16 L=5,000 N= 5'])), 'ok.dxf'), 'name': 'ok.dxf'}], [], [])
+        self.assertNotIn('철근 상세도 표기 != 철근표', ok['markdown'])
+
+    def test_an_unpairable_callout_is_reported_as_unconfirmed_not_as_a_finding(self):
+        import drawing_pipeline as dp
+        body = self.sheet_with(0, '9-1', ['H25 L=9,000 N= 3'])
+        r = dp.analyze_project([{'path': self.write(dxf(body), 'u.dxf'), 'name': 'u.dxf'}], [], [])
+        self.assertNotIn('철근 상세도 표기 != 철근표', r['markdown'])
+        self.assertTrue(any('확인 불가' in n and '1개' in n for n in r['notes']))
+
+    def test_a_callout_between_two_sheet_titles_is_not_assigned_to_either(self):
+        body = SheetTests.sheet(self, 0, '9-1', '1.0 X 1.0 X 0.8', '0.039') + SheetTests.sheet(self, 30, '9-2', '1.0 X 1.0 X 0.8', '0.039')
+        body += text(16, 3, 'H16 L=5,000 N= 4', 0.06)                                  # 두 제목(x=1, x=31)의 한가운데
+        pages = dx.read_sheets(self.write(dxf(body)))
+        self.assertEqual([p['rebar_callouts'] for p in pages], [[], []])
+        self.assertEqual([p['callouts_unplaced'] for p in pages], [1, 1])
+
+    def test_callouts_over_the_cap_are_counted_and_announced_not_silently_dropped(self):
+        old = dx.MAX_CALLOUTS
+        dx.MAX_CALLOUTS = 2
+        try:
+            body = self.sheet_with(0, '9-1', ['H16 L=5,000 N= 5', 'H16 L=5,000 N= 4', 'H16 L=5,000 N= 3', 'H16 L=5,000 N= 2'])
+            page = dx.read_sheets(self.write(dxf(body)))[0]
+        finally:
+            dx.MAX_CALLOUTS = old
+        self.assertEqual(len(page['rebar_callouts']), 2)
+        self.assertTrue(any('2개는 비교하지 않았습니다' in w for w in page['warnings']))
 
 
 if __name__ == '__main__':

@@ -655,7 +655,26 @@ def _structure_near(anchor, texts):
     return re.sub(r'\s+', ' ', best)
 
 
-def split_sheets(tables_pos, texts, fallback_title):
+_CALLOUT = re.compile(r'^\s*([A-Za-z]{1,2}\s?\d{1,2})\s+L\s*=\s*([\d][\d,\.]*)\s*(?:mm)?\s+N\s*=\s*(\d+)\s*(?:EA|개|본)?\s*$', re.I)
+MAX_CALLOUTS = 5000
+
+
+def _callouts(texts):
+    """철근 상세도의 철근 표기 'H16 L=5,200 N= 14'(직경·길이·본수가 한 글자열에 모두 있는 것만). 번호(①)는 글자가 아니라 도형 안에 있어 읽지 않는다.
+    일부만 적힌 표기('H13 L=200', 'H13 N=13')는 비교할 수 없어 건너뛴다. 반환: ([(표기 dict, (x, y))], 상한을 넘어 버린 개수)"""
+    out, over = [], 0
+    for t in texts:
+        m = _CALLOUT.match(t['text'])
+        if not m:
+            continue
+        if len(out) >= MAX_CALLOUTS:
+            over += 1                                   # 상한을 넘은 표기는 비교하지 않는다(조용히 버리지 않고 개수를 알린다)
+            continue
+        out.append(({'mark': '', 'dia': re.sub(r'\s+', '', m.group(1)).upper(), 'length': m.group(2).rstrip(',.'), 'count': m.group(3)}, (t['x'], t['y'])))
+    return out, over
+
+
+def split_sheets(tables_pos, texts, fallback_title, callouts_pos=()):
     """표 목록(위치 포함)을 장(시트)별로 나눈다. 장 제목이 둘 이상 있으면 표 중심에서 가장 가까운 제목의 장에 넣는다. 반환: [{'title','structure','scale','tables'}]"""
     anchors = _sheet_anchors(texts)
     scale_texts = [t for t in texts if re.search(r'S\s*=\s*1\s*:\s*\d+', t['text'])]
@@ -663,11 +682,19 @@ def split_sheets(tables_pos, texts, fallback_title):
         title, scale = _title_and_scale(texts, fallback_title)
         if anchors:
             (title, a), = anchors.items()
-        return [{'title': title, 'structure': _structure_near(next(iter(anchors.values())), texts) if anchors else '', 'scale': scale, 'tables': [t for t, _ in tables_pos]}]
-    sheets = {n: {'title': n.split('#')[0], 'structure': _structure_near(a, texts), 'scale': '', 'tables': []} for n, a in anchors.items()}
+        return [{'title': title, 'structure': _structure_near(next(iter(anchors.values())), texts) if anchors else '', 'scale': scale, 'tables': [t for t, _ in tables_pos],
+                 'callouts': [c for c, _ in callouts_pos], 'callouts_unplaced': 0}]
+    sheets = {n: {'title': n.split('#')[0], 'structure': _structure_near(a, texts), 'scale': '', 'tables': [], 'callouts': [], 'callouts_unplaced': 0} for n, a in anchors.items()}
     for tb, (cx, cy) in tables_pos:
         name = min(anchors, key=lambda n: math.hypot(anchors[n]['x'] - cx, anchors[n]['y'] - cy))
         sheets[name]['tables'].append(tb)
+    for co, (cx, cy) in callouts_pos:
+        dist = sorted((math.hypot(a['x'] - cx, a['y'] - cy), n) for n, a in anchors.items())
+        if len(dist) > 1 and dist[1][0] < dist[0][0] * 1.3:               # 두 장 제목에서 거의 같은 거리: 어느 장의 표기인지 정할 수 없다
+            sheets[dist[0][1]]['callouts_unplaced'] += 1
+            sheets[dist[1][1]]['callouts_unplaced'] += 1
+            continue
+        sheets[dist[0][1]]['callouts'].append(co)
     for n, a in anchors.items():
         near = [t for t in scale_texts if abs(t['x'] - a['x']) <= a['h'] * 10 and abs(t['y'] - a['y']) <= a['h'] * 4]
         if near:
@@ -724,14 +751,17 @@ def _read_pages(path, fallback_title):
         t.pop('x', None)
         t.pop('y', None)
     pages = []
-    for sh in split_sheets(found, texts, fallback_title):
+    callouts, over = _callouts(texts)
+    for sh in split_sheets(found, texts, fallback_title, callouts):
         if not sh['tables']:
             continue                                             # 표가 없는 장은 읽을 것이 없다(호출한 쪽이 '표를 찾지 못함'을 알린다)
         warns = []
         n_amb = sum(t.get('ambiguous', 0) for t in sh['tables'])
         if n_amb:
             warns.append(f'표 안에서 칸이 합쳐진 곳 {n_amb}군데가 선이 빠진 것인지 실제 병합인지 알 수 없어 칸마다 따로 읽었습니다. 해당 표는 원본 도면과 대조해 확인하세요.')
-        pages.append({'upright': True, 'title': sh['title'], 'scale': sh['scale'], 'structure': sh['structure'], 'tables': sh['tables'], 'rebar_callouts': [], 'source': 'dxf', 'warnings': warns})
+        if over:
+            warns.append(f'철근 표기가 너무 많아({MAX_CALLOUTS}개 초과) {over}개는 비교하지 않았습니다.')
+        pages.append({'upright': True, 'title': sh['title'], 'scale': sh['scale'], 'structure': sh['structure'], 'tables': sh['tables'], 'rebar_callouts': sh.get('callouts', []), 'callouts_unplaced': sh.get('callouts_unplaced', 0), 'source': 'dxf', 'warnings': warns})
     return pages
 
 
