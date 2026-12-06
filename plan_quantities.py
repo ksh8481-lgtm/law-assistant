@@ -64,6 +64,45 @@ def read_plan_items(tables):
     return items
 
 
+# ------------------------------------------------------------------ PDF(AI 판독): 두 번 읽어 같은 항목만 확정
+def _same_item(x, y):
+    if abs(x['qty'] - y['qty']) > 1e-9 or unit_class(x['unit']) != unit_class(y['unit']):
+        return False
+    sx, sy = re.sub(r'^d(?=\d)', '', _norm_text(x['spec'])), re.sub(r'^d(?=\d)', '', _norm_text(y['spec']))
+    if sx != sy:
+        return False
+    return _norm_text(x['name']) == _norm_text(y['name'])                              # 이름·규격·단위·수량이 모두 같아야 확정(비슷한 이름은 같다고 보지 않는다)
+
+
+def confirm_items(ia, ib):
+    """AI 가 같은 쪽을 두 번 읽은 항목 목록(ia, ib). 이름·규격·단위·수량이 두 번 모두 같은 항목만 확정한다. 반환: (확정 항목, 불확실 [{'a','b','why'}]).
+    ib 가 None(두 번째 읽기 실패)이면 모두 불확실이다."""
+    if ib is None:
+        return [], [{'a': it, 'b': None, 'why': '두 번째 읽기에 실패'} for it in ia]
+    used, confirmed, unsure = set(), [], []
+    left = []
+    for it in ia:
+        j = next((j for j, jt in enumerate(ib) if j not in used and _same_item(it, jt)), None)
+        if j is None:
+            left.append(it)
+        else:
+            used.add(j)
+            confirmed.append(it)
+    for it in left:                                                       # 같은 줄로 보이는데 값이 다른 것(이름·규격이 같고 수량·단위가 다름)을 짝지어 보여 준다
+        j = next((j for j, jt in enumerate(ib) if j not in used
+                  and _norm_text(it['name']) == _norm_text(jt['name'])
+                  and re.sub(r'^d(?=\d)', '', _norm_text(it['spec'])) == re.sub(r'^d(?=\d)', '', _norm_text(jt['spec']))), None)
+        if j is None:
+            unsure.append({'a': it, 'b': None, 'why': '두 번째 읽기에서 같은 항목이 나오지 않음'})
+        else:
+            used.add(j)
+            unsure.append({'a': it, 'b': ib[j], 'why': '두 번 읽은 값이 다름'})
+    for j, jt in enumerate(ib):
+        if j not in used:
+            unsure.append({'a': None, 'b': jt, 'why': '첫 번째 읽기에서 같은 항목이 나오지 않음'})
+    return confirmed, unsure
+
+
 # ------------------------------------------------------------------ 이름·규격 비교
 def _canon_numbers(s):
     def f(m):
@@ -75,7 +114,7 @@ def _canon_numbers(s):
 def _norm_text(s):
     """공백·괄호·쉼표를 없애고 소문자로. 규격 앞 글자(Ø·φ)를 떼고 숫자 표기(1.0 = 1)를 맞춘다."""
     t = re.sub(r'[\s()\[\],·:;]+', '', str(s if s is not None else '')).lower()
-    t = re.sub(r'[ø⌀φΦ]', '', t)
+    t = re.sub(r'[ø⌀φΦ]', '', t).replace('룸', '륨')          # AI 가 '플륨관'을 '플룸관'으로 읽는 흔한 오독을 같은 글자로 본다
     return _canon_numbers(t)
 
 

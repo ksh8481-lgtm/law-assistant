@@ -286,5 +286,89 @@ class LayerAlignmentTests(unittest.TestCase):
         self.assertEqual(items[0]['qty'], 5.0)
 
 
+class PdfPlanTests(unittest.TestCase):
+    """PDF 평면도: AI 가 두 번 읽은 값이 같은 항목만 확정해 대조한다. 실제 AI 판독(금천지구 06·03 평면도)에서 보인 오독('플룸관')을 합성했다."""
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def pdf(self):
+        import pymupdf
+        doc = pymupdf.open()
+        doc.new_page(width=420, height=297)
+        p = os.path.join(self.dir, '평면도.pdf')
+        doc.save(p)
+        doc.close()
+        return [{'path': p, 'name': '평면도.pdf'}]
+
+    def quantity(self):
+        q = os.path.join(self.dir, '물량.xlsx')
+        make_xlsx(q, {'플륨관위치조서': [[None, '플 륨 관 위 치 조 서'], [None, '번호', '위 치', '플륨관', None], [None, None, None, '400C', '600C'],
+                                      [None, 1.0, None, 100.0, 3.0], [None, '합 계', None, 174.4, 3.0]],
+                      '횡배수 위치조서': [[None, '횡 배 수 관 위 치 조 서'], [None, '라인', '번호', '위 치', None, '횡배수관(PE다중벽관)', None],
+                                       [None, None, None, None, None, 'Ø500', 'Ø600'], [None, '1라인', 1.0, None, None, 3.0, 1.3], [None, '합 계', None, None, None, 5.0, 1.3]]})
+        return [{'path': q, 'name': '물량.xlsx'}]
+
+    def page(self, rows):
+        return {'upright': True, 'title': '배수계획평면도(1)', 'structure': '', 'rebar_callouts': [],
+                'tables': [{'name': '수량집계표', 'columns': H6, 'rows': rows}]}
+
+    ROWS = [['', '횡배수관(PE다중벽관)', 'D500', 'm', '5.0', ''], ['', '', 'D600', 'm', '1.3', ''],
+            ['', '플룸관', '400C', 'm', '174.4', ''], ['', '', '600C', 'm', '3.0', '']]
+
+    def run_flow(self, a_rows, b_rows):
+        def read(path, idx):
+            return self.page(a_rows), (self.page(b_rows) if b_rows is not None else None), (None if b_rows is not None else '시험')
+        return dp.analyze_project(self.pdf(), self.quantity(), [], read_page=read)
+
+    def test_identical_reads_are_compared_and_an_ocr_spelling_variant_still_matches(self):
+        r = self.run_flow(self.ROWS, self.ROWS)
+        plan = r['plan']
+        v = {(x['name'], x['spec']): x for x in plan['items']}
+        self.assertEqual(v[('횡배수관(PE다중벽관)', 'D500')]['verdict'], '일치')
+        self.assertEqual(v[('횡배수관(PE다중벽관)', 'D600')]['verdict'], '일치')
+        self.assertEqual(v[('플룸관', '400C')]['verdict'], '일치')                          # '플룸관' 오독이어도 '플륨관' 위치조서와 맞춘다
+        self.assertEqual(v[('플룸관', '600C')]['verdict'], '일치')
+        self.assertEqual(plan['unsure'], [])
+        self.assertEqual(plan['sources'], ['pdf'])
+        self.assertIn('두 번 모두 같은 항목만', r['markdown'])
+
+    def test_a_value_that_differs_between_the_two_reads_is_not_compared(self):
+        b = [list(x) for x in self.ROWS]
+        b[0][4] = '6.0'                                                                       # 두 번째 읽기에서 5.0 -> 6.0
+        r = self.run_flow(self.ROWS, b)
+        plan = r['plan']
+        names = [(x['name'], x['spec']) for x in plan['items']]
+        self.assertNotIn(('횡배수관(PE다중벽관)', 'D500'), names)                               # 어느 쪽 값으로도 대조하지 않는다
+        self.assertEqual(len(plan['unsure']), 1)
+        self.assertEqual(plan['unsure'][0]['why'], '두 번 읽은 값이 다름')
+        self.assertIn('두 번 읽은 값이 달라 대조하지 않은 평면도 항목 1개', r['markdown'])
+        self.assertIn('6.0', r['markdown'])
+
+    def test_a_similar_name_is_not_taken_as_the_same_item(self):
+        b = [list(x) for x in self.ROWS]
+        b[0][1] = '종배수관(PE다중벽관)'                                                         # 횡 -> 종 오독은 같은 항목으로 보지 않는다
+        r = self.run_flow(self.ROWS, b)
+        self.assertEqual(len(r['plan']['unsure']), 4)
+
+    def test_duplicate_rows_in_a_different_order_are_still_confirmed(self):
+        a = [['', '플룸관', '400C', 'm', '1.0', ''], ['', '플룸관', '400C', 'm', '2.0', '']]
+        b = [a[1], a[0]]
+        items, unsure = pq.confirm_items(pq.read_plan_items([tbl(H6, a)]), pq.read_plan_items([tbl(H6, b)]))
+        self.assertEqual((len(items), unsure), (2, []))
+
+    def test_report_says_agreement_of_two_reads_is_not_proof(self):
+        r = self.run_flow(self.ROWS, self.ROWS)
+        self.assertIn('원본과 같다는 보증은 아니고', r['markdown'])
+
+    def test_ocr_fold_makes_the_two_spellings_equal_names(self):
+        self.assertEqual(pq._norm_text('U형 플룸관'), pq._norm_text('U형 플륨관'))
+
+    def test_when_the_second_read_failed_nothing_is_confirmed(self):
+        r = self.run_flow(self.ROWS, None)
+        self.assertEqual(r['plan']['items'], [])
+        self.assertEqual(len(r['plan']['unsure']), 4)
+        self.assertIn('두 번째 읽기에 실패', r['markdown'])
+
+
 if __name__ == '__main__':
     unittest.main()
