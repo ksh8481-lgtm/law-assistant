@@ -2377,7 +2377,10 @@ def _earthwork_report(earthwork_inputs, quantity_inputs):
             r['notes'] = list(r['notes']) + [f'엑셀 "{sk}"는 읽지 못했거나 .xlsx가 아니라서 집계표 값 대조에서 뺐습니다.' for sk in skipped]
         if r.get('recognized'):
             results.append(r)
-    return earthwork_check.markdown(results) if results else ''
+    if not results:
+        return ''
+    earthwork_check.cross_check_all(results)
+    return earthwork_check.markdown(results)
 
 
 def run_design_review(job_id, project_name, project_domain, review_modes, additional_notes, saved_files):

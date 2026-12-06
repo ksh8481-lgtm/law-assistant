@@ -12,6 +12,8 @@ import math
 import re
 import unicodedata
 
+import haul_check
+
 MAX_PAGES = 80
 MAX_FINDINGS = 40
 ROW_TOL_BASE = 0.01                 # 체적은 소수 둘째 자리까지 찍히므로 반올림 오차 하한
@@ -376,9 +378,11 @@ def analyze_pdf(path, name=None, grids=None):
 def analyze_pages(pages, name, grids=None, total_pages=None):
     """쪽별 글자 -> {'recognized', 'findings', 'stats', 'excel', 'notes'}. 토공량계산서가 아니면 recognized=False."""
     notes = []
-    if not looks_like_earthwork(pages):
-        return {'recognized': False, 'notes': []}
     if not any(p.strip() for p in pages):
+        return {'recognized': False, 'notes': []}
+    if haul_check.is_haul(pages):                                   # 토량운반계산서는 표 모양이 달라 따로 읽는다
+        return haul_check.analyze_pages(pages, name, total_pages)
+    if not looks_like_earthwork(pages):
         return {'recognized': False, 'notes': []}
     sections, unread = parse_tables(pages)
     cumulative = parse_cumulative(pages)
@@ -402,15 +406,37 @@ def analyze_pages(pages, name, grids=None, total_pages=None):
         notes.append('토공량집계표를 찾지 못했습니다.')
     if unmatched:
         notes.append('집계표에서 짝을 찾지 못한 계산서 열: ' + ', '.join(unmatched[:8]))
-    return {'recognized': True, 'name': name, 'pages': len(pages), 'findings': findings, 'excel': excel,
-            'stats': dict(st, cum_rows=ncum, summary_items=len(summary), tab_matched=matched), 'notes': notes}
+    return {'recognized': True, 'kind': 'earth', 'name': name, 'pages': len(pages), 'findings': findings, 'excel': excel,
+            'stats': dict(st, cum_rows=ncum, summary_items=len(summary), tab_matched=matched), 'notes': notes,
+            '_summary': summary, '_cumulative': cumulative}
+
+
+def cross_check_all(results):
+    """토량운반계산서가 있으면 같이 올린 토공량계산서와 대조해 운반 결과에 덧붙인다(제자리에서 고친다)."""
+    hauls = [r for r in results if r.get('kind') == 'haul']
+    works = [r for r in results if r.get('kind') == 'earth']
+    for h in hauls:
+        if not works:
+            h['notes'].append('토공량계산서를 같이 올리지 않아 총 운반량·횡무대·누적 운반량을 토공량계산서와 대조하지 못했습니다.')
+            continue
+        if len(works) > 1:
+            h['notes'].append('토공량계산서가 여러 개라 어느 것과 대조할지 정할 수 없어 대조하지 않았습니다.')
+            continue
+        f, notes, n = haul_check.cross_check(h, works[0])
+        h['findings'] = h['findings'] + f
+        h['notes'] = h['notes'] + notes
+        h['stats']['cross'] = n
+    return results
 
 
 def markdown(results):
     """analyze_pdf 결과들(recognized 만) -> 보고서 글."""
-    out = ['## 🏗️ 토공량계산서 검산(프로그램이 직접 계산)',
-           '토공량계산서 PDF의 글자를 그대로 읽어 줄별 체적·소계·총계·집계표를 계산해 대조했습니다(AI가 아닙니다). 적힌 숫자끼리의 일치만 확인하며, 단면적 값 자체가 횡단면도와 맞는지는 확인하지 않습니다.']
+    out = ['## 🏗️ 토공량·토량운반 계산서 검산(프로그램이 직접 계산)',
+           '토공량·토량운반 계산서 PDF의 글자를 그대로 읽어 줄별 체적·소계·총계·집계표를 계산해 대조했습니다(AI가 아닙니다). 적힌 숫자끼리의 일치만 확인하며, 단면적 값 자체가 횡단면도와 맞는지는 확인하지 않습니다.']
     for r in results:
+        if r.get('kind') == 'haul':
+            out.extend(haul_check.section(r))
+            continue
         st = r['stats']
         out.append(f'\n### {r["name"]}')
         out.append(f'- 검산한 것: 측점 줄 {st["rows"]:,}개 × 열 {st["cells"]:,}칸, 소계·총계 {st["sums"]:,}건, 누가토량 줄 {st["cum_rows"]:,}개, 집계표 항목 {st["summary_items"]}개(계산서 총계와 짝지은 것 {st["tab_matched"]}개)')

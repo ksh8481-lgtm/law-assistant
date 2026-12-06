@@ -306,7 +306,7 @@ class EarthworkFlowTests(FlowBase):
         d = self.run_review([('file_quantity', self.pdf('t.pdf', pages), '토공량계산서.pdf'), ('file_quantity', q, '물량산출서.xlsx')])
         self.assertEqual(d['status'], 'completed', d)
         res = d['result']
-        self.assertIn('## 🏗️ 토공량계산서 검산', res)
+        self.assertIn('## 🏗️ 토공량·토량운반 계산서 검산', res)
         self.assertIn('0+05.8000', res)                                       # 틀린 줄이 사실(숫자 차이)로 나온다
         self.assertTrue(res.index('🧮') < res.index('🏗️') < res.index('AI 설계도서 검토 의견'))
         self.assertTrue(any('토공량계산서를 프로그램으로 검산' in s for s in self.stages), self.stages)
@@ -327,7 +327,7 @@ class EarthworkFlowTests(FlowBase):
         p = self.pdf('x.pdf', ['공사 개요\n일반 문서입니다'])
         d = self.run_review([('file_quantity', p, '설명.pdf')])
         self.assertEqual(d['status'], 'completed', d)
-        self.assertNotIn('토공량계산서 검산', d['result'])
+        self.assertNotIn('계산서 검산', d['result'])
 
 
 class SpreadsheetReadingTests(FlowBase):
