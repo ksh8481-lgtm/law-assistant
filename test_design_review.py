@@ -323,6 +323,63 @@ class EarthworkFlowTests(FlowBase):
         self.assertEqual(d['status'], 'completed', d)
         self.assertIn('엑셀 "깨진.xlsx"는 읽지 못했거나', d['result'])
 
+    def xsection_pdf(self, name, n=1):
+        import pymupdf
+        doc = pymupdf.open()
+        pg = doc.new_page(width=842, height=1191)
+        for i in range(n):
+            x = 50 + 130 * i
+            pg.draw_rect(pymupdf.Rect(x, 100, x + 116.9, 100 + 191.3), width=0.84)
+        p = os.path.join(self.dir, name)
+        doc.save(p)
+        doc.close()
+        return p
+
+    def test_cross_section_pdf_is_compared_with_the_earthwork_sheet(self):
+        import json
+        import xsection_check
+        from test_earthwork_check import make_pages
+        pages, _ = make_pages()
+        calls = []
+
+        def fake(png, prompt, level):
+            calls.append(level)
+            vals = {k: '' for k in xsection_check.KEYS}
+            vals['흙깎기·토사'] = '5.43'                                         # 계산서(합성)의 0+01.5000 토사는 6.0
+            return json.dumps({'upright': True, 'station': '0+1.50', 'values': vals}, ensure_ascii=False)
+        orig = xsection_check._generate_default
+        xsection_check._generate_default = fake
+        orig_min = xsection_check.FOREIGN_MIN_CELLS
+        xsection_check.FOREIGN_MIN_CELLS = 100                                   # 같은 표 두 개뿐이라 "파일 전체 불일치" 요약이 끼어들지 않게
+        try:
+            d = self.run_review([('file_quantity', self.pdf('t.pdf', pages), '토공량계산서.pdf'),
+                                 ('file_drawing', self.xsection_pdf('x.pdf', 2), '횡단면도.pdf')])
+        finally:
+            xsection_check._generate_default = orig
+            xsection_check.FOREIGN_MIN_CELLS = orig_min
+        self.assertEqual(d['status'], 'completed', d)
+        res = d['result']
+        self.assertIn('## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조', res)
+        self.assertIn('5.43', res)
+        self.assertTrue(res.index('🏗️') < res.index('📐 횡단면도') < res.index('AI 설계도서 검토 의견'))
+        self.assertEqual(calls.count('low'), 2)                              # 표마다 두 번(해상도·설정을 바꿔)
+        self.assertTrue(any('횡단면도 표 1/2' in s for s in self.stages), self.stages)
+        time.sleep(0.2)
+        self.assertEqual([p for p in self.temp_paths if os.path.exists(p)], [])
+
+    def test_cross_section_without_earthwork_sheet_makes_no_ai_call(self):
+        import xsection_check
+        calls = []
+        orig = xsection_check._generate_default
+        xsection_check._generate_default = lambda *a, **k: calls.append(1)
+        try:
+            d = self.run_review([('file_drawing', self.xsection_pdf('x.pdf', 2), '횡단면도.pdf')])
+        finally:
+            xsection_check._generate_default = orig
+        self.assertEqual(d['status'], 'completed', d)
+        self.assertEqual(calls, [])
+        self.assertIn('토공량계산서(글자 PDF)를 물량산출서 칸에 같이 올리지 않아', d['result'])
+
     def test_other_pdf_in_quantity_slot_is_ignored(self):
         p = self.pdf('x.pdf', ['공사 개요\n일반 문서입니다'])
         d = self.run_review([('file_quantity', p, '설명.pdf')])

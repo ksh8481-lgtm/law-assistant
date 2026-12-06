@@ -2357,6 +2357,18 @@ DESIGN_DOC_LABELS = {
 }
 
 
+def _is_cross_section(path):
+    """도면 PDF 가 횡단면도(측점별 수량 표 틀이 앞쪽에 있음)인지. 12MB 넘는 파일은 열지 않는다."""
+    try:
+        import os
+        import xsection_check
+        if os.path.getsize(path) > 12 * 1024 * 1024:
+            return False
+        return xsection_check.looks_like_cross_section(path)
+    except Exception:
+        return False
+
+
 def _earthwork_report(earthwork_inputs, quantity_inputs):
     """물량산출서 칸의 PDF 중 토공량계산서를 찾아 프로그램으로 검산한 보고서 글(없으면 빈 글)."""
     import earthwork_check
@@ -2378,9 +2390,16 @@ def _earthwork_report(earthwork_inputs, quantity_inputs):
         if r.get('recognized'):
             results.append(r)
     if not results:
-        return ''
+        return '', []
     earthwork_check.cross_check_all(results)
-    return earthwork_check.markdown(results)
+    return earthwork_check.markdown(results), results
+
+
+def _xsection_report(xsection_inputs, earthwork_results, job_id):
+    """횡단면도 PDF 의 측점별 수량 표를 AI 가 옮겨 적고(표마다 두 번), 같이 올린 토공량계산서의 단면적과 프로그램이 대조한 글(없으면 빈 글)."""
+    import xsection_check
+    r = xsection_check.analyze(xsection_inputs, earthwork_results, progress=lambda text: _dr_stage(job_id, text))
+    return r.get('markdown') or ''
 
 
 def run_design_review(job_id, project_name, project_domain, review_modes, additional_notes, saved_files):
@@ -2396,6 +2415,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         extracted_text_combined = ""
         uploaded_genai_files = []
         estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
+        xsection_inputs = []                                                   # 도면 칸의 횡단면도 PDF(측점별 수량 표가 있는 것) - 토공량계산서와 대조한다
         earthwork_inputs = []                                                  # 물량산출서 칸에 올라온 PDF(토공량계산서일 수 있음) - 글자를 읽어 프로그램이 검산한다
 
         total_files = len(saved_files)
@@ -2424,6 +2444,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     quantity_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_quantity' and fname.lower().endswith('.pdf'):
                     earthwork_inputs.append({'path': path, 'name': fname})
+                elif category == 'file_drawing' and fname.lower().endswith('.pdf') and _is_cross_section(path):
+                    xsection_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
                     drawing_inputs.append({'path': path, 'name': fname})
                 else:
@@ -2435,7 +2457,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         # 내역서·물량산출서·도면을 코드로 검산·대조한다(수량·금액은 AI가 아니라 프로그램이 계산, AI 는 도면 표 글자 옮겨 적기만). 실패해도 검토 전체는 계속한다.
         code_check = {'markdown': '', 'notes': []}
         drawing_check = {'markdown': '', 'notes': []}
-        earthwork_md = ''
+        earthwork_md, xsection_md, earthwork_results = '', '', []
         try:
             if estimate_inputs or quantity_inputs:
                 _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
@@ -2453,11 +2475,17 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             if earthwork_inputs:
                 try:
                     _dr_stage(job_id, "토공량계산서를 프로그램으로 검산하는 중입니다")
-                    earthwork_md = _earthwork_report(earthwork_inputs, quantity_inputs)
+                    earthwork_md, earthwork_results = _earthwork_report(earthwork_inputs, quantity_inputs)
                 except Exception as e:
                     print(f"[Design Review] 토공량계산서 검산 실패: {type(e).__name__}: {e}")
+            if xsection_inputs:
+                try:
+                    xsection_md = _xsection_report(xsection_inputs, earthwork_results, job_id)
+                except Exception as e:
+                    print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
+                    xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
         finally:
-            for it in estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs:
+            for it in estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
                 try:
                     os.remove(it['path'])
                 except Exception:
@@ -2623,6 +2651,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if earthwork_md:
             front.append(earthwork_md)
+        if xsection_md:
+            front.append(xsection_md)
         if drawing_check.get('markdown'):
             front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (대조·계산은 프로그램, PDF 도면의 표만 AI가 옮겨 적음)\n\n" + drawing_check['markdown'])
         if front:

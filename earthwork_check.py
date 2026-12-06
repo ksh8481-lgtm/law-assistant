@@ -408,7 +408,7 @@ def analyze_pages(pages, name, grids=None, total_pages=None):
         notes.append('집계표에서 짝을 찾지 못한 계산서 열: ' + ', '.join(unmatched[:8]))
     return {'recognized': True, 'kind': 'earth', 'name': name, 'pages': len(pages), 'findings': findings, 'excel': excel,
             'stats': dict(st, cum_rows=ncum, summary_items=len(summary), tab_matched=matched), 'notes': notes,
-            '_summary': summary, '_cumulative': cumulative}
+            '_summary': summary, '_cumulative': cumulative, '_sections': sections}
 
 
 def cross_check_all(results):
