@@ -147,6 +147,63 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(len(m['lines']), 2)
 
 
+class AliasTests(unittest.TestCase):
+    """이름 대응표(plan_name_aliases.json): 실제 도면·내역서에서 이름이 다르게 적힌 항목을 같은 것으로 보되, 단위가 다르면 수량은 비교하지 않는다."""
+    ROWS = [row(138, '2)PC PANEL 설치', qty=0.0), row(140, 'PC PANEL 설치', '2.5M x 2.5M', 'EA', 114.0), row(141, '콘크리트 옹벽패널 소운반', '트럭크레인', 'EA', 114.0),
+            row(199, '교통안전표지판 철거 및 재설치', '지주+표지판', '식', 2.0), row(160, '경계석 헐기 및 설치', '', '㎡', 11.0), row(201, '암파쇄방호시설', 'H=3.0m', '경간', 100.0)]
+
+    def test_pc_panel_spellings_and_the_anchor_word_are_equal_and_the_size_unit_is_ignored(self):
+        m = match(item('PC판넬및앙카설치', 114.0, unit='EA', spec='2.5X2.5', raw='114.0'), self.ROWS)
+        self.assertEqual(m['verdict'], '일치')
+        self.assertEqual(m['lines'][0]['name'], 'PC PANEL 설치')
+        self.assertEqual(match(item('PC판넬및앙카설치', 100.0, unit='EA', spec='2.5X2.5', raw='100.0'), self.ROWS)['verdict'], '다름')
+
+    def test_a_different_panel_size_is_not_the_same_item(self):
+        self.assertIsNone(match(item('PC판넬및앙카설치', 114.0, unit='EA', spec='3.0X3.0', raw='114.0'), self.ROWS))
+
+    def test_the_ignored_word_is_dropped_only_on_the_drawing_side(self):
+        self.assertNotIn('앙카', pb.tokens('PC판넬및앙카설치', plan_side=True))
+        self.assertIn('앙카', pb.tokens('앙카설치'))                                              # 내역서 줄 이름에서는 빼지 않는다
+
+    def test_traffic_sign_removal_and_reinstall_is_the_same_work_but_lump_sum_is_not_compared(self):
+        m = match(item('교통표지판이설', 1.0, unit='EA', raw='1.0'), self.ROWS)
+        self.assertEqual(m['verdict'], '')                                                      # 도면 1 EA / 내역서 2 식: 수량을 비교하지 않는다
+        self.assertEqual(m['lines'][0]['qty'], 2.0)
+        self.assertIn('단위가 달라', m['note'])
+
+    def test_a_name_that_is_only_the_ignored_word_plus_a_generic_word_keeps_it(self):
+        rows = [row(1, '설치', '', 'EA', 5.0)]
+        self.assertIn('앙카', pb.tokens('앙카설치', plan_side=True))
+        self.assertIsNone(match(item('앙카설치', 5.0, unit='EA'), rows))                         # '앙카'를 빼서 아무 '설치' 줄과 같아지지 않는다
+
+    def test_units_are_stripped_only_from_width_x_height_specs(self):
+        self.assertEqual(pb._strip_units('2.5M x 2.5M'), '2.5 x 2.5')
+        self.assertEqual(pb._strip_units('25m'), '25m')
+
+    def test_curb_and_span_units_stay_reference_only(self):
+        m = match(item('부지경계석헐기및재설치', 36.0, unit='m', raw='36.0'), self.ROWS)
+        self.assertEqual((m['verdict'], m['lines'][0]['unit']), ('', '㎡'))
+        m = match(item('암파쇄방호시설', 200.0, unit='m', raw='200.0'), self.ROWS)
+        self.assertEqual((m['verdict'], m['lines'][0]['unit']), ('', '경간'))
+
+    def test_items_without_any_safe_name_stay_unmatched(self):
+        self.assertIsNone(match(item('전주이설', 1.0, unit='EA'), self.ROWS))
+        self.assertIsNone(match(item('안내표지판이설', 1.0, unit='EA'), self.ROWS))
+
+    def test_a_missing_or_broken_alias_file_leaves_defaults(self):
+        old = pb.ALIASES_PATH
+        try:
+            pb.ALIASES_PATH = os.path.join(tempfile.mkdtemp(), 'none.json')
+            self.assertEqual(pb._load_aliases(), ([], []))
+            bad = os.path.join(tempfile.mkdtemp(), 'bad.json')
+            with open(bad, 'w', encoding='utf-8') as f:
+                f.write('{ not json')
+            pb.ALIASES_PATH = bad
+            self.assertEqual(pb._load_aliases(), ([], []))
+        finally:
+            pb.ALIASES_PATH = old
+
+
 class PipelineTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
