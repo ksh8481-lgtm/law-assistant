@@ -81,7 +81,7 @@ class CollectTests(Base):
         finally:
             dp.MAX_PDF_BYTES = old
         self.assertEqual(tasks, [])                                  # a.pdf 도 5바이트보다 커서 건너뜀
-        self.assertTrue(any('.DWG' in n and 'PDF' in n for n in notes))
+        self.assertTrue(any('DWG' in n and 'DXF' in n for n in notes))
         self.assertEqual(len([n for n in notes if '너무 커서' in n]), 2)
 
     def test_pages_are_listed_and_capped(self):
@@ -206,7 +206,7 @@ class FlowTests(Base):
         r = dp.analyze_project([], [], [])
         self.assertEqual(r['markdown'], '')
         r = dp.analyze_project([{'path': 'x.dwg', 'name': 'a.dwg'}], [], [])
-        self.assertIn('PDF 로 출력', r['markdown'])
+        self.assertIn('DXF', r['markdown'])
 
 
 class CodexReviewFlowTests(FlowTests):

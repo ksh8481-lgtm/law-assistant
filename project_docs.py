@@ -252,6 +252,8 @@ def dxf_text(path, max_texts=DXF_MAX_TEXTS):
         raise UnsupportedDoc('이 DXF는 바이너리 형식이라 읽지 못합니다. CAD에서 [다른 이름으로 저장]으로 ASCII DXF로 저장하거나 PDF로 출력해 올려 주세요.')
     text = _dxf_decode(raw)
     lines = text.splitlines()
+    while len(lines) >= 2 and lines[0].strip() == '999':          # 변환 프로그램이 맨 앞에 붙이는 주석(999)은 건너뛴다(실측: CoolUtils 가 'CoolUtils DWG Project' 를 붙임)
+        lines = lines[2:]
     if len(lines) < 4 or not re.match(r'^\s*0\s*$', lines[0]):
         raise UnsupportedDoc('DXF 형식이 아니거나 손상된 파일입니다. CAD에서 DXF 또는 PDF로 다시 저장해 올려 주세요.')
     units, version = None, ''

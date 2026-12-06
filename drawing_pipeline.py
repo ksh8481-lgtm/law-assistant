@@ -3,13 +3,14 @@
 [역할 분담] 도면 표 읽기만 AI(drawing_tables), 나머지는 모두 코드: 도면 안 검산, 물량산출서 집계 시트 읽기·자체 산술(quantity_summary), 도면 개소당 수량 대조, 집계 합계 <-> 내역서(정수 올림 허용).
 [AI 오판독 대응] 같은 쪽을 해상도·설정을 바꿔 두 번 읽고, 두 번 모두 같은 값만 '확정'으로 보고한다. 값이 다르면 '판독 불확실'로 따로 모아 원본 확인을 요청한다.
 [안전장치] 한 쪽을 못 읽어도 나머지는 계속한다(이유를 알림). 크레딧 소진·키 오류처럼 계속해도 같은 결과일 오류는 즉시 멈춘다. 파일 크기·쪽 수·동시 호출 수를 제한한다.
-[한계] PDF 만 읽는다(DWG·DXF 는 안내만). 재료표가 있는 구조물 상세도와 서식이 맞는 물량산출서 집계 시트 위주이고 평면도·횡단면도의 길이·면적 물량은 아직 못 한다. 결과는 사실(숫자가 다르다)과 근거 위치만 보고하며 원인 해석은 하지 않는다.
+[한계] PDF(AI 가 이미지에서 표를 옮겨 적음)와 DXF(CAD 글자·선에서 표를 복원, AI 없음)를 읽는다. DWG 는 DXF 로 저장해 올리라고 안내만 한다. 재료표가 있는 구조물 상세도와 서식이 맞는 물량산출서 집계 시트 위주이고 평면도·횡단면도의 길이·면적 물량은 아직 못 한다. 결과는 사실(숫자가 다르다)과 근거 위치만 보고하며 원인 해석은 하지 않는다.
 """
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
 
 import drawing_tables as dt
+import dxf_tables as dxt
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -21,7 +22,12 @@ LIST_LIMIT = 40
 
 
 def _default_read_page(path, index):
-    """(1차, 2차 또는 None, 2차 실패 이유 또는 None)"""
+    """(1차, 2차 또는 None, 2차 실패 이유 또는 None). DXF 는 CAD 글자를 그대로 읽으므로 같은 결과를 두 번으로 본다(AI 오독이 없다)."""
+    if str(path).lower().endswith('.dxf'):
+        import copy
+        pages = dxt.read_sheets(path)
+        a = pages[index]
+        return a, copy.deepcopy(a), None
     return dt.read_page_twice(path, index)
 
 
@@ -40,8 +46,26 @@ def collect_pages(drawing_inputs, notes):
     for d in drawing_inputs:
         name, path = d['name'], d['path']
         low = name.lower()
-        if low.endswith(('.dwg', '.dxf')):
-            notes.append(f'도면 "{name}": CAD 파일({os.path.splitext(name)[1].upper()})은 읽지 못합니다. CAD 에서 PDF 로 출력해 올려 주세요(도면 안의 표는 PDF 로 읽습니다).')
+        if low.endswith('.dwg'):
+            notes.append(f'도면 "{name}": DWG 는 읽지 못합니다. CAD 에서 [다른 이름으로 저장] 으로 DXF(ASCII) 로 저장해 올려 주세요(PDF 로 출력해 올려도 됩니다).')
+            continue
+        if low.endswith('.dxf'):
+            try:
+                if os.path.getsize(path) > dxt.MAX_BYTES:
+                    raise dxt.DxfError(f'파일이 {os.path.getsize(path) // 1024 // 1024}MB 로 너무 커서({dxt.MAX_BYTES // 1024 // 1024}MB 초과) 읽지 못했습니다. 필요한 부분만 남겨 다시 저장해 올려 주세요.')
+                n = len(dxt.read_sheets(path, os.path.splitext(name)[0]))
+            except dxt.DxfError as e:
+                notes.append(f'도면 "{name}": {e}')
+                continue
+            except Exception as e:
+                notes.append(f'도면 "{name}": DXF 를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__}). CAD 에서 DXF(ASCII) 로 다시 저장하거나 PDF 로 출력해 올려 주세요.')
+                continue
+            if n == 0:
+                notes.append(f'도면 "{name}": DXF 에서 선으로 그려진 표(재료표·철근표)를 찾지 못했습니다. 표가 선 없이 글자만 있거나 그림(이미지)이면 PDF 로 출력해 올려 주세요.')
+            if n > MAX_PAGES_PER_FILE:
+                notes.append(f'도면 "{name}": 장 {n}개 중 앞의 {MAX_PAGES_PER_FILE}개만 읽습니다.')
+            for i in range(min(n, MAX_PAGES_PER_FILE)):
+                tasks.append((name, path, i))
             continue
         if not low.endswith('.pdf'):
             continue
@@ -98,6 +122,8 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS,
             if got is None:
                 continue
             a, b, why = got
+            for w in (a.get('warnings') or []) if isinstance(a, dict) else []:
+                notes.append(f'도면 "{name}" {idx + 1}쪽({(a.get("title") or "").strip()}): {w}')
             try:                                                           # AI 응답 형식이 깨진 쪽 하나가 다른 쪽의 대조까지 막지 않게 쪽 단위로 격리한다
                 cons = dt.consensus(a, b)
             except Exception as e:
@@ -109,7 +135,7 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS,
             if analysis.get('dropped_tables'):
                 notes.append(f'도면 "{name}" {idx + 1}쪽: AI 응답 중 형식이 올바르지 않은 표 {analysis["dropped_tables"]}개는 무시했습니다.')
             if analysis['blocks'] or analysis['rebar']:
-                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons})
+                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if str(path).lower().endswith('.dxf') else 'pdf'})
             elif skipped is not None:
                 skipped.append({'file': name, 'page': idx + 1, 'title': (analysis.get('title') or '').strip(), 'other_tables': [t for t in analysis.get('other_tables', []) if t]})
     if abort:
@@ -179,7 +205,12 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
     notes = []
     tasks = collect_pages(drawing_inputs, notes)
     no_qty = []
-    pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers, skipped=no_qty) if tasks else ([], None)
+    try:
+        pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers, skipped=no_qty) if tasks else ([], None)
+    finally:
+        dxt.clear_cache()
+    if any(p.get('source') == 'dxf' for p in pages):
+        notes.append('DXF 도면은 철근 상세도에 적힌 철근 표기(번호·직경·길이·본수)와 철근표의 대조를 하지 않았습니다(PDF 도면은 합니다). 재료표↔철근표, 철근표 산술, 물량산출서 집계와의 대조는 했습니다.')
     if progress:
         progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
     summaries = find_summaries(quantity_inputs, notes)
@@ -242,13 +273,19 @@ def to_markdown(res):
     pages, summaries = res['pages'], res['summaries']
     if not pages and not summaries:
         return ('\n'.join('- ' + n for n in res['notes'])) if res['notes'] else ''
-    L.append('도면 안의 표는 **AI가 이미지에서 옮겨 적은 값**이고(쪽마다 두 번 읽어 두 번 모두 같은 값만 확정), 그 값의 검산·대조·합계는 **프로그램이 계산**했습니다. '
+    sources = {p.get('source', 'pdf') for p in pages}
+    how = []
+    if 'pdf' in sources or not sources:
+        how.append('PDF 도면의 표는 **AI가 이미지에서 옮겨 적은 값**이고(쪽마다 두 번 읽어 두 번 모두 같은 값만 확정)')
+    if 'dxf' in sources:
+        how.append('DXF 도면의 표는 **CAD 파일에 적힌 글자를 프로그램이 그대로 읽은 값**이고(AI 이미지 판독이 없어 글자는 도면과 같지만, 어느 칸에 속하는지와 장 구분은 선과 글자 위치로 복원한 것이므로 지적된 칸은 원본 도면 확인이 필요)')
+    L.append('도면 안의 표는 ' + ', '.join(how) + ', 그 값의 검산·대조·합계는 **프로그램이 계산**했습니다. '
              '아래는 숫자가 서로 다르다는 사실과 근거 위치이며, 원인(설계 변경 미반영 등)은 추정하지 않았습니다. 지적된 칸은 원본 도면에서 확인하세요.')
     if res.get('partial'):
         L.append('- 🚫 **도면 읽기가 중간에 중단되어 일부 쪽만 대조했습니다(전체 도면에 대한 검토가 아닙니다).** 아래 결과는 중단되기 전에 읽은 쪽에 한합니다.')
     for n in res['notes']:
         L.append('- ⚠️ ' + n)
-    L.append(f'- 읽은 도면 {res["pages_read"]}쪽 중 표(재료표·철근표)가 있는 쪽 {len(pages)}쪽 · 읽은 물량산출서 집계 시트 {len(summaries)}개')
+    L.append(f'- 읽은 도면 {res["pages_read"]}쪽(DXF 는 장) 중 표(재료표·철근표)가 있는 쪽 {len(pages)}쪽 · 읽은 물량산출서 집계 시트 {len(summaries)}개')
     nq = res.get('no_quantity_pages') or []
     if nq:
         def _nq(x):
@@ -264,7 +301,7 @@ def to_markdown(res):
 
     # ① 확정된 도면 안 불일치
     confirmed = [(p, f) for p in pages for f in p['cons']['confirmed']]
-    L += ['', f'**① 도면 안의 불일치(두 번 읽어 확정)** ({len(confirmed)}건)']
+    L += ['', f'**① 도면 안의 불일치({"두 번 읽어 확정" if "pdf" in sources or not sources else "DXF 글자 그대로"}{" · DXF 는 글자 그대로" if "dxf" in sources and "pdf" in sources else ""})** ({len(confirmed)}건)']
     if not confirmed:
         L.append('- 철근표·재료표 안의 산술(길이x본수, 소계, 중량, 합계), 재료표↔철근표, 철근 상세도 표기↔철근표 대조에서 확정된 불일치는 없습니다.')
     else:

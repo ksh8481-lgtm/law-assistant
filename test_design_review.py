@@ -247,8 +247,22 @@ class DrawingFlowTests(FlowBase):
         with open(dwg, 'wb') as f:
             f.write(b'AC1015')
         d = self.run_review([('file_drawing', dwg, '도면.dwg')])
-        self.assertIn('CAD 에서 PDF 로 출력', d['result'])
+        self.assertIn('DXF(ASCII) 로 저장', d['result'])
         self.assertEqual(self.reads, [])
+
+    def test_a_dxf_drawing_is_read_by_code_and_never_sent_to_the_ai(self):
+        import test_dxf_tables as td
+        self.dp._default_read_page = self._read                                     # 이 시험은 가짜 읽기를 쓰지 않고 진짜 DXF 읽기를 거친다
+        uploads = []
+        appmod.upload_file_for_gemini = lambda path, display_name=None, **k: uploads.append(display_name) or (_ for _ in ()).throw(RuntimeError('x'))
+        body = td.SheetTests.sheet(self, 0, '9-1', '1.0 X 1.0 X 0.8', '0.050')
+        p = os.path.join(self.dir, 'd.dxf')
+        with open(p, 'w', encoding='utf-8') as f:
+            f.write(td.dxf(body))
+        d = self.run_review([('file_drawing', p, '집수정.dxf')])
+        self.assertEqual(d['status'], 'completed')
+        self.assertIn('재료표 철근량 != 철근표', d['result'])
+        self.assertEqual(uploads, [])                                              # CAD 파일은 Gemini 로 올리지 않는다
 
     def test_without_any_comparable_input_the_report_is_just_the_ai_text(self):
         txt = os.path.join(self.dir, 'r.txt')

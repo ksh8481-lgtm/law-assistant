@@ -2378,13 +2378,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             category = file_info.get('category', 'file_report')
             _dr_stage(job_id, f"업로드한 문서를 읽는 중입니다 ({n}/{total_files}) - {fname}")
             if os.path.exists(path):
-                try:
-                    gfile = upload_file_for_gemini(path, display_name=fname)
-                    uploaded_genai_files.append(gfile)
-                except Exception as e:
-                    print(f"genai upload failed for {fname}: {e}")
+                is_cad = fname.lower().endswith(('.dxf', '.dwg'))          # CAD 파일은 AI 에 보내지 않는다(표는 프로그램이 DXF 에서 직접 읽고, 수십 MB 의 글자 덩어리를 프롬프트에 넣지 않기 위해)
+                if not is_cad:
+                    try:
+                        gfile = upload_file_for_gemini(path, display_name=fname)
+                        uploaded_genai_files.append(gfile)
+                    except Exception as e:
+                        print(f"genai upload failed for {fname}: {e}")
 
-                text = extract_text_from_file(path)
+                text = '' if is_cad else extract_text_from_file(path)
                 texts_by_category[category] = texts_by_category.get(category, "") + text
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
