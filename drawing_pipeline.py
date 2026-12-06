@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import drawing_tables as dt
 import dxf_tables as dxt
 import plan_quantities as pq
+import plan_bill as pb
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -265,6 +266,8 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
         try:
             result['plan'] = pq.compare(plan_pages, find_location_totals(quantity_inputs, notes))
             result['plan']['pages'] = len(plan_pages)
+            if bill_tables:
+                pb.compare_to_bill(result['plan']['items'], bill_tables)             # 위치조서가 없는 항목(포장·차선도색 등)은 내역서와 대조
             result['plan']['sources'] = sorted({x['source'] for x in plan_pages if x.get('source')})
             result['plan']['unsure'] = plan_unsure
         except Exception as e:
@@ -360,6 +363,21 @@ def _plan_markdown(plan):
             return f'{_cell(x["name"])} {_cell(x["spec"])} {_cell(x["raw"])} {_cell(x["unit"])}'.strip() if x else '(없음)'
         for u in unsure[:LIST_LIMIT]:
             L.append(f'  | {_cell(u["file"])} | {_it(u["a"])} | {_it(u["b"])} | {_cell(u["why"])} |')
+    billed = [r for r in items if r.get('bill')]
+    if billed:
+        ok_b = [r for r in billed if r['bill']['verdict'] == '일치']
+        no_b = [r for r in billed if r['bill']['verdict'] == '다름']
+        L += ['', f'- **위치조서가 없는 항목 ↔ 내역서**: 일치 {len(ok_b)}개, 다름 {len(no_b)}개, 비교하지 못하고 참고 줄만 보인 항목 {len(billed) - len(ok_b) - len(no_b)}개. '
+              '도면 항목 이름의 핵심 단어가 내역서 줄(또는 공종 제목)과 똑같고 단위(길이·면적·부피·개수)가 같을 때만 수량을 비교했습니다. 단위가 다르면(예: 도면 m, 내역서 ㎡) 폭·두께를 알 수 없어 환산하지 않았습니다.',
+              '', '  | 도면 | 항목 | 도면 수량 | 내역서 줄 | 판정 |', '  |---|---|---|---|---|']
+        for r in billed[:LIST_LIMIT]:
+            b = r['bill']
+            ls = '; '.join(f'{_cell(l["sheet"])} {l["row"]}행 {_cell(l["name"])} {_cell(l["spec"])} {_fmt(l["qty"])}{_cell(l["unit"])}'.replace('  ', ' ') for l in b['lines'][:3])
+            what = {'일치': '내역서와 일치', '다름': '내역서와 다름'}.get(b['verdict']) or ('대조 못함: ' + b['note'])
+            L.append(f'  | {_cell(r["file"])} | {_cell(r["name"])} {_cell(r["spec"])} ({_cell(r["unit"])}) | {_cell(r["raw"])} | {ls} ({_cell(b["how"])}) | {what} |')
+        if len(billed) > LIST_LIMIT:
+            L.append(f'  (앞의 {LIST_LIMIT}건만 표시, {len(billed) - LIST_LIMIT}건 더 있음)')
+        none = [r for r in none if not (r.get('bill') and r['bill']['verdict'])]
     if none:
         L.append('- 위치조서에서 같은 항목을 찾지 못해 대조하지 못한 항목(다른 공종의 물량산출서가 올라오지 않았거나 위치조서 서식이 달라서일 수 있음): '
                  + ', '.join(f'{_cell(r["name"])} {_cell(r["spec"])}'.strip() for r in none[:15]) + (f' 외 {len(none) - 15}개' if len(none) > 15 else ''))
@@ -494,7 +512,7 @@ def to_markdown(res):
     plan = res.get('plan')
     if plan:
         L += _plan_markdown(plan)
-        L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도의 수량집계표는 위 ⑥처럼 대조했으며, 위치조서가 없는 항목(포장·차선도색 등)과 횡단면도의 토공량은 대조하지 못했습니다.']
+        L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도의 수량집계표는 위 ⑥처럼 대조했으며, 위치조서가 없는 항목(포장·차선도색 등)은 내역서에서 이름과 단위가 같은 줄이나 구간만 대조했고(그 밖은 대조하지 못함), 횡단면도의 토공량은 대조하지 못했습니다.']
     else:
         L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도·횡단면도의 길이·면적 물량(포장, 측구 연장 등)은 대조하지 못했습니다(평면도의 수량집계표는 읽어 대조합니다).']
     return '\n'.join(L)
