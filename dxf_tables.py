@@ -713,6 +713,57 @@ def _callouts(texts):
     return out, over
 
 
+_LEN_ONLY = re.compile(r'^\s*L\s*=\s*([\d][\d,]*\.?\d*)\s*m\s*$', re.I)
+_LEN_NAMED = re.compile(r'^\s*(\S.*?\S)\s+L\s*=\s*([\d][\d,]*\.?\d*)\s*m\s*$', re.I)
+MAX_LENGTH_LABELS = 3000
+NEAR_FACTOR = 2.5                                   # 이름 글자가 'L=…m' 글자의 높이 x 이 값 안에 있으면 한 묶음(실측: 같은 줄 옆 글자는 높이의 1~2배, 다른 구조물 글자는 8배 이상)
+
+
+def length_labels(texts):
+    """평면도의 구간 길이 표기 'L=48.0m'. 글자 안에 이름이 있으면('차선도색(백색실선) L=539.0m') 그 이름, 없으면 바로 옆(높이 x 2.5 이내)에서 가장 가까운 다른 글자를 이름으로 본다.
+    옆에 이름이 없는 표기는 어느 구조물의 것인지 알 수 없으므로 이름 없이 센다(합계에 쓰지 않는다). 반환: {'pairs': [{'name','len'}], 'unpaired': 개수, 'over': 상한 초과 개수}"""
+    pairs, unpaired, over = [], 0, 0
+    only = [t for t in texts if _LEN_ONLY.match(t['text'])]
+    others = [t for t in texts if not _LEN_ONLY.match(t['text'])]
+    cell = 8.0                                                  # 이웃 글자를 빨리 찾기 위한 격자(큰 도면에서 글자 수 x 표기 수 만큼 비교하지 않도록)
+    grid = {}
+    if only:
+        for u in others:
+            grid.setdefault((int(u['x'] // cell), int(u['y'] // cell)), []).append(u)
+    for t in texts:
+        m = _LEN_NAMED.match(t['text'])
+        if m and not _LEN_ONLY.match(t['text']):
+            if len(pairs) >= MAX_LENGTH_LABELS:
+                over += 1
+                continue
+            try:
+                pairs.append({'name': m.group(1), 'len': float(m.group(2).replace(',', ''))})
+            except ValueError:
+                pass
+    for t in only:
+        if len(pairs) + unpaired >= MAX_LENGTH_LABELS:
+            over += 1
+            continue
+        try:
+            v = float(_LEN_ONLY.match(t['text']).group(1).replace(',', ''))
+        except ValueError:
+            continue
+        lim = min(max(t['h'], 0.0) * NEAR_FACTOR, 6 * cell)          # 비정상적으로 큰 글자 높이 때문에 탐색 범위가 커지지 않게 상한을 둔다
+        best = None
+        cx, cy, r = int(t['x'] // cell), int(t['y'] // cell), int(lim // cell) + 1
+        for gx in range(cx - r, cx + r + 1):
+            for gy in range(cy - r, cy + r + 1):
+                for u in grid.get((gx, gy), ()):
+                    d = ((u['x'] - t['x']) ** 2 + (u['y'] - t['y']) ** 2) ** 0.5
+                    if d <= lim and (best is None or d < best[0]):
+                        best = (d, u['text'])
+        if best:
+            pairs.append({'name': best[1], 'len': v})
+        else:
+            unpaired += 1
+    return {'pairs': pairs, 'unpaired': unpaired, 'over': over}
+
+
 def split_sheets(tables_pos, texts, fallback_title, callouts_pos=()):
     """표 목록(위치 포함)을 장(시트)별로 나눈다. 장 제목이 둘 이상 있으면 표 중심에서 가장 가까운 제목의 장에 넣는다. 반환: [{'title','structure','scale','tables'}]"""
     anchors = _sheet_anchors(texts)
@@ -791,6 +842,7 @@ def _read_pages(path, fallback_title):
         t.pop('y', None)
     pages = []
     callouts, over = _callouts(texts)
+    labels = length_labels(texts)
     for sh in split_sheets(found, texts, fallback_title, callouts):
         if not sh['tables']:
             continue                                             # 표가 없는 장은 읽을 것이 없다(호출한 쪽이 '표를 찾지 못함'을 알린다)
@@ -800,7 +852,7 @@ def _read_pages(path, fallback_title):
             warns.append(f'표 안에서 칸이 합쳐진 곳 {n_amb}군데가 선이 빠진 것인지 실제 병합인지 알 수 없어 칸마다 따로 읽었습니다. 해당 표는 원본 도면과 대조해 확인하세요.')
         if over:
             warns.append(f'철근 표기가 너무 많아({MAX_CALLOUTS}개 초과) {over}개는 비교하지 않았습니다.')
-        pages.append({'upright': True, 'title': sh['title'], 'scale': sh['scale'], 'structure': sh['structure'], 'tables': sh['tables'], 'rebar_callouts': sh.get('callouts', []), 'callouts_unplaced': sh.get('callouts_unplaced', 0), 'source': 'dxf', 'warnings': warns})
+        pages.append({'upright': True, 'title': sh['title'], 'scale': sh['scale'], 'structure': sh['structure'], 'tables': sh['tables'], 'rebar_callouts': sh.get('callouts', []), 'callouts_unplaced': sh.get('callouts_unplaced', 0), 'source': 'dxf', 'length_labels': labels, 'warnings': warns})
     return pages
 
 

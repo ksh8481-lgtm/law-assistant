@@ -299,4 +299,64 @@ def compare(plan_pages, location_totals):
             if k not in seen_k:
                 seen_k.add(k)
                 cross.append(r)
-    return {'items': rows, 'cross': cross, 'unmatched': [r for r in rows if r['location'] is None]}
+    return {'items': rows, 'cross': cross, 'unmatched': [r for r in rows if r['location'] is None], 'labels': compare_labels(plan_pages)}
+
+
+# ------------------------------------------------------------------ 평면도 안 길이 표기(L=…m) 합계 <-> 수량집계표
+def compare_labels(plan_pages):
+    """DXF 평면도 글자 'L=…m'(이름 글자 바로 옆에 있는 것만)을 이름별로 합해 같은 평면도 파일의 수량집계표와 맞춘다. 반환: [{'file','items','table','labels','n','verdict','note'}].
+    표기가 이름 없이 떨어져 있으면(unpaired) 어느 구조물의 것인지 알 수 없어 합계에 넣지 않으므로, 표기 합계가 수량집계표보다 **작은** 것은 판정하지 않고 보이기만 한다.
+    '큼'(표기 합계 > 표)만 확인이 필요한 차이로 본다. 같은 이름·규격이 수량집계표에 두 번 이상 나오면(여러 쪽·여러 묶음) 어느 쪽 것인지 정할 수 없어 대조하지 않는다."""
+    out = []
+    by_file = {}
+    for pg in plan_pages:
+        d = by_file.setdefault(pg['file'], {'items': [], 'labels': None})
+        d['items'] += [it for it in pg['items'] if unit_class(it.get('unit')) == 'len']
+        if pg.get('labels') and not d['labels']:
+            d['labels'] = pg['labels']
+    for file, d in by_file.items():
+        lab = d['labels']
+        if not lab or not lab.get('pairs'):
+            continue
+        keys = {}
+        for it in d['items']:
+            keys.setdefault((_norm_text(it['name']), _norm_text(re.sub(r'^[dD](?=\d)', '', str(it['spec'])))), []).append(it)
+        dup = {k for k, v in keys.items() if len(v) > 1}
+        groups = {}                                               # 같은 수량집계표 항목 묶음에 연결되는 표기들을 합친다
+        for p in lab['pairs']:
+            label = _norm_text(p['name'])
+            digits = bool(re.search(r'\d', re.sub(r'[ø⌀φΦ]', '', p['name'])))
+            hit = []
+            for it in d['items']:
+                parts = [x for x in _name_parts(it['name']) if len(x) >= 2]
+                if not parts or not any(_part_in(x, [label]) for x in parts):
+                    continue
+                if digits and _n(it['spec']) and not _spec_in(it['spec'], p['name']):
+                    continue
+                if digits and not _n(it['spec']):
+                    pass
+                hit.append(it)
+            if not hit:
+                continue
+            g = groups.setdefault(tuple(id(x) for x in hit), {'items': hit, 'labels': [], 'names': set()})
+            g['labels'].append(p['len'])
+            g['names'].add(p['name'])
+        for g in groups.values():
+            its = g['items']
+            if any((_norm_text(i['name']), _norm_text(re.sub(r'^[dD](?=\d)', '', str(i['spec'])))) in dup for i in its):
+                out.append({'file': file, 'items': [_item_label(i) for i in its], 'table': None, 'labels': round(sum(g['labels']), 4), 'n': len(g['labels']), 'verdict': '', 'note': '같은 이름·규격이 수량집계표에 여러 번 나와 어느 것과 맞출지 정할 수 없음'})
+                continue
+            table = sum(i['qty'] for i in its)
+            tot = round(sum(g['labels']), 4)
+            tol = max(sum(_tol(i['raw']) for i in its), 0.05 * len(g['labels']))            # 항목마다의 반올림 오차를 모두 더한 범위(표기도 소수 첫째 자리까지)
+            verdict = '같음' if abs(tot - table) <= tol else '큼' if tot > table else '작음'
+            note = {'같음': '', '큼': '도면에 그려진 길이 표기 합계가 수량집계표보다 큼(원본 확인 필요)',
+                    '작음': '표기 합계가 더 작지만 이름 옆에 없는 표기(%d개)가 있을 수 있어 판정하지 않음' % lab.get('unpaired', 0)}[verdict]
+            if lab.get('over'):                                    # 표기가 상한을 넘어 일부가 빠졌으면 합계가 불완전하다
+                verdict, note = '', f'표기가 너무 많아({lab["over"]}개를 읽지 않음) 합계가 불완전해 판정하지 않음'
+            out.append({'file': file, 'items': [_item_label(i) for i in its], 'table': table, 'labels': tot, 'n': len(g['labels']), 'verdict': verdict, 'note': note})
+    return out
+
+
+def _item_label(it):
+    return (str(it['name']) + ' ' + str(it['spec'])).strip()

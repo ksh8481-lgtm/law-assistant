@@ -370,5 +370,83 @@ class PdfPlanTests(unittest.TestCase):
         self.assertIn('두 번째 읽기에 실패', r['markdown'])
 
 
+class LengthLabelTests(unittest.TestCase):
+    """평면도 안 'L=…m' 표기를 이름 글자 바로 옆에 있는 것만 합해 수량집계표와 맞춘다(실제 도면: 06 은 표와 같고 03 의 도수로는 표기 합계가 더 큼)."""
+    def txt(self, text, x, y, h=1.6):
+        return {'text': text, 'x': x, 'y': y, 'h': h, 'w': 5.0, 'ang': 0.0, 'layer': '7'}
+
+    def test_label_is_paired_with_the_text_right_next_to_it_and_far_ones_are_unpaired(self):
+        texts = [self.txt('PE다중벽관Ø500', 0, 0), self.txt('L=2.0m', 0, 2.0), self.txt('L=48.0m', 100, 100), self.txt('집수정설치', 100, 150),
+                 self.txt('길가장자리 차선도색(백색실선) L=539.0m', 200, 200)]
+        r = dx.length_labels(texts)
+        self.assertEqual([(p['name'], p['len']) for p in r['pairs']], [('길가장자리 차선도색(백색실선)', 539.0), ('PE다중벽관Ø500', 2.0)])
+        self.assertEqual(r['unpaired'], 1)
+
+    def test_many_texts_are_handled_without_comparing_every_pair(self):
+        texts = [self.txt(f'글자{i}', (i % 300) * 20.0, (i // 300) * 20.0) for i in range(30000)] + [self.txt('L=1.0m', 5.0, 3.0)]
+        r = dx.length_labels(texts)
+        self.assertEqual(len(r['pairs']) + r['unpaired'], 1)
+
+    def page(self, items, labels, file='평면도.dxf'):
+        return {'file': file, 'title': '평면도', 'items': items, 'labels': labels}
+
+    def it(self, name, spec, qty, unit='m'):
+        return {'group': '', 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'raw': f'{qty:.1f}', 'where': ''}
+
+    def labels(self, *pairs, unpaired=0):
+        return {'pairs': [{'name': n, 'len': v} for n, v in pairs], 'unpaired': unpaired, 'over': 0}
+
+    def test_equal_sums_larger_sums_and_smaller_sums(self):
+        items = [self.it('횡배수관(PE다중벽관)', 'D500', 5.0), self.it('도수로', '0.6X0.5', 11.0), self.it('도수로', '0.5x0.45', 5.5), self.it('U형수로', '0.5x0.5', 4.8)]
+        lab = self.labels(('PE다중벽관Ø500', 1.0), ('PE다중벽관Ø500', 2.0), ('PE다중벽관Ø500', 2.0), ('도수로설치', 11.0), ('도수로설치', 11.0), ('도수로설치', 5.5), ('U형수로', 1.1), unpaired=9)
+        r = {tuple(x['items']): x for x in pq.compare_labels([self.page(items, lab)])}
+        self.assertEqual(r[('횡배수관(PE다중벽관) D500',)]['verdict'], '같음')
+        big = r[('도수로 0.6X0.5', '도수로 0.5x0.45') if ('도수로 0.6X0.5', '도수로 0.5x0.45') in r else ('도수로 0.6X0.5', '도수로 0.5x0.45')]
+        self.assertEqual((big['table'], big['labels'], big['verdict']), (16.5, 27.5, '큼'))
+        small = r[('U형수로 0.5x0.5',)]
+        self.assertEqual(small['verdict'], '작음')                                             # 이름 옆에 없는 표기가 있을 수 있어 판정하지 않는다
+        self.assertIn('9개', small['note'])
+
+    def test_when_some_labels_were_not_read_nothing_is_judged(self):
+        items = [self.it('횡배수관(PE다중벽관)', 'D500', 5.0)]
+        lab = self.labels(('PE다중벽관Ø500', 5.0))
+        lab['over'] = 7
+        r = pq.compare_labels([self.page(items, lab)])
+        self.assertEqual([x['verdict'] for x in r], [''])
+        self.assertIn('불완전', r[0]['note'])
+
+    def test_tolerance_adds_up_the_rounding_of_each_table_item(self):
+        items = [self.it('도수로', '0.6X0.5', 10.0), self.it('도수로', '0.5x0.45', 10.0)]
+        r = pq.compare_labels([self.page(items, self.labels(('도수로설치', 20.09)))])
+        self.assertEqual(r[0]['verdict'], '같음')                                               # 0.05 + 0.05 = 0.1 이내
+        r = pq.compare_labels([self.page(items, self.labels(('도수로설치', 20.2)))])
+        self.assertEqual(r[0]['verdict'], '큼')
+
+    def test_a_label_without_size_is_compared_with_all_sizes_of_that_name(self):
+        items = [self.it('도수로', '0.6X0.5', 10.0), self.it('도수로', '0.5x0.45', 10.0)]
+        r = pq.compare_labels([self.page(items, self.labels(('도수로설치', 25.0)))])
+        self.assertEqual((r[0]['table'], r[0]['verdict']), (20.0, '큼'))                          # 규격 없는 표기는 그 이름의 모든 규격 합계와 비교한다(보고서에 그렇게 적는다)
+
+    def test_spec_in_the_label_picks_only_that_size(self):
+        items = [self.it('횡배수관(PE다중벽관)', 'D500', 5.0), self.it('횡배수관(PE다중벽관)', 'D600', 1.3)]
+        r = pq.compare_labels([self.page(items, self.labels(('PE다중벽관Ø600', 1.3)))])
+        self.assertEqual([(x['items'], x['verdict']) for x in r], [(['횡배수관(PE다중벽관) D600'], '같음')])
+
+    def test_same_name_twice_in_the_table_is_not_compared(self):
+        items = [self.it('차선도색(백색실선)', '', 539.0), self.it('차선도색(백색실선)', '', 277.0)]
+        r = pq.compare_labels([self.page(items, self.labels(('차선도색(백색실선)', 539.0)))])
+        self.assertEqual([x['verdict'] for x in r], [''])
+        self.assertIn('정할 수 없음', r[0]['note'])
+
+    def test_labels_without_a_matching_table_item_and_non_length_units_are_ignored(self):
+        items = [self.it('집수정', '', 10.0, unit='EA')]
+        self.assertEqual(pq.compare_labels([self.page(items, self.labels(('집수정설치', 1.0), ('파형강관Ø600', 1.3)))]), [])
+        self.assertEqual(pq.compare_labels([self.page([self.it('도수로', '', 1.0)], None)]), [])
+
+    def test_a_longer_word_does_not_match_inside_another_word(self):
+        items = [self.it('수로', '', 10.0)]
+        self.assertEqual(pq.compare_labels([self.page(items, self.labels(('U형수로', 10.0)))]), [])        # '수로'는 'U형수로'의 일부일 뿐 같은 항목이 아니다
+
+
 if __name__ == '__main__':
     unittest.main()

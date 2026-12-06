@@ -155,7 +155,7 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS,
                 except Exception as e:
                     notes.append(f'도면 "{name}" {idx + 1}쪽: 평면도 수량집계표를 해석하지 못해 건너뛰었습니다({type(e).__name__}).')
             if analysis['blocks'] or analysis['rebar'] or plan_items or plan_unsure:
-                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if is_dxf else 'pdf', 'plan_items': plan_items, 'plan_unsure': plan_unsure})
+                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if is_dxf else 'pdf', 'plan_items': plan_items, 'plan_unsure': plan_unsure, 'plan_labels': a.get('length_labels') if is_dxf and isinstance(a, dict) else None})
             elif skipped is not None:
                 skipped.append({'file': name, 'page': idx + 1, 'title': (analysis.get('title') or '').strip(), 'other_tables': [t for t in analysis.get('other_tables', []) if t]})
     if abort:
@@ -259,7 +259,7 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
     for p in pages:
         if p.get('plan_items') or p.get('plan_unsure'):
             title = (p['analysis'].get('title') or '').strip()
-            plan_pages.append({'file': p['file'], 'title': title, 'items': p.get('plan_items') or [], 'source': p.get('source')})
+            plan_pages.append({'file': p['file'], 'title': title, 'items': p.get('plan_items') or [], 'source': p.get('source'), 'labels': p.get('plan_labels')})
             plan_unsure += [dict(u, file=p['file'], title=title) for u in p.get('plan_unsure') or []]
             p['is_plan'] = True
     if plan_pages:
@@ -378,6 +378,18 @@ def _plan_markdown(plan):
         if len(billed) > LIST_LIMIT:
             L.append(f'  (앞의 {LIST_LIMIT}건만 표시, {len(billed) - LIST_LIMIT}건 더 있음)')
         none = [r for r in none if not (r.get('bill') and r['bill']['verdict'])]
+    labs = plan.get('labels') or []
+    if labs:
+        same = [x for x in labs if x['verdict'] == '같음']
+        rest = [x for x in labs if x['verdict'] != '같음']
+        L += ['', f'- **평면도 안 구간 길이 표기(`L=…m`) ↔ 수량집계표** (DXF 평면도, 항목 이름 글자 바로 옆에 적힌 표기만 이름별로 합함): 수량집계표와 같음 {len(same)}개'
+              + (f', 확인 필요 {len([x for x in rest if x["verdict"] == "큼"])}개, 판정하지 않음 {len([x for x in rest if x["verdict"] != "큼"])}개' if rest else '')
+              + '. 규격이 적히지 않은 표기(예: 도수로설치)는 그 이름의 모든 규격 합계와 비교합니다. 이름 없이 떨어져 있는 표기는 어느 구조물 것인지 알 수 없어 합계에 넣지 않았으므로, 표기 합계가 표보다 작은 경우는 판정하지 않습니다.']
+        if rest:
+            L += ['', '  | 도면 | 수량집계표 항목 | 수량집계표 합계 | 도면 속 표기 합계 | 비고 |', '  |---|---|---|---|---|']
+            for x in rest[:LIST_LIMIT]:
+                tb = _fmt(x['table']) if x['table'] is not None else '-'
+                L.append(f'  | {_cell(x["file"])} | {_cell(", ".join(x["items"]))} | {tb} | {_fmt(x["labels"])} ({x["n"]}개) | {_cell(x["note"])} |')
     if none:
         L.append('- 위치조서에서 같은 항목을 찾지 못해 대조하지 못한 항목(다른 공종의 물량산출서가 올라오지 않았거나 위치조서 서식이 달라서일 수 있음): '
                  + ', '.join(f'{_cell(r["name"])} {_cell(r["spec"])}'.strip() for r in none[:15]) + (f' 외 {len(none) - 15}개' if len(none) > 15 else ''))
