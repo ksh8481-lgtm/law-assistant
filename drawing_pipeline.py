@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import drawing_tables as dt
 import dxf_tables as dxt
+import plan_quantities as pq
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -140,8 +141,12 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS,
                     notes.append(f'도면 "{name}" {idx + 1}쪽({(a.get("title") or "").strip()}): ' + msg.format(n=n))
             if isinstance(a, dict) and a.get('callouts_unplaced'):
                 notes.append(f'도면 "{name}" {idx + 1}쪽({(a.get("title") or "").strip()}): 철근 상세도 표기 {a["callouts_unplaced"]}개는 이 장 또는 이웃 장의 것인데 어느 쪽인지 정할 수 없어 비교하지 않았습니다(이웃 장 쪽에도 같은 안내가 나올 수 있습니다).')
-            if analysis['blocks'] or analysis['rebar']:
-                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if str(path).lower().endswith('.dxf') else 'pdf'})
+            is_dxf = str(path).lower().endswith('.dxf')
+            plan_items = []
+            if is_dxf and isinstance(a, dict) and pq.is_plan_title(analysis.get('title')):        # 평면도의 수량집계표(재료표 서식 판별과 무관하게 따로 읽는다)
+                plan_items = pq.read_plan_items(a.get('tables'))
+            if analysis['blocks'] or analysis['rebar'] or plan_items:
+                results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons, 'source': 'dxf' if is_dxf else 'pdf', 'plan_items': plan_items})
             elif skipped is not None:
                 skipped.append({'file': name, 'page': idx + 1, 'title': (analysis.get('title') or '').strip(), 'other_tables': [t for t in analysis.get('other_tables', []) if t]})
     if abort:
@@ -193,6 +198,24 @@ def find_summaries(quantity_inputs, notes):
     return found
 
 
+def find_location_totals(quantity_inputs, notes):
+    """물량산출서 xlsx 의 위치조서 시트들에서 열마다 합계를 읽는다(평면도 수량집계표와 대조용). [{'file','sheet','header','label','qty'}]"""
+    out = []
+    for q in quantity_inputs:
+        if not q['name'].lower().endswith('.xlsx'):
+            continue
+        try:
+            grid = ec.read_grid(q['path'])
+        except Exception:
+            continue                                                   # 읽지 못한 사유는 find_summaries 가 이미 알린다
+        for sheet, rows, _ in grid:
+            if ('조서' in sheet or '위치' in sheet) and len(rows) <= 5000:           # 위치조서는 수십 줄이다. 줄이 너무 많은 시트는 건너뛴다
+                for t in pq.read_location_totals(sheet, rows):
+                    t['file'] = q['name']
+                    out.append(t)
+    return out
+
+
 def find_bill_tables(estimate_inputs, notes):
     tabs = []
     for e in estimate_inputs:
@@ -221,9 +244,23 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
         progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
     summaries = find_summaries(quantity_inputs, notes)
     bill_tables = find_bill_tables(estimate_inputs, notes)
-    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted), 'no_quantity_pages': no_qty}
+    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted), 'no_quantity_pages': no_qty, 'plan': None}
+    # 평면도의 수량집계표(사업 전체 총수량): 구조물 재료표(개소당·m당)와 다르므로 따로 읽어 도면끼리·위치조서 합계와 대조한다(DXF 만)
+    plan_pages = []
+    for p in pages:
+        if p.get('plan_items'):
+            plan_pages.append({'file': p['file'], 'title': (p['analysis'].get('title') or '').strip(), 'items': p['plan_items']})
+            p['is_plan'] = True
+    if plan_pages:
+        try:
+            result['plan'] = pq.compare(plan_pages, find_location_totals(quantity_inputs, notes))
+            result['plan']['pages'] = len(plan_pages)
+        except Exception as e:
+            notes.append(f'평면도 수량집계표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     # 도면 재료표 <-> 집계 시트의 유형(치수·시트 이름·TYPE-A 같은 구별 글자로 짝짓는다). 두 번 읽은 값이 다른 항목은 판독 불확실로 표시한다.
     for p in pages:
+        if p.get('is_plan'):
+            continue                                                   # 평면도의 수량집계표는 위에서 따로 대조(구조물 재료표가 아님)
         a, cons = p['analysis'], p['cons']
         multi = len(a['blocks']) > 1
         shaky = {}
@@ -272,6 +309,36 @@ def _cell(s):
 
 def _fmt(v):
     return ec.fmt(v) if isinstance(v, (int, float)) else _cell(v)
+
+
+def _plan_markdown(plan):
+    L = []
+    items = plan['items']
+    n_ok = len([r for r in items if r['verdict'] == '일치'])
+    diff = [r for r in items if r['verdict'] == '다름']
+    cross = plan['cross']
+    none = plan['unmatched']
+    L += ['', f'**⑥ 평면도 수량집계표(사업 전체 총수량) ↔ 도면끼리·물량산출서 위치조서 합계** (평면도 {plan.get("pages", 0)}쪽, 항목 {len(items)}개): 위치조서 합계와 일치 {n_ok}개, 다름 {len(diff)}개, 도면끼리 다름 {len(cross)}개, 위치조서에서 짝을 찾지 못해 대조하지 못한 항목 {len(none)}개']
+    L.append('- 평면도의 선은 개략도라 길이를 재지 않고, 도면 안 수량집계표에 **적힌 숫자**를 읽어 맞췄습니다. 위치조서의 열 이름이 하나로 정해지지 않으면 대조하지 않고 아래 "대조하지 못함"에 둡니다.')
+    bad = [r for r in items if r['verdict'] == '다름' or any(not o['same'] for o in r['other_drawings'])]
+    if bad:
+        L += ['', '| 도면 | 항목 | 도면 수량 | 물량산출서 위치조서 합계 | 다른 도면의 같은 항목 | 판정 |', '|---|---|---|---|---|---|']
+        for r in bad[:LIST_LIMIT]:
+            loc = r['location']
+            locs = f'{_fmt(loc["qty"])} ({_cell(loc["sheet"])} {_cell(loc["header"])})' if loc else '-'
+            oth = ', '.join(f'{_cell(o["file"])} {_cell(o["raw"])}{"" if o["same"] else " (다름)"}' for o in r['other_drawings']) or '-'
+            what = '위치조서와 다름' if r['verdict'] == '다름' else '위치조서와 일치' if r['verdict'] == '일치' else '위치조서에서 못 찾음'
+            if any(not o['same'] for o in r['other_drawings']):
+                what += ', 다른 도면과 다름'
+            L.append(f'| {_cell(r["file"])} | {_cell(r["name"])} {_cell(r["spec"])} ({_cell(r["unit"])}) | {_cell(r["raw"])} | {locs} | {oth} | {what} |')
+        if len(bad) > LIST_LIMIT:
+            L.append(f'\n(앞의 {LIST_LIMIT}건만 표시, {len(bad) - LIST_LIMIT}건 더 있음)')
+    else:
+        L.append('- 대조한 항목에서 서로 다른 숫자는 없습니다.')
+    if none:
+        L.append('- 위치조서에서 같은 항목을 찾지 못해 대조하지 못한 항목(다른 공종의 물량산출서가 올라오지 않았거나 위치조서 서식이 달라서일 수 있음): '
+                 + ', '.join(f'{_cell(r["name"])} {_cell(r["spec"])}'.strip() for r in none[:15]) + (f' 외 {len(none) - 15}개' if len(none) > 15 else ''))
+    return L
 
 
 def to_markdown(res):
@@ -399,5 +466,10 @@ def to_markdown(res):
                     L.append(f'  | {_cell(r["공종"])} {_cell(r["규격"])} | {_fmt(r["집계"])} | {_fmt(r["내역서"])} | {_fmt(r["차이"])} | {_cell(r["내역서줄"])} |')
             if miss:
                 L.append('  - 짝을 찾지 못한 항목(내역서에서 구조물별로 나누지 않고 다른 공종에 합산했을 수 있음): ' + ', '.join(f'{_cell(r["공종"])} {_cell(r["규격"])}' for r in miss[:12]))
-    L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도·횡단면도의 길이·면적 물량(포장, 측구 연장 등)은 아직 대조하지 못했습니다.']
+    plan = res.get('plan')
+    if plan:
+        L += _plan_markdown(plan)
+        L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도의 수량집계표는 DXF 도면에 한해 위 ⑥처럼 대조했으며, 위치조서가 없는 항목(포장·차선도색 등)과 횡단면도의 토공량은 대조하지 못했습니다.']
+    else:
+        L += ['', '※ 이 대조는 도면에 재료표가 있는 구조물 상세도와 물량산출서 집계 시트 서식이 맞는 구조물에 한합니다. 평면도·횡단면도의 길이·면적 물량(포장, 측구 연장 등)은 대조하지 못했습니다(DXF 평면도의 수량집계표는 읽어 대조합니다).']
     return '\n'.join(L)

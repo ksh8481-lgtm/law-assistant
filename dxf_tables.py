@@ -433,6 +433,44 @@ def _grid_tables(segs, texts):
     return out
 
 
+_HEADER_WORDS = ('공종', '규격', '단위', '수량')
+
+
+def _table_layer_texts(g, cand, x0, x1, ybot, ytop, tol):
+    """평면도 한쪽에 '수량집계표'를 놓은 도면은 표 안쪽에 평면도 글자('L=48.0m' 등)가 겹쳐 있다. 머리줄 글자(공종·규격·단위·수량)가 있는 도면층을 표의 층으로 보고,
+    표 안쪽의 다른 층 글자는 칸에 넣지 않는다('수량집계표' 제목이 표 안에 있을 때만). 다른 층 글자가 안쪽에 실제로 있고, 표 층 글자가 8개 이상일 때만 거른다.
+    단, 다른 층 글자가 표 층 글자와 같은 높이(칸 아래선에서 같은 거리)에 줄 맞춰 놓여 있으면(70% 이상) 표 칸의 글자이므로 거르지 않는다(칸마다 층이 다른 표)."""
+    def inside(t):
+        return x0 - tol <= t['x'] <= x1 + tol and ybot - tol <= t['y'] <= ytop + tol
+    ins = [t for t in cand if inside(t)]
+    layers = {}
+    for t in ins:
+        if t.get('layer') and re.sub(r'\s+', '', t['text']) in _HEADER_WORDS:
+            layers[t['layer']] = layers.get(t['layer'], 0) + 1
+    if not layers or not any(re.sub(r'[\s▣]+', '', t['text']).endswith('수량집계표') for t in ins):
+        return cand                                              # '수량집계표' 제목이 있는 표에만 적용(재료표 등은 칸마다 층이 달라도 모두 읽는다: 실제 08 도면)
+    lay = max(layers, key=layers.get)
+    if layers[lay] < 3:                                          # 머리 글자가 세 개 이상 같은 층에 있어야 표의 층으로 인정
+        return cand
+    same = [t for t in ins if t.get('layer') == lay]
+    other = [t for t in ins if t.get('layer') != lay]
+    if len(same) < 8 or not other:
+        return cand
+    neg = [-y for y in g['ys']]
+
+    def offset(t):
+        r = min(max(bisect.bisect_right(neg, -t['y']) - 1, 0), len(g['ys']) - 2)
+        return t['y'] - g['ys'][r + 1]
+
+    offs = sorted(offset(t) for t in same)
+    med = offs[len(offs) // 2]
+    aligned = sum(1 for t in other if abs(offset(t) - med) <= g['unit'] * 0.35)
+    if aligned >= 0.7 * len(other):
+        return cand
+    keep = {id(t) for t in same}
+    return [t for t in cand if id(t) in keep or not inside(t)]
+
+
 def _fill_grid(g, tindex):
     """격자에 글자를 넣는다. 위아래 칸 사이에 선이 없으면 세로로 병합된 칸으로 본다. 좌우 칸 사이 선이 없는 줄(소계 줄처럼 구분선을 안 그린 곳)은 병합으로 보지 않고 글자의 x 위치로 열을 정한다(사람이 읽는 방식).
     단, 병합으로 본 칸 안에 글자가 둘 이상의 줄에 걸쳐 있으면(선이 빠진 것인지 진짜 병합인지 알 수 없음) 병합하지 않고 칸마다 따로 읽는다. 이때 모호한 병합 수를 센다."""
@@ -461,6 +499,7 @@ def _fill_grid(g, tindex):
     x0, x1, ytop, ybot = xs[0], xs[-1], ys[0], ys[-1]
     neg_ys = [-y for y in ys]
     cand = tindex.within_x(x0 - g['unit'] * 4, x1 + g['unit'] * 4)
+    cand = _table_layer_texts(g, cand, x0, x1, ybot, ytop, tol)
     based = []                                                    # (글자, 기본 칸) - 병합 전 칸
     caps = []
     for t in cand:

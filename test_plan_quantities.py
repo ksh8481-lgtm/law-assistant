@@ -1,0 +1,290 @@
+"""평면도 수량집계표 대조(plan_quantities.py) 시험. 네트워크·AI 불필요. 실제 도면(금천지구 03·06 평면도)에서 확인한 서식을 합성해 쓴다.
+실측: 평면도 한쪽에 '▣ 수량집계표'가 있고 표 위에 평면도 글자('L=48.0m')가 겹쳐 그려져 있으며(도면층이 다름), 03 은 표가 3단으로 옆으로 이어진다.
+위치조서의 합계 줄은 '합 계'·'소 계'·'계' 로 적히고, 머리글자는 위 칸이 병합되어 있다."""
+import os
+import tempfile
+import unittest
+
+import drawing_pipeline as dp
+import dxf_tables as dx
+import plan_quantities as pq
+from test_dxf_tables import dxf, grid, line, text
+from test_estimate_check import make_xlsx
+
+
+def tbl(cols, rows, name=''):
+    return {'name': name, 'columns': cols, 'rows': rows}
+
+
+H6 = ['기호', '공종', '규격', '단위', '수량', '비고']
+
+
+class ReadItemsTests(unittest.TestCase):
+    def test_rows_carry_the_item_name_down_and_group_headings_are_not_items(self):
+        t = tbl(H6, [['', '배수공', '', '', '', ''], ['', '횡배수관(PE다중벽관)', 'D500', 'm', '5.0', ''], ['', '', 'D600', 'm', '1.3', ''], ['', 'J형측구', 'TYPE-A', 'm', '66.5', '']])
+        items = pq.read_plan_items([t])
+        self.assertEqual([(i['name'], i['spec'], i['qty'], i['group']) for i in items],
+                         [('횡배수관(PE다중벽관)', 'D500', 5.0, '배수공'), ('횡배수관(PE다중벽관)', 'D600', 1.3, '배수공'), ('J형측구', 'TYPE-A', 66.5, '배수공')])
+
+    def test_a_wide_table_with_three_blocks_is_read_block_by_block(self):
+        cols = H6 * 3
+        row = ['', '횡배수관', 'D500', 'm', '5.0', '', '', 'U형 플륨관', '400C', 'm', '192.9', '', '', '차선도색', '', 'm', '268.0', '']
+        row2 = ['', '', 'D600', 'm', '1.3', '', '', '', '600C', 'm', '3.0', '', '', '', '', '', '', '']
+        items = pq.read_plan_items([tbl(cols, [row, row2])])
+        self.assertEqual([(i['name'], i['spec'], i['qty']) for i in items],
+                         [('횡배수관', 'D500', 5.0), ('횡배수관', 'D600', 1.3), ('U형 플륨관', '400C', 192.9), ('U형 플륨관', '600C', 3.0), ('차선도색', '', 268.0)])
+
+    def test_a_title_row_above_the_header_row_is_skipped(self):
+        t = tbl(['', '', '▣ 수 량 집 계 표', '', '', ''], [H6, ['', '집수정', '', 'EA', '10.0', '']])
+        self.assertEqual([(i['name'], i['qty']) for i in pq.read_plan_items([t])], [('집수정', 10.0)])
+
+    def test_tables_without_the_four_headers_are_ignored(self):
+        self.assertEqual(pq.read_plan_items([tbl(['번호', '직경', '길이', '본수'], [['1', 'H13', '5,000', '5']])]), [])
+
+    def test_plan_title(self):
+        self.assertTrue(pq.is_plan_title('배수계획평면도(1)'))
+        self.assertTrue(pq.is_plan_title('현 황 및 계 획 평 면 도'))
+        self.assertFalse(pq.is_plan_title('집수정상세도(9-1)'))
+
+
+def loc_rows():
+    return [(1, {2: '횡 배 수 관 위 치 조 서'}),
+            (2, {2: '라인', 3: '번호', 4: '위 치', 6: '횡배수관(PE다중벽관)', 8: '흄관'}),
+            (3, {6: 'Ø500', 7: 'Ø600', 8: 'Ø500'}),
+            (4, {2: '1라인', 3: 1.0, 6: 2.0, 7: 1.3, 8: 1.3}),
+            (5, {2: '합 계', 6: 5.0, 7: 1.3, 8: 1.3}),
+            (7, {6: 999.0})]                                              # 합계 줄 아래의 낙서 계산(이름 칸이 없는 줄)은 쓰지 않는다
+
+
+class LocationTests(unittest.TestCase):
+    def totals(self):
+        return pq.read_location_totals('횡배수 위치조서', loc_rows())
+
+    def test_totals_come_from_the_sum_row_with_inherited_merged_headers(self):
+        t = self.totals()
+        self.assertEqual([x['qty'] for x in t], [5.0, 1.3, 1.3])
+        self.assertIn('횡배수관(PE다중벽관)', t[1]['header'])                  # 병합된 머리글자를 오른쪽 칸이 이어받는다
+        self.assertIn('Ø600', t[1]['header'])
+        self.assertIn('흄관', t[2]['header'])
+
+    def test_sum_row_may_be_called_subtotal_or_total_and_the_sum_row_wins(self):
+        rows = [(1, {2: '플 륨 관 위 치 조 서'}), (2, {17: 'U형플륨관 (400C)'}), (3, {2: 1.0, 17: 11.0}), (4, {2: '계', 17: 177.4})]
+        self.assertEqual([x['qty'] for x in pq.read_location_totals('플륨관위치조서', rows)], [177.4])
+        rows = [(1, {2: '집 수 정 위 치 조 서'}), (2, {14: '집수정', 22: '합계'}), (3, {2: '1라인', 3: 1.0, 22: 1.0}), (4, {2: '소 계', 14: 1.0, 22: 10.0}), (5, {2: '합 계', 22: 10.0})]
+        self.assertEqual([x['qty'] for x in pq.read_location_totals('집수정조서', rows)], [10.0])
+
+    def test_header_text_of_an_upper_row_is_not_inherited_into_a_column_that_has_its_own(self):
+        rows = [(1, {2: '집 수 정 위 치 조 서'}), (2, {14: '집수정', 21: '1.2x1.2x0.7', 22: '합계'}), (3, {21: 'x'}), (4, {2: '1라인', 3: 1.0, 22: 1.0}), (5, {2: '합 계', 22: 3.0})]
+        t = pq.read_location_totals('집수정조서', rows)
+        self.assertEqual([x['header'] for x in t], ['합계'])
+
+    def test_a_sheet_without_a_sum_row_gives_nothing(self):
+        self.assertEqual(pq.read_location_totals('x 위치조서', [(1, {2: '위치조서'}), (2, {2: '1라인', 3: 1.0, 6: 2.0})]), [])
+
+
+class MatchTests(unittest.TestCase):
+    def item(self, name, spec='', qty=1.0, unit='m'):
+        return {'group': '', 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'raw': str(qty), 'where': ''}
+
+    def totals(self):
+        t = pq.read_location_totals('횡배수 위치조서', loc_rows())
+        t += pq.read_location_totals('산마루조서', [(2, {2: '산 마 루 측 구 위 치 조 서'}), (4, {17: '산마루측구', 18: '산마루측구뚜껑'}), (6, {2: 1.0, 17: 85.0}), (21, {2: '합 계', 17: 140.0, 18: 3.0})])
+        t += pq.read_location_totals('J형측구위치 ', [(1, {1: 'J 형 측 구 위 치 조 서'}), (2, {9: '연장', 10: 'J형측구'}), (3, {10: 'TYPE-A(H=1.5M)', 11: 'TYPE-B(H=1.9M)'}), (4, {1: 1.0, 9: 48.0, 10: 48.0}), (21, {1: '합 계', 9: 306.5, 10: 66.5, 11: 240.0})])
+        return t
+
+    def test_name_spec_and_units_letters_are_matched_without_mixing_columns(self):
+        t = self.totals()
+        got, _ = pq.find_location(self.item('횡배수관(PE다중벽관)', 'D500'), t)
+        self.assertEqual(got['qty'], 5.0)
+        got, _ = pq.find_location(self.item('횡배수관(PE다중벽관)', 'D600'), t)
+        self.assertEqual(got['qty'], 1.3)
+        got, _ = pq.find_location(self.item('횡배수관(흄관)', 'D500'), t)
+        self.assertEqual(got['qty'], 1.3)
+        got, _ = pq.find_location(self.item('J형측구', 'TYPE-B'), t)
+        self.assertEqual(got['qty'], 240.0)
+
+    def test_an_item_without_spec_prefers_the_column_named_exactly_like_it(self):
+        got, _ = pq.find_location(self.item('산마루측구'), self.totals())
+        self.assertEqual(got['qty'], 140.0)                                  # '산마루측구뚜껑'(3.0)이 아니다
+
+    def test_an_ambiguous_or_unknown_item_is_not_guessed(self):
+        t = self.totals()
+        self.assertEqual(pq.find_location(self.item('J형측구'), t)[0], None)                 # TYPE-A·B 와 연장 중 어느 것인지 정할 수 없다
+        self.assertEqual(pq.find_location(self.item('차선도색'), t)[0], None)
+        self.assertEqual(pq.find_location(self.item('횡배수관(PE다중벽관)', 'D50'), t)[0], None)     # '500' 안의 '50' 은 다른 규격이다
+
+    def test_compare_flags_a_difference_to_the_location_total_and_between_drawings(self):
+        a = {'file': '06.dxf', 'title': '배수계획평면도', 'items': [self.item('산마루측구', qty=140.0), self.item('횡배수관(PE다중벽관)', 'D500', 5.0)]}
+        b = {'file': '03.dxf', 'title': '현황및계획평면도', 'items': [self.item('산마루측구', qty=137.5), self.item('횡배수관(PE다중벽관)', 'D500', 5.0), self.item('전주이설', unit='EA')]}
+        r = pq.compare([a, b], self.totals())
+        v = {(x['file'], x['name']): x for x in r['items']}
+        self.assertEqual(v[('06.dxf', '산마루측구')]['verdict'], '일치')
+        self.assertEqual(v[('03.dxf', '산마루측구')]['verdict'], '다름')
+        self.assertFalse(v[('03.dxf', '산마루측구')]['other_drawings'][0]['same'])
+        self.assertEqual(v[('03.dxf', '횡배수관(PE다중벽관)')]['verdict'], '일치')
+        self.assertTrue(v[('03.dxf', '횡배수관(PE다중벽관)')]['other_drawings'][0]['same'])
+        self.assertEqual([x['name'] for x in r['unmatched']], ['전주이설'])
+        self.assertEqual(len(r['cross']), 1)                                    # 같은 항목은 한 건으로 센다
+
+    def test_rounding_in_the_third_decimal_is_not_a_difference(self):
+        t = pq.read_location_totals('종배수관 위치조서', [(1, {1: '종 배 수 관 연 장 산 출 조 서'}), (2, {14: 'PE다중벽관(M)'}), (3, {14: 'Ø1000'}), (4, {1: '2라인', 2: 1.0, 14: 18.29}), (5, {1: '합 계', 14: 174.19})])
+        r = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('종배수관(PE다중벽관)', 'D1000', 174.2)]}], t)
+        self.assertEqual(r['items'][0]['verdict'], '일치')
+
+
+def text_on(layer, x, y, s, h=0.09):
+    return ''.join(f'{c:>3}\n{v}\n' for c, v in ((0, 'TEXT'), (8, layer), (10, x), (20, y), (40, h), (1, s)))
+
+
+PLAN_ROWS = [['', '', '▣ 수 량 집 계 표', '', '', ''],
+             ['기호', '공종', '규격', '단위', '수량', '비고'],
+             ['', '횡배수관(PE다중벽관)', 'D500', 'm', '5.0', ''],
+             ['', '', 'D600', 'm', '1.5', ''],
+             ['', 'J형측구', 'TYPE-A', 'm', '66.5', ''],
+             ['', '집수정', '', 'EA', '10.0', ''],
+             ['', 'U형수로', '0.5x0.5', 'm', '4.8', ''],
+             ['', '산마루측구', '', 'm', '140.0', ''],
+             ['', '도수로', '1.0x0.6', 'm', '7.5', ''],
+             ['', '저류조', '2.0X3.0X1.5', 'EA', '1.0', '']]
+
+
+def plan_dxf(extra=''):
+    body = grid(0, 0, [0.6, 2.2, 1.4, 0.7, 0.8, 0.7], 0.3, PLAN_ROWS) + extra
+    body += text(2, 1.0, '배수계획평면도', 0.3)
+    return dxf(body)
+
+
+class LayerTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def write(self, body, name='p.dxf'):
+        p = os.path.join(self.dir, name)
+        with open(p, 'wb') as f:
+            f.write(body.encode('utf-8'))
+        return p
+
+    def test_plan_labels_drawn_over_the_table_on_another_layer_are_not_put_into_cells(self):
+        overlay = ''.join(text_on('7', 0.4 + i * 0.5, -0.9 - (i % 4) * 0.25, f'L={10 + i}.0m') for i in range(8))
+        page = dx.read_sheets(self.write(plan_dxf(overlay)))[0]
+        flat = ' '.join(c for t in page['tables'] for r in t['rows'] for c in r) + ' '.join(page['tables'][0]['columns'])
+        self.assertNotIn('L=1', flat)
+        items = pq.read_plan_items(page['tables'])
+        self.assertEqual(len(items), 8)
+
+    def test_without_the_collection_title_other_layer_cell_text_is_kept(self):
+        # 실측(08 배수구조물): 재료표는 칸마다 도면층이 달라도 모두 읽어야 한다
+        rows = [['공종', '규격', '단위', '수량']] + [[f'공종{i}', '규격', 'M', '1.0'] for i in range(8)]
+        body = grid(0, 0, [1.5, 1.2, 0.8, 0.8], 0.3, rows) + text_on('9', 0.2, -0.5, '다른층')
+        page = dx.read_sheets(self.write(dxf(body)))[0]
+        self.assertIn('다른층', ' '.join(c for r in page['tables'][0]['rows'] for c in r) + ' '.join(page['tables'][0]['columns']))
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def files(self):
+        d = os.path.join(self.dir, '평면도.dxf')
+        with open(d, 'wb') as f:
+            f.write(plan_dxf().encode('utf-8'))
+        q = os.path.join(self.dir, '물량.xlsx')
+        make_xlsx(q, {'횡배수 위치조서': [[None, '횡 배 수 관 위 치 조 서'], [None, '라인', '번호', '위 치', None, '횡배수관(PE다중벽관)', None, '흄관'], [None, None, None, None, None, 'Ø500', 'Ø600'],
+                                       [None, '1라인', 1.0, None, None, 3.0, 1.3], [None, '합 계', None, None, None, 5.0, 1.3]],
+                      '산마루조서': [[None, '산 마 루 측 구 위 치 조 서'], [None, '번호', '위 치', None, None, None, None, None, None, None, None, None, None, None, None, None, None, '산마루측구', '산마루측구뚜껑'],
+                                   [None, 1.0] + [None] * 15 + [85.0], [None, '합 계'] + [None] * 15 + [140.0, 3.0]]})
+        return [{'path': d, 'name': '평면도.dxf'}], [{'path': q, 'name': '물량.xlsx'}]
+
+    def test_a_dxf_plan_goes_through_the_pipeline_and_differences_are_reported(self):
+        dr, qt = self.files()
+        r = dp.analyze_project(dr, qt, [])
+        plan = r['plan']
+        self.assertIsNotNone(plan)
+        v = {(x['name'], x['spec']): x for x in plan['items']}
+        self.assertEqual(v[('횡배수관(PE다중벽관)', 'D500')]['verdict'], '일치')
+        self.assertEqual(v[('횡배수관(PE다중벽관)', 'D600')]['verdict'], '다름')             # 도면 1.5 / 위치조서 1.3
+        self.assertEqual(v[('산마루측구', '')]['verdict'], '일치')
+        self.assertIn('**⑥ 평면도 수량집계표', r['markdown'])
+        self.assertIn('D600', r['markdown'])
+        self.assertIn('위치조서와 다름', r['markdown'])
+        self.assertNotIn('③ 도면 재료표', r['markdown'])                                     # 평면도는 구조물 재료표로 취급하지 않는다
+        self.assertIn('집수정', r['markdown'])                                              # 위치조서가 없는 항목은 '대조하지 못함'에 남는다
+
+    def test_without_location_sheets_nothing_is_guessed(self):
+        dr, _ = self.files()
+        r = dp.analyze_project(dr, [], [])
+        self.assertTrue(all(x['location'] is None for x in r['plan']['items']))
+        self.assertIn('위치조서에서 같은 항목을 찾지 못해', r['markdown'])
+
+
+
+class CodexRoundTests(unittest.TestCase):
+    """Codex 검토(2026-12-06) 지적을 직접 재현한 입력."""
+    def item(self, name, spec='', qty=1.0, unit='m', raw=None):
+        return {'group': '', 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'raw': raw if raw is not None else str(qty), 'where': ''}
+
+    def sheet(self, name, title, head_rows, sum_vals):
+        rows = [(1, {2: title})] + head_rows + [(10, {2: '1라인', 3: 1.0}), (20, {2: '합 계', **sum_vals})]
+        return pq.read_location_totals(name, rows)
+
+    def test_units_that_differ_are_not_compared_and_not_called_equal(self):
+        t = self.sheet('포장조서', '포 장 위 치 조 서', [(2, {6: '포장(M)'}), (3, {6: '100'})], {6: 20.0})
+        r = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('포장', '100', 20.0, unit='m ²')]}], t)
+        self.assertIsNone(r['items'][0]['location'])
+        self.assertIn('단위', r['items'][0]['note'])
+        same = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('포장', '100', 20.0, unit='M')]}], t)
+        self.assertEqual(same['items'][0]['verdict'], '일치')
+
+    def test_the_same_name_with_different_units_in_two_drawings_is_not_one_item(self):
+        a = {'file': 'a', 'title': 't', 'items': [self.item('X', '1', 5.0, unit='m')]}
+        b = {'file': 'b', 'title': 't', 'items': [self.item('X', '1', 9.0, unit='EA')]}
+        r = pq.compare([a, b], [])
+        self.assertEqual(r['cross'], [])
+
+    def test_two_sum_rows_of_the_same_kind_in_one_sheet_are_not_resolved_by_picking_the_last(self):
+        rows = [(1, {2: '위 치 조 서'}), (2, {6: '측구(M)'}), (3, {2: '1라인', 3: 1.0, 6: 50.0}), (4, {2: '합 계', 6: 100.0}), (5, {2: '2라인', 3: 1.0, 6: 3.0}), (6, {2: '합 계', 6: 7.0})]
+        self.assertEqual(pq.read_location_totals('측구조서', rows), [])
+
+    def test_a_short_name_is_not_matched_inside_a_longer_word(self):
+        t = self.sheet('산마루조서', '산 마 루 측 구 위 치 조 서', [(2, {6: '산마루측구'})], {6: 140.0})
+        self.assertIsNone(pq.find_location(self.item('측구'), t)[0])
+        self.assertEqual(pq.find_location(self.item('산마루측구'), t)[0]['qty'], 140.0)
+
+    def test_the_quantity_column_tiebreak_is_only_for_counts(self):
+        t = self.sheet('맨홀조서', '맨 홀 위 치 조 서', [(2, {6: '원형맨홀 수량', 8: '원형맨홀 길이'})], {6: 7.0, 8: 11.0})
+        self.assertEqual(pq.find_location(self.item('원형맨홀', unit='EA'), t)[0]['qty'], 7.0)
+        self.assertIsNone(pq.find_location(self.item('원형맨홀', unit='m'), t)[0])
+
+    def test_tolerance_follows_the_precision_written_on_the_drawing(self):
+        t = self.sheet('a조서', 'a 위 치 조 서', [(2, {6: '가나(M)'})], {6: 5.4})
+        near = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('가나', '', 5.0, raw='5')]}], t)['items'][0]
+        self.assertEqual(near['verdict'], '일치')                                   # 도면이 정수로 적었다(5.4 를 5 로 반올림)
+        far = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('가나', '', 5.0, raw='5.0')]}], t)['items'][0]
+        self.assertEqual(far['verdict'], '다름')                                    # 소수 첫째 자리까지 적었는데 5.4 와 다르다
+
+
+class LayerAlignmentTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def write(self, body, name='p.dxf'):
+        p = os.path.join(self.dir, name)
+        with open(p, 'wb') as f:
+            f.write(body.encode('utf-8'))
+        return p
+
+    def test_a_titled_table_whose_cells_are_on_two_layers_is_still_read_completely(self):
+        # 머리글자·이름은 층 A, 수량 칸은 층 B(같은 표 도구가 그린 칸이라 줄에 맞게 정렬됨) -> 버리면 안 된다
+        body = grid(0, 0, [0.6, 2.2, 1.4, 0.7, 0.8, 0.7], 0.3, [[c if ci != 4 or ri < 2 else '' for ci, c in enumerate(r)] for ri, r in enumerate(PLAN_ROWS)])
+        for ri, r in enumerate(PLAN_ROWS):
+            if ri >= 2:
+                body += text_on('B', 0.6 + 2.2 + 1.4 + 0.7 + 0.1, -(ri + 1) * 0.3 + 0.1, r[4])
+        body += text(2, 1.0, '배수계획평면도', 0.3)
+        page = dx.read_sheets(self.write(dxf(body)))[0]
+        items = pq.read_plan_items(page['tables'])
+        self.assertEqual(len(items), 8)
+        self.assertEqual(items[0]['qty'], 5.0)
+
+
+if __name__ == '__main__':
+    unittest.main()
