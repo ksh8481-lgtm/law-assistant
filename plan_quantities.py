@@ -231,15 +231,30 @@ def _part_in(part, strings):
     return False
 
 
+NOT_FOUND = '같은 항목을 찾지 못함'
+
+
 def find_location(item, totals):
     """도면 항목 -> 위치조서 합계 하나(정해지지 않으면 (None, 이유))."""
     parts = _name_parts(item['name'])
     if not parts:
         return None, '이름이 없음'
+    got = _find_location(item, parts, totals, False)
+    if got[0] is None and got[1] == NOT_FOUND and len(parts) == 1 and parts[0].endswith('이설') and len(parts[0]) > 2:
+        alt = _find_location(item, [parts[0][:-2]], totals, True)                  # '안내표지판이설' <-> 이설 위치조서(각종이설)의 '안내표지판' 열
+        if alt[0] is not None or alt[1] != NOT_FOUND:
+            return alt
+    return got
+
+
+def _find_location(item, parts, totals, need_move):
+    """need_move: 시트 이름·제목에 '이설'이 있는 위치조서만 본다(이름 끝의 '이설'을 떼고 찾을 때)."""
     cands, unit_mismatch = [], 0
     uc = unit_class(item.get('unit'))
     for t in totals:
         strings = t.get('strings') or [t['label']]
+        if need_move and not any('이설' in re.sub(r'\s+', '', str(x)) for x in strings[:2]):
+            continue
         if all(_part_in(p, strings) for p in parts) and _spec_in(item['spec'], t['label']):
             if uc and t.get('unit') and t['unit'] != uc:                    # 단위가 다르면(예: 도면 ㎡, 위치조서 열 (M)) 같은 항목으로 보지 않는다
                 unit_mismatch += 1
@@ -254,7 +269,7 @@ def find_location(item, totals):
             if len(one) == 1:
                 cands = one
     if not cands:
-        return None, ('이름은 같은 열이 있으나 단위가 달라 대조하지 않음' if unit_mismatch else '같은 항목을 찾지 못함')
+        return None, ('이름은 같은 열이 있으나 단위가 달라 대조하지 않음' if unit_mismatch else NOT_FOUND)
     if len(cands) > 1:
         return None, '비슷한 열이 여럿이라 하나로 정할 수 없음'
     return cands[0], ''

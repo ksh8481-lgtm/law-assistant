@@ -126,6 +126,33 @@ class MatchTests(unittest.TestCase):
         self.assertEqual([x['name'] for x in r['unmatched']], ['전주이설'])
         self.assertEqual(len(r['cross']), 1)                                    # 같은 항목은 한 건으로 센다
 
+    def move_sheet(self, title='표 지 판 이 설 위 치 조 서', name='표지판조서', cols=((7, '교통표지판', '단주식', 1.0), (8, '안내표지판', '복주식', 1.0))):
+        """금천지구 6.부대공.xlsx 의 표지판조서 서식: 머리글 두 줄(종류·설치 방식), 합계 줄."""
+        rows = [(2, {2: title}), (4, {2: '라인', 3: '번호', 7: '표지판 이설'}), (5, {c: a for c, a, _, _ in cols}), (6, {c: b for c, _, b, _ in cols}),
+                (7, {2: 1.0, 3: 1.0, 6: 'EA', 8: 1.0}), (22, {2: '합 계', **{c: q for c, _, _, q in cols}})]
+        return pq.read_location_totals(name, rows)
+
+    def test_a_move_item_is_matched_to_the_column_of_a_move_location_sheet(self):
+        """도면 '안내표지판이설' <-> 이설 위치조서의 '안내표지판' 열. 시트 이름·제목에 '이설'이 있을 때만."""
+        t = self.move_sheet()
+        got, why = pq.find_location(self.item('안내표지판이설', unit='EA'), t)
+        self.assertEqual((got['qty'], why), (1.0, ''))
+        self.assertEqual(got['header'], '표지판 이설 안내표지판 복주식')
+        self.assertEqual(pq.find_location(self.item('교통표지판이설', unit='EA'), t)[0]['header'], '표지판 이설 교통표지판 단주식')
+        r = pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('안내표지판이설', qty=2.0, unit='EA')]}], t)
+        self.assertEqual(r['items'][0]['verdict'], '다름')
+
+    def test_the_move_rule_needs_a_move_sheet_and_one_column(self):
+        plain = self.move_sheet(title='표 지 판 위 치 조 서', name='표지판조서')
+        plain = [dict(x, strings=['표지판조서', '표 지 판 위 치 조 서'] + x['strings'][3:]) for x in plain]      # 시트 이름·제목에 '이설'이 없다
+        self.assertEqual(pq.find_location(self.item('안내표지판이설', unit='EA'), plain)[0], None)
+        two = self.move_sheet() + self.move_sheet(name='표지판조서2')
+        got, why = pq.find_location(self.item('안내표지판이설', unit='EA'), two)
+        self.assertIsNone(got)
+        self.assertIn('여럿', why)                                                    # 같은 열이 두 시트에 있으면 하나로 정하지 않는다
+        self.assertEqual(pq.find_location(self.item('이설', unit='EA'), self.move_sheet())[0], None)          # '이설' 한 낱말만으로는 짝짓지 않는다
+        self.assertEqual(pq.find_location(self.item('전주이설', unit='EA'), self.move_sheet())[0], None)     # 열 이름에 없는 말(전주 != 전신주)은 짐작하지 않는다
+
     def test_same_name_rows_on_one_page_match_the_location_total_by_their_sum(self):
         """금천지구: 차선도색(백색실선) 539 + 277 = 816 = 위치조서 합계. 한 줄씩 816 과 비교해 '다름'으로 보고하면 거짓 경보다."""
         t = pq.read_location_totals('차선도색위치조서', [(2, {2: '차 선 도 색 연 장 위 치 조 서'}), (3, {16: '백색실선'}), (4, {1: '1라인', 16: 100.0}), (20, {2: '합 계', 16: 816.0})])
