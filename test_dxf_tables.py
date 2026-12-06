@@ -287,5 +287,26 @@ class AmbiguityTests(Base):
         self.assertEqual(len(pages), 1)
 
 
+class LabelTests(Base):
+    def test_a_bare_type_label_gets_the_group_title_written_above_it(self):
+        # 실측(08 배수구조물): 'TYPE - A' 위에 'J 형 측 구 상 세' 가 따로 적혀 PDF 쪽 이름('J형측구 상세 TYPE - A')과 달랐다
+        body = self.material_entities() + text(1.8, 0.9, 'TYPE - A', 0.2) + text(1.8, 1.5, 'J 형 측 구 상 세', 0.35)
+        pages = dx.read_sheets(self.write(dxf(body)))
+        self.assertEqual(len(pages), 1)
+        self.assertEqual(pages[0]['tables'][0]['structure'], 'J 형 측 구 상 세 TYPE - A')
+
+    def test_a_type_label_without_a_group_title_is_kept_as_is(self):
+        body = self.material_entities() + text(0.2, 0.9, 'TYPE - B', 0.2)
+        pages = dx.read_sheets(self.write(dxf(body)))
+        self.assertEqual(pages[0]['tables'][0]['structure'], 'TYPE - B')
+
+    def test_an_unnumbered_figure_title_is_not_a_sheet_when_numbered_titles_exist(self):
+        # 실측: '관매설상세도' 는 한 장 안의 그림 제목이라 장으로 쪼개면 안 된다
+        body = SheetTests.sheet(self, 0, '9-1', '1.0 X 1.0 X 0.8', '0.039') + text(8, 1.2, '관매설상세도', 0.3)
+        pages = dx.read_sheets(self.write(dxf(body)))
+        self.assertEqual([p['title'] for p in pages], ['집수정상세도(9-1)'])
+        self.assertEqual(len(pages[0]['tables']), 2)
+
+
 if __name__ == '__main__':
     unittest.main()

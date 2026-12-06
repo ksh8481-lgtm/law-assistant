@@ -529,6 +529,37 @@ def _unit_fix(s):
     return {'TON': 'ton', 'Ton': 'ton'}.get(s, s)
 
 
+def _table_label(g, tindex, nr):
+    """표 바로 위(표 높이의 8배 안)에 있는 큰 글자(그림 제목: 'TYPE - A', 'U형수로(0.5×0.5)' 등) 중 표 가로 범위와 겹치고 가장 가까운 것.
+    표 이름('재료표')·기준('(1m당)')·축척·치수·장 제목(번호가 붙은 것)은 제외한다."""
+    xs, ys, unit = g['xs'], g['ys'], g['unit']
+    x0, x1, ytop, ybot = xs[0], xs[-1], ys[0], ys[-1]
+    w, hgt = x1 - x0, ytop - ybot
+    best, bd, bt = '', None, None
+    for t in tindex.within_x(x0 - w * 0.1, x1 + w * 0.1):
+        if t['h'] < unit * 1.4 or not (ytop < t['y'] <= ytop + max(hgt * 8, unit * 30)):
+            continue
+        n = re.sub(r'\s+', '', t['text'])
+        if (not 2 <= len(n) <= 40 or n.endswith('표') or re.search(r'S=|^\(?[\d.,x×X\s/:-]+\)?$|당\)?$', n)
+                or _SHEET_NO.search(n) or re.fullmatch(r'[A-Za-z]{1,2}', n)):
+            continue
+        d = t['y'] - ytop + abs(t['x'] - (x0 + x1) / 2) * 0.5
+        if bd is None or d < bd:
+            best, bd, bt = re.sub(r'\s+', ' ', t['text']).strip(), d, t
+    if best and re.fullmatch(r'TYPE[-\s]*[A-Za-z0-9]+', re.sub(r'\s+', '', best), re.I):
+        # 'TYPE - A' 만으로는 어느 구조물인지 알 수 없다 -> 그 위에 따로 적힌 묶음 제목('J 형 측 구 상 세')을 앞에 붙인다
+        parent, pd = None, None
+        for t in tindex.within_x(bt['x'] - w * 1.5, bt['x'] + w * 1.5):
+            n = re.sub(r'\s+', '', t['text'])
+            if t['h'] > bt['h'] and bt['y'] < t['y'] <= bt['y'] + bt['h'] * 14 and len(n) >= 3 and not n.endswith('표') and not _SHEET_NO.search(n) and not re.search(r'S=|TYPE', n, re.I):
+                dd = (t['y'] - bt['y']) + abs(t['x'] - bt['x']) * 0.2
+                if pd is None or dd < pd:
+                    parent, pd = t, dd
+        if parent is not None:
+            best = re.sub(r'\s+', ' ', parent['text']).strip() + ' ' + best
+    return best
+
+
 def _table_from_grid(g, tindex):
     nr, nc, find, cells, caps, ambiguous = _fill_grid(g, tindex)
     ys, xs = g['ys'], g['xs']
@@ -563,7 +594,7 @@ def _table_from_grid(g, tindex):
             basis = nrm
         elif nrm.endswith('표') and not name:
             name = nrm
-    return {'name': name, 'structure': '', 'basis': basis, 'columns': rows[0], 'rows': rows[1:], 'x': xs[0], 'y': ys[0], 'ambiguous': ambiguous}
+    return {'name': name, 'structure': _table_label(g, tindex, nr) if name in ('재료표', '') or '재료' in name else '', 'basis': basis, 'columns': rows[0], 'rows': rows[1:], 'x': xs[0], 'y': ys[0], 'ambiguous': ambiguous}
 
 
 # ------------------------------------------------------------------ 제목·축척
@@ -583,6 +614,7 @@ def _title_and_scale(texts, fallback):
 
 
 _SHEET_TITLE = re.compile(r'(상세도|표준도|계획도)')
+_SHEET_NO = re.compile(r'\(\s*\d+(?:\s*[-~]\s*\d+)?\s*\)\s*$')
 _DIMS = re.compile(r'^\(?\s*\d+(?:\.\d+)?\s*[Xx×]\s*\d+(?:\.\d+)?(?:\s*[Xx×]\s*\d+(?:\.\d+)?)?\s*\)?$')
 
 
@@ -594,6 +626,9 @@ def _sheet_anchors(texts):
         n = re.sub(r'\s+', '', t['text'])
         if _SHEET_TITLE.search(n) and '철근상세도' not in n and not n.startswith('단면') and len(n) <= 40:
             by_name.setdefault(n, []).append(t)
+    numbered = {n: v for n, v in by_name.items() if _SHEET_NO.search(n)}
+    if numbered:                                      # '(2-1)' 같은 장 번호가 붙은 제목이 있으면 그것만 장 제목이다('관매설 상세도'는 장 안의 그림 제목)
+        by_name = numbered
     anchors = {}
     for n, items in by_name.items():
         top = max(t['h'] for t in items)
