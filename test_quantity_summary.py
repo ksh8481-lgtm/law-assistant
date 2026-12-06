@@ -121,12 +121,23 @@ class GenericLayoutTests(Base):
         self.assertEqual(s['types'][0]['name'], '1.0 x 1.0 x 0.8')                       # 머리줄의 '1라인'이 이름과 치수에 섞이지 않는다
         self.assertEqual(s['types'][0]['key'], (1.0, 1.0, 0.8))
 
-    def test_sheet_with_two_numeric_rows_is_refused(self):
+    def test_sheet_with_two_numeric_rows_uses_the_one_whose_arithmetic_holds(self):
+        """실제 조립식맨홀집계: '평균높이 1.621' 줄과 '개소 수 7' 줄이 모두 숫자만 있다. 단위당 x 개소 = 계 가 맞는 쪽(7)만 개소 수로 본다."""
         rows = [row(B='조 립 식 맨 홀'), row(B='번호', C='공 종', D='구 분', E='단위', F='원형맨홀(D1500)', L='계'), row(F=1.621), row(F=7.0),
                 row(B=1, C='터 파 기', D='토사', E='M3', F=16.38, G=114.66, L=114.66)]
         s, why = qs.parse_summary_sheet(self.grid(rows))
+        self.assertIsNotNone(s, why)
+        self.assertEqual(s['types'][0]['count'], 7.0)
+        self.assertEqual(s['findings'], [])
+
+    def test_sheet_with_two_numeric_rows_is_refused_when_both_fit_or_neither_fits(self):
+        both = [row(B='가'), row(B='번호', C='공 종', D='구 분', E='단위', F='A형', L='계'), row(F=2.0), row(F=2.0), row(B=1, C='터 파 기', D='토사', E='M3', F=3.0, G=6.0, L=6.0)]
+        s, why = qs.parse_summary_sheet(self.grid(both))
         self.assertIsNone(s)
         self.assertIn('여러 개', why)
+        neither = [row(B='가'), row(B='번호', C='공 종', D='구 분', E='단위', F='A형', L='계'), row(F=2.0), row(F=3.0), row(B=1, C='터 파 기', D='토사', E='M3', F=3.0, G=99.0, L=99.0)]
+        s, why = qs.parse_summary_sheet(self.grid(neither))
+        self.assertIsNone(s)
 
     def test_misunderstood_layout_is_refused_instead_of_reporting_false_errors(self):
         """실제 도수로집계처럼 가정과 다르게 읽히면 자체 산술이 대부분 틀린다 -> 오탐을 내지 않고 읽지 않는다."""
@@ -358,6 +369,98 @@ class CodexReviewTests(Base):
         self.assertEqual(qs.type_key('1번 유형 (1.2x1.2x1.5)'), (1.2, 1.2, 1.5))
         self.assertIsNone(qs.type_key('H=2.5m,B=2.0m'))                                  # 치수 형식(a x b)이 아니면 키를 만들지 않는다
         self.assertEqual(qs.type_key('TYPE 2  1.0 X 0.8 X 3.2'), (1.0, 0.8, 3.2))
+
+
+def norm_(n):
+    return qs.norm(n).replace('1라인', '')
+
+
+class RealSheetFindingsTests(Base):
+    """실제 금천지구 파일 조사(2026-12-06)에서 드러난 결함을 고정하는 시험. 값은 합성이다."""
+    def rebar_sheet(self):
+        return [row(B='시험 집계표'), [], row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계'), row(F='U형(0.5x0.5)'), row(F=4.0),
+                row(B=1, C='콘크리트', D='25-21-120', E='M3', F=0.27, G=1.08, J=1.08),
+                row(B=2, C='철근', D='H13', E='TON', F=0.008, G=0.032, J=0.032), row(D='H16', E='TON', F=0.012, G=0.048, J=0.048), row(B='여기까지')]
+
+    def mat(self, *items):
+        return [{'공종': k, '규격': sp, '단위': 'TON', '수량': q, '원문수량': str(q)} for k, sp, q in items]
+
+    def test_a_later_item_of_the_same_kind_is_not_skipped(self):
+        # 예전에는 같은 공종의 처음 비슷한 항목(H13)에서 찾기를 멈춰, 그 뒤에 있는 H16 을 '집계에 없음'으로 잘못 냈다
+        sm, why = qs.parse_summary_sheet(self.grid(self.rebar_sheet()))
+        self.assertIsNone(why)
+        c = qs.compare_material_to_type(self.mat(('철 근', 'H16', 0.012), ('철 근', 'H13', 0.008)), sm, sm['types'][0])
+        self.assertEqual([(r['규격'], r['판정']) for r in c['rows']], [('H16', '일치'), ('H13', '일치')])
+        c = qs.compare_material_to_type(self.mat(('철근', 'H16', 0.015)), sm, sm['types'][0])
+        self.assertEqual(c['rows'][0]['판정'], '차이')
+
+    def test_tolerance_is_the_rounding_range_of_the_printed_digits(self):
+        sm, why = qs.parse_summary_sheet(self.grid(self.rebar_sheet()))
+        t = sm['types'][0]
+        def verdict(q, text):
+            return qs.compare_material_to_type([{'공종': '철근', '규격': 'H16', '단위': 'TON', '수량': q, '원문수량': text}], sm, t)['rows'][0]['판정']
+        self.assertEqual(verdict(0.012, '0.012'), '일치')
+        self.assertEqual(verdict(0.0125, '0.0125'), '차이')              # 4자리까지 적었다면 0.012 와는 다른 값
+        self.assertEqual(verdict(0.013, '0.013'), '차이')               # 시트 0.012: 반올림으로는 설명되지 않는 0.001 차이
+        self.assertEqual(verdict(0.015, '0.015'), '차이')
+
+    def test_rows_with_only_a_total_are_not_recomputed_as_zero(self):
+        # 횡배수집계의 관 EA 줄: 단위당 수량 없이 계(3)만 있다. 예전에는 '다시 계산 0.000'으로 가짜 경고를 냈다.
+        rows = [row(B='가'), row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계'), row(F='흄관Ø500'), row(F=3.0),
+                row(B=1, C='흄 관', D='Ø500', E='M', F=1.0, G=3.0, J=3.0), row(B=2, C='흄 관', D='Ø500', E='EA', G=3.0, J=3.0), row(B='여기까지')]
+        sm, why = qs.parse_summary_sheet(self.grid(rows))
+        self.assertIsNone(why)
+        self.assertEqual([r for r in qs.implied_totals(sm) if r['mismatch']], [])
+
+    def entries(self):
+        def sheet(name, base, rows):
+            sm, why = qs.parse_summary_sheet(self.grid(rows, sheet=name))
+            self.assertIsNone(why, name)
+            return {'sheet': name, 'base': base, 'summary': sm}
+        ji = sheet('집수정집계', '집수정', summary_rows())                                 # 치수 유형 2개(1.0x1.0x0.8, 1.0x0.8x4.2)
+        mt = sheet('산마루집계', '산마루', [row(B='산마루 집계표'), [], row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계'),
+                                             row(F='산마루 측구', H='산마루측구뚜껑'), row(F=140.0, H=3.0),
+                                             row(B=1, C='콘크리트', D='25-21-120', E='M3', F=0.35, G=49.0, H=0.143, I=0.429, J=49.429), row(B='여기까지')])
+        return [ji, mt]
+
+    def test_page_level_dimensions_are_used_when_the_table_title_has_none(self):
+        # 실측: AI 가 표 제목을 '집수정상세도(9-3)'로 적고 치수는 쪽 전체 구조물 이름('( 1.0 X 0.8 X 4.2 )')에만 있다
+        e = self.entries()
+        s, t, why = qs.pair_summary_type(e, '집수정 상세도 (9-3)', '( 1.0 X 0.8 X 4.2 )', '집수정상세도(9-3) (개소당)')
+        self.assertIsNone(why)
+        self.assertEqual(t['key'], (1.0, 0.8, 4.2))
+
+    def test_a_type_without_dimensions_is_paired_by_its_whole_name_and_the_longest_name_wins(self):
+        e = self.entries()
+        s, t, why = qs.pair_summary_type(e, '배수구조물상세도 (2-2)', '', '산마루 측구뚜껑(1.13X0.45) (1.0M당)')       # 치수는 있지만 집계의 이 유형에는 치수가 없다
+        self.assertIsNone(why)
+        self.assertEqual(norm_(t['name']), '산마루측구뚜껑')
+        s, t, why = qs.pair_summary_type(e, '배수구조물상세도 (2-2)', '', '산마루 측구 (1.0M당)')
+        self.assertEqual(norm_(t['name']), '산마루측구')
+
+    def test_the_same_dimensionless_type_name_in_two_sheets_is_not_guessed(self):
+        def fake(sheet, base):
+            return {'sheet': sheet, 'base': base, 'summary': {'types': [{'name': '산마루측구뚜껑', 'key': None, 'count': 3.0}], 'items': []}}
+        s, t, why = qs.pair_summary_type([fake('가집계', '가나'), fake('나집계', '다라')], '', '', '산마루측구뚜껑 (1.0M당)')      # 시트 이름으로도 구별되지 않는다
+        self.assertIsNone(t)
+        self.assertIsNotNone(why)
+        s, t, why = qs.pair_summary_type([fake('산마루집계', '산마루'), fake('다른집계', '다라')], '', '', '산마루측구뚜껑 (1.0M당)')      # 시트 이름(산마루)이 도면 글자에 있으면 그 시트로 정한다
+        self.assertEqual(s['sheet'], '산마루집계')
+
+    def test_a_type_with_dimensions_is_never_paired_by_name_when_its_dimensions_differ(self):
+        e = self.entries()
+        s, t, why = qs.pair_summary_type(e, '', '', '집수정 (1.0 X 0.8 X 9.9)')              # 집수정 유형은 치수가 적혀 있다: 이름이 같아도 치수가 다르면 짝짓지 않는다
+        self.assertIsNone(t)
+        self.assertIn('같은 치수 유형', why)
+
+    def test_two_types_with_the_same_dimensions_in_one_sheet_are_reported_not_guessed(self):
+        rows = [row(B='가'), row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계'), row(F='도수로 (0.6X0.5) 토사', H='0.6x0.5'), row(F=27.0, H=4.0),
+                row(B=1, C='콘크리트', D='25-21-120', E='M3', F=0.285, G=7.695, H=0.09, I=0.36, J=8.055), row(B='여기까지')]
+        sm, why = qs.parse_summary_sheet(self.grid(rows, sheet='도수로집계'))
+        self.assertIsNone(why)
+        s, t, why = qs.pair_summary_type([{'sheet': '도수로집계', 'base': '도수로', 'summary': sm}], '', '', '도수로 뚜껑(0.6X0.5) (1.0M당)')
+        self.assertIsNone(t)
+        self.assertIn('2개 있어', why)
 
 
 if __name__ == '__main__':

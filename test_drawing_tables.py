@@ -382,5 +382,161 @@ class CodexReviewTests(unittest.TestCase):
         self.assertEqual(r['findings'], [])
 
 
+class OtherRebarFormatTests(unittest.TestCase):
+    """실제 금천지구 도면에서 만난 철근표 서식(저류조·배수구조물·패널식 옹벽). 값은 합성이다."""
+
+    def test_subtotal_label_split_into_separate_cells_is_still_a_subtotal(self):
+        # 저류조 상세도: '소 계', '합 계' 의 글자가 칸마다 나뉘어 읽힌다. 예전에는 소계로 인식하지 못해 소계 검산이 조용히 빠졌다.
+        rows = [['1', 'H13', '11.000', '8', '88.000', '', '', ''], ['', '소', '계', '', '88.000', '0.995', '0.088', ''],
+                ['2', 'H16', '5.060', '15', '75.900', '', '', ''], ['3', 'H16', '6.060', '10', '60.600', '', '', ''],
+                ['', '소', '계', '', '136.500', '1.560', '0.213', ''], ['', '합', '계', '', '', '', '0.301', ''], ['TOTAL :', '0.301 Ton', '', '', '', '', '', '']]
+        r = dt.check_rebar_table(rebar_table(rows))
+        self.assertEqual(len(r['groups']), 2)
+        self.assertEqual(r['findings'], [])
+        wrong = [list(x) for x in rows]
+        wrong[4][6] = '0.250'                                                    # 소계 중량을 일부러 틀리게
+        kinds = [f['kind'] for f in dt.check_rebar_table(rebar_table(wrong))['findings']]
+        self.assertIn('소계 중량 불일치', kinds)
+
+    def test_per_row_weight_table_with_different_column_names(self):
+        # 배수구조물 상세도: 열 이름이 기호/수량/총무게, 줄마다 단위중량·총무게, 마지막 줄이 '계'
+        t = {'name': '철근표', 'columns': ['기호', '직경', '길이', '수량', '총길이', '단위중량', '총무게(t)', '비고'], 'rows': [
+            ['W1', 'H16', '1.600', '5', '8.000', '1.560', '0.012', ''], ['W2', 'H13', '1.000', '8', '8.000', '0.995', '0.008', ''], ['계', '', '', '', '', '', '0.020', '']]}
+        r = dt.check_rebar_table(t)
+        self.assertEqual(r['findings'], [])
+        self.assertEqual([g['diameters'] for g in r['groups']], [['H16'], ['H13']])
+        self.assertAlmostEqual(r['total'], 0.020)
+        t['rows'][1][6] = '0.018'
+        self.assertIn('소계 중량 불일치', [f['kind'] for f in dt.check_rebar_table(t)['findings']])
+        t['rows'][1][6] = '0.008'
+        t['rows'][2][6] = '0.030'
+        self.assertIn('합계 중량 불일치', [f['kind'] for f in dt.check_rebar_table(t)['findings']])
+
+    def test_kg_table_with_unverifiable_rows_has_no_false_findings(self):
+        # 패널식 옹벽: 총중량이 kg, 길이가 여러 개인 줄('각1개')은 줄별 검산을 못 하지만 합계 비교에는 적힌 값으로 들어가야 한다. TOTAL 줄의 비고 칸('3%할증 ...')을 합계로 읽으면 안 된다.
+        t = {'name': '철근재료표', 'columns': ['기호', '직경(mm)', '길이(mm)', '수량(ea)', '단위중량(kg/m)', '총중량(kg)', '형상'], 'rows': [
+            ['1', '16', '2400', '2', '1.56', '7.49', ''], ['2', '16', '2345, 2182, 2020', '각1개', '1.56', '10.21', ''], ['3', '13', '817', '3', '0.995', '2.44', ''],
+            ['TOTAL', '', '', '', '', '20.14', '3%할증 0.021 TON']]}
+        r = dt.check_rebar_table(t)
+        self.assertEqual(r['findings'], [])
+        self.assertAlmostEqual(r['total'], 0.02014)
+        t['rows'][0][5] = '9.49'                                                 # 줄 하나를 틀리게: 4.8m x 1.56 = 7.49kg 이어야 한다
+        kinds = [f['kind'] for f in dt.check_rebar_table(t)['findings']]
+        self.assertIn('소계 중량 불일치', kinds)
+        self.assertIn('합계 중량 불일치', kinds)
+
+    def test_prompt_asks_for_a_structure_and_basis_per_table(self):
+        self.assertIn('"structure"', dt.PROMPT)
+        self.assertIn('"basis"', dt.PROMPT)
+
+
+class MultiTablePageTests(unittest.TestCase):
+    """한 장에 재료표가 여러 개인 쪽(실측: 배수구조물 상세도 2-1 = J형측구 TYPE-A·TYPE-B·U형수로)."""
+    def mat(self, label, rows, basis='(1m당)'):
+        return {'name': '재료표', 'structure': label, 'basis': basis, 'columns': ['공종', '규격', '단위', '수량', '비고'], 'rows': rows}
+
+    def page(self, u_h16='0.012'):
+        a = self.mat('J형측구 상세 TYPE-A', [['콘크리트', '25-21-120', 'm3', '1.06', ''], ['철근', 'H13', 'ton', '0.002', '']])
+        b = self.mat('J형측구 상세 TYPE-B', [['콘크리트', '25-21-120', 'm3', '1.66', ''], ['철근', 'H13', 'ton', '0.003', '']])
+        u = self.mat('U형수로(0.5×0.5)', [['콘크리트', '25-21-120', 'm3', '0.27', ''], ['철근', 'H16', 'ton', u_h16, ''], ['', 'H13', 'ton', '0.008', '']])
+        rb = {'name': '철근표', 'columns': ['기호', '직경', '길이', '수량', '총길이', '단위중량', '총무게(t)', '비고'], 'rows': [
+            ['W1', 'H16', '1.600', '5', '8.000', '1.560', '0.012', ''], ['W2', 'H13', '1.000', '8', '8.000', '0.995', '0.008', ''], ['계', '', '', '', '', '', '0.020', '']]}
+        return {'title': '배수구조물상세도 (2-1)', 'structure': 'U형수로(0.5 × 0.5)', 'tables': [a, b, u, rb], 'rebar_callouts': []}
+
+    def test_every_material_table_is_kept_with_its_label_and_basis(self):
+        r = dt.analyze_page(self.page())
+        self.assertEqual([b['structure'] for b in r['blocks']], ['J형측구 상세 TYPE-A', 'J형측구 상세 TYPE-B', 'U형수로(0.5×0.5)'])
+        self.assertEqual(r['blocks'][0]['basis'], '(1m당)')
+        self.assertEqual(r['material'], r['blocks'][0]['material'])             # material 은 첫 표(표가 하나인 쪽과 같은 모양)
+
+    def test_rebar_table_is_matched_only_to_the_material_table_with_the_same_bar_sizes(self):
+        r = dt.analyze_page(self.page())
+        self.assertEqual(r['rebar_block'], 2)
+        self.assertEqual(r['findings'], [])                                    # TYPE-A/B 의 H13 0.002 를 U형수로 철근표(H13 0.008)와 비교해 오탐을 내면 안 된다
+        kinds = [f['kind'] for f in dt.analyze_page(self.page(u_h16='0.020'))['findings']]
+        self.assertEqual(kinds, ['재료표 철근량 != 철근표'])
+
+    def test_rebar_table_is_not_compared_when_the_matching_table_is_ambiguous(self):
+        p = self.page()
+        p['tables'][0]['rows'][1] = ['철근', 'H16', 'ton', '0.002', '']
+        p['tables'][0]['rows'].append(['', 'H13', 'ton', '0.001', ''])        # 첫 표도 H16·H13 구성 -> 짝이 둘이라 대조하지 않는다
+        r = dt.analyze_page(p)
+        self.assertIsNone(r['rebar_block'])
+        self.assertEqual(r['findings'], [])
+
+    def test_consensus_compares_each_table_separately(self):
+        a, b = self.page('0.012'), self.page('0.013')
+        c = dt.consensus(a, b)
+        d = c['disagreements']
+        self.assertEqual([(x['block'], x['규격']) for x in d], [(2, 'H16')])
+        c2 = dt.consensus(a, {**self.page(), 'tables': self.page()['tables'][:2]})   # 두 번 읽은 표 개수가 다르면 모두 불확실
+        self.assertTrue(all(x['2차'] is None for x in c2['disagreements']))
+        self.assertGreaterEqual(len(c2['disagreements']), 6)
+
+    def test_a_reordered_second_read_is_matched_by_table_title_not_by_position(self):
+        # Codex 검토 지적: 표 순서가 바뀐 두 번째 읽기를 위치로만 비교하면 서로 다른 표끼리 비교해 가짜 '판독 불확실'이 나온다
+        a, b = self.page(), self.page()
+        b['tables'] = [b['tables'][1], b['tables'][0]] + b['tables'][2:]
+        self.assertEqual(dt.consensus(a, b)['disagreements'], [])
+
+    def test_a_single_table_is_paired_even_when_the_two_reads_word_its_title_differently(self):
+        # 실측(2026-12-06 최종 실행): 집수정 상세도는 읽을 때마다 표 제목이 '집수정상세도 (9-2)' / '( 1.0 X 1.0 X 0.9)' 로 달랐고, 제목이 다르다고 짝짓지 않았더니 쪽 전체가 '판독 불확실'이 됐다
+        def pg(label, qty):
+            return {'title': 't', 'tables': [self.mat(label, [['콘크리트', '25-21-120', 'm3', qty, '']])]}
+        self.assertEqual(dt.consensus(pg('집수정상세도 (9-2)', '1.00'), pg('( 1.0 X 1.0 X 0.9)', '1.00'))['disagreements'], [])
+        d = dt.consensus(pg('집수정상세도 (9-2)', '1.00'), pg('( 1.0 X 1.0 X 0.9)', '1.10'))['disagreements']
+        self.assertEqual([(x['규격'], x['1차'], x['2차']) for x in d], [('25-21-120', 1.0, 1.1)])      # 수량이 달라진 것은 여전히 불확실로 잡는다
+
+    def test_multiple_tables_are_paired_by_content_when_the_titles_are_worded_differently(self):
+        a, b = self.page(), self.page()
+        for blk, new in zip(b['tables'][:3], ('TYPE-A 상세', 'TYPE-B 상세', 'U형수로 0.5x0.5')):
+            blk['structure'] = new
+        self.assertEqual(dt.consensus(a, b)['disagreements'], [])
+        b['tables'][2]['rows'][1][3] = '0.013'                                           # U형수로 H16 만 다르게 읽음
+        d = dt.consensus(a, b)['disagreements']
+        self.assertEqual([(x['block'], x['규격']) for x in d], [(2, 'H16')])
+
+    def test_a_reordered_second_read_without_any_titles_shows_up_as_uncertain(self):
+        # 표 제목이 전부 비어 있으면 위치로 비교할 수밖에 없다. 순서가 바뀌었다면 값이 달라 '판독 불확실'로 보수적으로 표시된다(거짓으로 '확정'되지 않는다).
+        a, b = self.page(), self.page()
+        for t in a['tables'] + b['tables']:
+            t['structure'] = ''
+        b['tables'] = [b['tables'][1], b['tables'][0]] + b['tables'][2:]
+        self.assertTrue(dt.consensus(a, b)['disagreements'])
+
+    def test_a_reordered_second_read_with_only_some_titles_is_not_compared_table_to_table(self):
+        a, b = self.page(), self.page()
+        b['tables'][0]['structure'] = ''                                           # 한쪽 읽기에서만 제목이 비어 같은 표인지 알 수 없다
+        b['tables'] = [b['tables'][1], b['tables'][0]] + b['tables'][2:]
+        d = dt.consensus(a, b)['disagreements']
+        self.assertTrue(d)                                                         # 항목 구성이 같은 표(TYPE-A/B)는 내용으로 구별할 수 없어 위치로 짝지으므로, 순서가 바뀌면 수량 차이가 '불확실'로 드러난다(조용히 일치로 처리하지 않는다)
+
+    def test_an_item_only_the_second_read_found_is_reported(self):
+        a, b = self.page(), self.page()
+        b['tables'][0]['rows'].append(['철근', 'H16', 'ton', '0.009', ''])
+        d = dt.consensus(a, b)['disagreements']
+        self.assertEqual([(x['규격'], x['1차'], x['2차']) for x in d], [('H16', None, 0.009)])
+
+    def test_total_tolerance_grows_with_the_number_of_rounded_rows(self):
+        # Codex 검토 지적: kg 표에서 줄마다 반올림된 값을 더하면 오차가 줄 수만큼 쌓인다. 실제 합이 맞는 TOTAL 을 불일치로 보면 안 된다.
+        rows, tot = [], 0.0
+        for i in range(14):
+            L, N = 1000 + 137 * i, 3
+            w = L / 1000 * N * 1.56
+            tot += w
+            rows.append([str(i + 1), '16', str(L), str(N), '1.56', f'{round(w + 0.0049, 2):.2f}', ''])      # 모든 줄이 같은 방향으로 반올림된 극단 경우
+        rows.append(['TOTAL', '', '', '', '', f'{round(tot, 2):.2f}', ''])
+        t = {'name': '철근재료표', 'columns': ['기호', '직경(mm)', '길이(mm)', '수량(ea)', '단위중량(kg/m)', '총중량(kg)', '형상'], 'rows': rows}
+        self.assertEqual(dt.check_rebar_table(t)['findings'], [])
+        rows[-1][5] = f'{round(tot + 5, 2):.2f}'                                 # 5kg 차이는 반올림이 아니다
+        self.assertIn('합계 중량 불일치', [f['kind'] for f in dt.check_rebar_table(t)['findings']])
+
+    def test_product_spec_tables_are_not_material_tables(self):
+        spec = {'name': '치수표', 'columns': ['호칭', '외경', '두께'], 'rows': [['300', '368', '30']]}
+        r = dt.analyze_page({'title': '흄관 상세도', 'tables': [spec]})
+        self.assertEqual(r['blocks'], [])
+        self.assertEqual(r['other_tables'], ['치수표'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -243,6 +243,93 @@ class CodexReviewFlowTests(FlowTests):
         self.assertTrue(r['partial'])
 
 
+def tank_rows():
+    # 저류조집계: 유형이 하나(3.0X2.0X1.5, 1개소). 도면에는 구조물 치수 표기가 없다(실측: 금천지구 저류조 상세도).
+    return [row(B='저류조 집계표'), [], row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계', K='비고'), row(F='3.0X2.0X1.5'), row(F=1),
+            row(B=1, C='콘 크 리 트', D='25-21-120', E='M3', F=5.07, G=5.07, J=5.07), row(D='25-18-080', E='M3', F=0.94, G=0.94, J=0.94),
+            row(B=2, C='철근', D='H13', E='TON', F=0.088, G=0.088, J=0.088), row(D='H16', E='TON', F=0.213, G=0.213, J=0.213), row(B='여기까지')]
+
+
+def jcut_rows():
+    # J형측구집계: 유형 이름이 TYPE-A / TYPE-B, 연장 기준(66.5m, 240m). 치수가 없고 이름으로만 구별된다.
+    return [row(B='J형측구 집계표'), [], row(B='번호', C='공 종', D='규 격', E='단위', F='1라인', J='계', K='비고'), row(F='J 형 측 구 TYPE-A', H='TYPE-B'), row(F=66.5, H=240.0),
+            row(B=1, C='콘크리트', D='25-21-120', E='M3', F=1.06, G=70.49, H=1.66, I=398.4, J=468.89), row(B='여기까지')]
+
+
+def mat_table(rows, label='', basis=''):
+    return {'name': '재료표', 'structure': label, 'basis': basis, 'columns': ['공종', '규격', '단위', '수량', '비고'], 'rows': rows}
+
+
+class MultiStructureFlowTests(FlowTests):
+    def read_of(self, page):
+        return lambda path, idx: (page, page, None)
+
+    def test_tank_page_without_dimensions_is_paired_by_the_sheet_name_and_a_spec_difference_is_shown(self):
+        page = {'upright': True, 'title': '저 류 조 상 세 도', 'structure': None, 'rotation_used': 270, 'rebar_callouts': [], 'tables': [mat_table([
+            ['레 미 콘', '25-24-120', 'M3', '5.07', ''], ['', '25-18-080', 'M3', '0.94', ''], ['철 근', 'H13', 'TON', '0.088', ''], ['', 'H16', 'TON', '0.213', '']])]}
+        r = self.run_flow(self.read_of(page), extra={'저류조집계': tank_rows()})
+        e = [x for x in r['drawing_vs_summary'] if x['sheet'] and '저류조' in x['sheet']]
+        self.assertEqual(len(e), 1)
+        verdicts = {(x['규격']): x['판정'] for x in e[0]['cmp']['rows']}
+        self.assertEqual(verdicts['25-24-120'], '규격 다름')                              # 도면 규격 글자가 집계(25-21-120)와 다르다는 사실만 알린다
+        self.assertEqual(verdicts['25-18-080'], '일치')
+        self.assertEqual(verdicts['H16'], '일치')
+
+    def test_page_with_three_tables_is_paired_table_by_table_using_type_letters(self):
+        page = {'upright': True, 'title': '배수구조물상세도 (2-1)', 'structure': 'U형수로(0.5 × 0.5)', 'rotation_used': 270, 'rebar_callouts': [], 'tables': [
+            mat_table([['콘크리트', '25-21-120', 'm3', '1.06', '']], 'J형측구 상세 TYPE-A', '(1m당)'),
+            mat_table([['콘크리트', '25-21-120', 'm3', '1.70', '']], 'J형측구 상세 TYPE-B', '(1m당)'),
+            mat_table([['콘크리트', '25-21-120', 'm3', '0.27', '']], 'U형수로(0.5×0.5)', '(m당)')]}
+        r = self.run_flow(self.read_of(page), extra={'J형측구집계': jcut_rows()})
+        by_block = {x['block']: x for x in r['drawing_vs_summary']}
+        self.assertIn('TYPE-A', by_block[0]['cmp']['type'])
+        self.assertEqual([x['판정'] for x in by_block[0]['cmp']['rows']], ['일치'])
+        self.assertIn('TYPE-B', by_block[1]['cmp']['type'])
+        self.assertEqual([x['판정'] for x in by_block[1]['cmp']['rows']], ['차이'])      # 도면 1.70, 집계 1.66
+        self.assertIsNone(by_block[2]['cmp']['type'])                                   # U형수로 집계 시트는 이 입력에 없다
+        self.assertIn('(1m당)', by_block[0]['structure'])
+        md = r['markdown']
+        self.assertIn('TYPE-B', md)
+        self.assertIn('유형을 짝짓지 못한 도면 1쪽', md)
+
+    def test_a_multi_type_sheet_without_a_distinguishing_label_is_not_guessed(self):
+        page = {'upright': True, 'title': '집수정 상세도', 'structure': None, 'rotation_used': 270, 'rebar_callouts': [], 'tables': [mat_table([['콘크리트', '25-21-120', 'M3', '4.60', '']])]}
+        r = self.run_flow(self.read_of(page))
+        e = r['drawing_vs_summary'][0]
+        self.assertIsNone(e['cmp']['type'])
+        self.assertIn('유형이 2개라', e['cmp']['notes'][0])
+        self.assertEqual(e['cmp']['rows'], [])
+
+    def test_dimensions_that_do_not_match_are_not_overridden_by_the_sheet_name(self):
+        page = {'upright': True, 'title': '저류조 상세도', 'structure': '(4.0 x 2.0 x 1.5)', 'rotation_used': 270, 'rebar_callouts': [], 'tables': [mat_table([['콘크리트', '25-21-120', 'M3', '5.07', '']])]}
+        r = self.run_flow(self.read_of(page), extra={'저류조집계': tank_rows()})
+        e = r['drawing_vs_summary'][0]
+        self.assertIsNone(e['cmp']['type'])
+        self.assertIn('같은 치수 유형', e['cmp']['notes'][0])
+
+    def test_pages_without_a_quantity_table_are_listed_in_the_report(self):
+        def read(path, idx):
+            if idx == 0:
+                e = {'upright': True, 'title': '조립식 맨홀 상세도 [원형맨홀 : 3호]', 'tables': [], 'rotation_used': 270}
+            else:
+                e = {'upright': True, 'title': '흄관 상세도', 'rotation_used': 270, 'tables': [{'name': '치수표', 'columns': ['호칭', '외경'], 'rows': [['300', '368']]}]}
+            return e, e, None
+        r = self.run_flow(read, pdf_pages=2)
+        self.assertEqual(len(r['no_quantity_pages']), 2)
+        md = r['markdown']
+        self.assertIn('수량표(재료표·철근표)가 없어 대조하지 않은 쪽 2쪽', md)
+        self.assertIn('조립식 맨홀 상세도', md)
+        self.assertIn('수량표가 아닌 표만 있음(치수표)', md)
+
+    def test_a_table_that_looks_like_a_quantity_table_but_was_not_understood_is_not_called_a_non_quantity_table(self):
+        def read(path, idx):
+            e = {'upright': True, 'title': '흙깎기부도수로 (2)', 'rotation_used': 270, 'tables': [{'name': '재 료 표', 'columns': ['구분', 'B', '수량'], 'rows': [['콘크리트', '1.0', '0.3']]}]}
+            return e, e, None
+        r = self.run_flow(read)
+        self.assertIn('수량표로 보이는 표가 있으나 형식을 해석하지 못해 대조하지 못함', r['markdown'])
+        self.assertNotIn('수량표가 아닌 표만 있음(재 료 표)', r['markdown'])
+
+
 class UnitTests(unittest.TestCase):
     def test_base_name_pairs_summary_and_location_sheets(self):
         self.assertEqual(dp._base_name('집수정집계'), dp._base_name('집수정조서'))

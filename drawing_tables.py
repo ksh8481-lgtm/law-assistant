@@ -24,7 +24,9 @@ PROMPT = """이 이미지는 건설 설계 도면 한 장입니다. 도면 안�
 - 도면 제목, 축척, 구조물 규격(예: 1.0 X 0.8 X 3.2)도 함께 적으세요.
 - 이미지가 옆으로 돌아가 있거나 거꾸로라서 글자가 똑바로 읽히지 않으면 "upright" 를 false 로 하고 tables 는 비워 두세요.
 - 철근 상세도에 적힌 철근 표기(예: "① H13 L=5,800 N=10")가 있으면 rebar_callouts 에 번호·직경·길이·본수를 보이는 그대로 옮기세요(없으면 빈 목록).
-JSON 으로만 답하세요: {"upright": true, "title": "...", "scale": "...", "structure": "...", "tables": [{"name": "표 이름", "columns": ["열 이름", ...], "rows": [["칸", ...], ...]}], "rebar_callouts": [{"mark": "1", "dia": "H13", "length": "5,800", "count": "10"}]}"""
+- 한 장에 표가 여러 개이거나 구조물이 여러 종류이면, 표마다 "structure" 에 그 표가 속한 그림 묶음의 제목을 보이는 그대로 적으세요(예: "J형측구 상세 TYPE-A", "U형수로(0.5×0.5)", "집수정 ( 1.0 X 0.8 X 3.2 )"). 표 가까이에 그런 제목이 없으면 빈 문자열로 둡니다. 표 옆에 "(개소당)", "(1m당)" 같은 기준 글자가 있으면 "basis" 에 그대로 적으세요(없으면 빈 문자열).
+- 표 이름(name)은 도면에 적힌 그대로 적으세요(재료표, 철근표, 철근집계표 등). 제품 규격표·치수표(관 종류별 치수 등)도 있으면 같은 방식으로 옮기되, 수량과 관계없는 표라고 판단해도 지우지 마세요.
+JSON 으로만 답하세요: {"upright": true, "title": "...", "scale": "...", "structure": "...", "tables": [{"name": "표 이름", "structure": "표가 속한 구조물 제목", "basis": "(개소당)", "columns": ["열 이름", ...], "rows": [["칸", ...], ...]}], "rebar_callouts": [{"mark": "1", "dia": "H13", "length": "5,800", "count": "10"}]}"""
 
 
 # ------------------------------------------------------------------ 숫자
@@ -193,7 +195,7 @@ def check_rebar_table(table):
     """철근표(번호·직경·길이·본수·총길이·단위중량·총중량) 안의 산술을 검산한다.
     돌려주는 값: {'groups': [{'diameters': [...], 'length_m': 총길이(m), 'unit_weight': kg/m, 'weight': 표의 소계 중량(톤), 'computed': 계산 중량(톤)}], 'total': 표의 합계, 'findings': [...]}"""
     cols = [_norm(c) for c in (table.get('columns') or [])]
-    i_no, i_d, i_l, i_n = _find(cols, '번호'), _find(cols, '직경'), _find(cols, '길이'), _find(cols, '본수')
+    i_no, i_d, i_l, i_n = _find(cols, '번호', '기호'), _find(cols, '직경'), _find(cols, '길이'), _find(cols, '본수', '수량')       # 서식에 따라 번호/기호, 본수/수량
     i_t = None
     for i, c in enumerate(cols):                                    # '총길이' 가 '길이' 보다 우선
         if '총길이' in c:
@@ -202,8 +204,10 @@ def check_rebar_table(table):
         for i, c in enumerate(cols):
             if c == '길이':
                 i_l = i
-    i_uw, i_w = _find(cols, '단위중량'), _find(cols, '총중량')
-    findings, groups, cur, all_rows = [], [], [], []
+    i_uw, i_w = _find(cols, '단위중량'), _find(cols, '총중량', '총무게')
+    w_head = cols[i_w].lower() if i_w is not None else ''
+    w_kg = 'kg' in w_head or '㎏' in w_head                          # 총중량 열 머리글이 kg 이면 값을 톤으로 바꿔서 비교한다(실측: 패널식 옹벽 철근재료표는 kg)
+    findings, groups, cur, all_rows, printed = [], [], [], [], []
     total_text, sum_text = None, None
 
     def get(row, i):
@@ -213,11 +217,13 @@ def check_rebar_table(table):
         return ' | '.join(str(c) for c in row if c not in (None, ''))
 
     for row in table.get('rows') or []:
-        row_text = ' '.join(_norm(c) for c in row if c)
+        row_text = ''.join(_norm(c) for c in row if c)             # 글자 사이를 띄운 '소 계'·'합 계' 가 칸마다 나뉘어 읽혀도 붙여서 본다(실측: 저류조 상세도 철근집계표)
+        first = next((_norm(c) for c in row if c), '')
         if 'TOTAL' in row_text.upper():
-            total_text = next((c for c in reversed(row) if c and re.search(r'\d', str(c))), None)
+            tw = get(row, i_w)
+            total_text = tw if tw not in (None, '') and re.search(r'\d', str(tw)) else next((c for c in reversed(row) if c and re.search(r'\d', str(c))), None)       # 총중량 열 값 우선('3%할증 0.097 TON' 같은 비고 칸을 합계로 읽지 않게)
             continue
-        if '합계' in row_text and '소계' not in row_text:
+        if ('합계' in row_text and '소계' not in row_text) or first == '계':
             tw = get(row, i_w) or next((c for c in reversed(row) if c and re.search(r'\d', str(c))), None)
             sum_text = tw if tw is not None else sum_text
             groups.append({'합계행': True, 'text': tw, 'where': where(row)})
@@ -232,6 +238,9 @@ def check_rebar_table(table):
             cur = []
             continue
         d, l_text, n_text, t_text = get(row, i_d), get(row, i_l), get(row, i_n), get(row, i_t)
+        pw = parse_number(get(row, i_w)) if i_w is not None else None
+        if pw is not None and parse_number(get(row, i_uw)) is not None:          # 줄마다 중량이 적힌 서식: 검산하지 못하는 줄(길이 여러 개, '각1개')도 합계 비교에는 적힌 값 그대로 넣는다
+            printed.append(pw)
         N = parse_number(n_text)
         l_cands = [c for c in meter_candidates(l_text) if 0.01 <= c <= 100]
         if N is None or not l_cands:
@@ -242,14 +251,21 @@ def check_rebar_table(table):
         expected_m = L_m * N
         if t_cands and not matched:
             findings.append({'kind': '길이x본수 불일치', 'detail': f'길이 {l_text} x 본수 {n_text} = {expected_m:,.3f}m 인데 총길이는 {t_text}', 'where': where(row)})
-        cur.append({'직경': (str(d).strip() if d else ''), 'length_m': expected_m, 'text': t_text})
+        row_uw, row_w = parse_number(get(row, i_uw)), get(row, i_w)
+        if row_uw is not None and parse_number(row_w) is not None:            # 줄마다 단위중량·총중량이 있는 서식(소계 줄 없음): 줄 하나가 곧 한 묶음이다
+            groups.append({'소계행': True, 'rows': [{'직경': (str(d).strip() if d else ''), 'length_m': expected_m, 'text': t_text}], 'length_text': t_text, 'unit_weight': row_uw,
+                           'weight_text': row_w, 'where': where(row)})
+        else:
+            cur.append({'직경': (str(d).strip() if d else ''), 'length_m': expected_m, 'text': t_text})
         all_rows.append({'mark': _norm(get(row, i_no)), 'dia': (str(d).strip() if d else ''), 'length_m': L_m, 'count': N, 'where': where(row)})
-    out = _finish_rebar(groups, findings, total_text, sum_text)
+    out = _finish_rebar(groups, findings, total_text, sum_text, w_kg, printed)
     out['rows'] = all_rows
     return out
 
 
-def _finish_rebar(groups, findings, total_text, sum_text=None):
+def _finish_rebar(groups, findings, total_text, sum_text=None, w_kg=False, printed=None):
+    """w_kg: 표의 총중량이 kg 으로 적혀 있으면 True(톤으로 바꿔 비교하고 소수 둘째 자리 반올림 허용 범위를 좁게 쓴다)."""
+    scale, tol, unit = (0.001, 0.000011, 'kg') if w_kg else (1.0, WEIGHT_TOL, '톤')
     out_groups, sub_weights = [], []
     for g in groups:
         if not g.get('소계행'):
@@ -262,18 +278,27 @@ def _finish_rebar(groups, findings, total_text, sum_text=None):
         uw = g['unit_weight']
         computed = (length_m * uw / 1000.0) if uw is not None else None          # 총길이(m) x 단위중량(kg/m) / 1000 = 톤
         weight = parse_number(g['weight_text'])
-        if computed is not None and weight is not None and abs(computed - weight) > WEIGHT_TOL:
-            findings.append({'kind': '소계 중량 불일치', 'detail': f'{length_m:,.3f}m x {uw} kg/m = {computed:.4f}톤 인데 소계 중량은 {g["weight_text"]}톤', 'where': g['where']})
+        weight = weight * scale if weight is not None else None
+        if computed is not None and weight is not None and abs(computed - weight) > tol:
+            findings.append({'kind': '소계 중량 불일치', 'detail': f'{length_m:,.3f}m x {uw} kg/m = {computed / scale:.{4 if not w_kg else 3}f}{unit} 인데 소계 중량은 {g["weight_text"]}{unit}', 'where': g['where']})
         if weight is not None:
             sub_weights.append(weight)
         out_groups.append({'diameters': diameters, 'length_m': length_m, 'unit_weight': uw, 'weight': weight, 'computed': computed})
+    tol_total = tol
+    if printed and not any(len(g['rows']) > 1 for g in groups if g.get('소계행')):          # 줄마다 중량이 적힌 표(여러 줄을 묶는 소계가 없는 표)는 적힌 줄 중량 전부의 합을 합계와 비교한다
+        sub_weights = [w * scale for w in printed]
+        tol_total = tol * max(1.0, (len(printed) + 1) / 2.0)           # 줄마다 반올림된 값을 더하므로 줄 수만큼 반올림 오차가 쌓일 수 있다
     total = parse_number(total_text)
+    total = total * scale if total is not None else None
     for label, text in (('TOTAL', total_text), ('합계', sum_text)):                 # 표에 '합계' 줄과 'TOTAL' 줄이 둘 다 있으면 각각 소계의 합과 대조한다
         val = parse_number(text)
-        if val is not None and sub_weights and abs(sum(sub_weights) - val) > WEIGHT_TOL:
-            findings.append({'kind': '합계 중량 불일치', 'detail': f'소계 {" + ".join(f"{w:.3f}" for w in sub_weights)} = {sum(sub_weights):.3f}톤 인데 {label}는 {text}', 'where': '합계/TOTAL'})
+        val = val * scale if val is not None else None
+        if val is not None and sub_weights and abs(sum(sub_weights) - val) > tol_total:
+            f3 = (lambda w: f'{w / scale:.2f}') if w_kg else (lambda w: f'{w:.3f}')
+            findings.append({'kind': '합계 중량 불일치', 'detail': f'소계 {" + ".join(f3(w) for w in sub_weights)} = {f3(sum(sub_weights))}{unit} 인데 {label}는 {text}', 'where': '합계/TOTAL'})
     if total is None:
         total = parse_number(sum_text)
+        total = total * scale if total is not None else None
     return {'groups': out_groups, 'total': total, 'findings': findings}
 
 
@@ -333,27 +358,57 @@ def sanitize_tables(data):
         if len(rows) != len(t['rows']):
             dropped += 1
             continue
-        clean.append({'name': str(t.get('name') or ''), 'columns': [str(c) if c is not None else '' for c in t['columns']],
+        clean.append({'name': str(t.get('name') or ''), 'structure': str(t.get('structure') or '').strip(), 'basis': str(t.get('basis') or '').strip(), 'columns': [str(c) if c is not None else '' for c in t['columns']],
                       'rows': [[c if isinstance(c, (str, int, float)) or c is None else str(c) for c in r] for r in rows]})
     return clean, dropped
 
 
+def _head(t):
+    return _norm(t.get('name', '')) + ''.join(_norm(c) for c in (t.get('columns') or []))
+
+
+def is_rebar_table(t):
+    """철근표: 직경·길이와 본수(또는 수량) 열이 있는 표. 서식에 따라 열 이름이 번호/기호, 본수/수량, 총중량/총무게로 다르다."""
+    h = _head(t)
+    return '직경' in h and '길이' in h and ('본수' in h or '수량' in h)
+
+
+def is_material_table(t):
+    """재료표: 규격과 수량 열이 있고 철근표가 아닌 표."""
+    h = _head(t)
+    return '규격' in h and '수량' in h and not is_rebar_table(t)
+
+
 def analyze_page(data):
-    """read_pdf_page 결과 -> 검산 결과. 도면 안의 표만 사용한다."""
+    """read_pdf_page 결과 -> 검산 결과. 도면 안의 표만 사용한다.
+    한 장에 재료표가 여러 개일 수 있다(실측: 금천지구 배수구조물 상세도 2-1 은 J형측구 TYPE-A·TYPE-B·U형수로 재료표 3개). 표마다 blocks 에 따로 담고,
+    material 은 첫 표(표가 하나인 쪽과 같은 형태 유지)다. 철근표는 철근 규격 구성이 같은 재료표 하나에만 짝지어 대조한다(짝이 하나로 정해지지 않으면 대조하지 않는다)."""
     tables, dropped = sanitize_tables(data)
-    material_t = find_table(tables, '규격', '수량')
-    rebar_t = find_table(tables, '직경', '본수')
-    material = material_rows(material_t) if material_t else []
+    material_ts = [t for t in tables if is_material_table(t)]
+    rebar_t = next((t for t in tables if is_rebar_table(t)), None)
+    blocks = [{'structure': t.get('structure', ''), 'basis': t.get('basis', ''), 'name': t.get('name', ''), 'material': material_rows(t)} for t in material_ts]
+    material = blocks[0]['material'] if blocks else []
     result = {'title': data.get('title'), 'structure': data.get('structure'), 'scale': data.get('scale'),
-              'material': material, 'rebar': None, 'findings': [], 'dropped_tables': dropped}
+              'material': material, 'blocks': blocks, 'rebar': None, 'rebar_block': None, 'findings': [], 'dropped_tables': dropped,
+              'other_tables': [t.get('name', '') for t in tables if t not in material_ts and t is not rebar_t]}
     if rebar_t:
         rebar = check_rebar_table(rebar_t)
         result['rebar'] = rebar
         result['findings'].extend(rebar['findings'])
         callouts = [c for c in (data.get('rebar_callouts') or []) if isinstance(c, dict)] if isinstance(data.get('rebar_callouts'), list) else []
         result['findings'].extend(check_callouts_vs_table(callouts, rebar))
-        if material:
-            result['findings'].extend(check_material_vs_rebar(material, rebar))
+        pick = None
+        if len(blocks) == 1:
+            pick = 0
+        elif len(blocks) > 1:
+            dias = {_norm(r['dia']).upper() for r in rebar.get('rows', []) if r['dia']}
+            same = [i for i, b in enumerate(blocks)
+                    if dias and {_norm(m['규격']).upper() for m in b['material'] if '철근' in _norm(m['공종'])} == dias]
+            if len(same) == 1:
+                pick = same[0]
+        result['rebar_block'] = pick
+        if pick is not None and blocks[pick]['material']:
+            result['findings'].extend(check_material_vs_rebar(blocks[pick]['material'], rebar))
     return result
 
 
@@ -381,6 +436,72 @@ def _material_key(m):
     return (_norm(m['공종']), _norm(m['규격']).upper())
 
 
+def _item_keys(block):
+    return {_material_key(m) for m in block['material']}
+
+
+def _jaccard(x, y):
+    return len(x & y) / len(x | y) if (x | y) else 1.0
+
+
+def _pair_blocks(ba, bb):
+    """두 번 읽은 재료표 목록을 서로 짝짓는다 -> [(첫 읽기 번호, 둘째 읽기 번호)] 또는 None(짝지을 수 없음).
+    같은 쪽을 두 번 읽으면 AI 가 표 제목을 조금씩 다르게 적는다('집수정상세도 (9-2)' / '( 1.0 X 1.0 X 0.9)')는 것을 실측했으므로 제목에만 기대지 않는다. 순서:
+    1) 표 개수가 다르면 None  2) 표가 하나면 그 둘  3) 제목이 모두 있고 겹치지 않으며 같은 집합이면 제목으로
+    4) 위치마다 항목 구성(공종·규격)이 충분히 비슷하면(Jaccard 0.5 이상) 위치로  5) 그렇지 않으면 항목 구성이 가장 비슷한 쪽으로 일대일 짝짓기(모호하면 None)."""
+    if len(ba) != len(bb):
+        return None
+    n = len(ba)
+    if n == 1:
+        return [(0, 0)]
+    la = [_norm(b.get('structure', '')).lower() for b in ba]
+    lb = [_norm(b.get('structure', '')).lower() for b in bb]
+    if all(la) and all(lb) and len(set(la)) == n and len(set(lb)) == n and set(la) == set(lb):
+        return [(i, lb.index(la[i])) for i in range(n)]
+    ka, kb = [_item_keys(b) for b in ba], [_item_keys(b) for b in bb]
+    if all(_jaccard(ka[i], kb[i]) >= 0.5 for i in range(n)):
+        return [(i, i) for i in range(n)]
+    pairs, used = [], set()
+    for i in range(n):
+        scores = sorted(((_jaccard(ka[i], kb[j]), j) for j in range(n) if j not in used), reverse=True)
+        if not scores or scores[0][0] < 0.5 or (len(scores) > 1 and scores[1][0] >= scores[0][0]):
+            return None                                                  # 가장 비슷한 표가 하나로 정해지지 않으면 서로 다른 표를 비교하지 않는다
+        pairs.append((i, scores[0][1]))
+        used.add(scores[0][1])
+    return pairs
+
+
+def _diff_material(ma, mb_rows):
+    """재료표 한 개를 두 번 읽은 결과(항목 목록 둘)에서 수량·규격이 서로 다른 항목."""
+    import difflib
+    out = []
+    mb = {_material_key(m): m for m in mb_rows}
+    used_b = set()
+    for m in ma:
+        other = mb.get(_material_key(m))
+        if other is None:                                            # 규격 글자가 읽을 때마다 조금 달라지는 경우: 같은 공종에서 가장 비슷한 규격
+            best, best_r = None, 0.0
+            for k, cand in mb.items():
+                if k in used_b or k[0] != _norm(m['공종']):
+                    continue
+                r = difflib.SequenceMatcher(None, k[1], _norm(m['규격']).upper()).ratio()
+                if r > best_r:
+                    best, best_r = cand, r
+            other = best if best_r >= 0.8 else None
+        if other is None:
+            out.append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': None})
+            continue
+        used_b.add(_material_key(other))
+        spec_diff = _norm(m['규격']).upper() != _norm(other['규격']).upper()
+        qty_diff = (m['수량'] is None) != (other['수량'] is None) or (m['수량'] is not None and abs(m['수량'] - other['수량']) > 1e-9)
+        if qty_diff or spec_diff:
+            out.append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': other['수량'], 'spec2': other['규격'] if spec_diff else None})
+    for k, cand in mb.items():                                       # 둘째 읽기에만 나온 항목(첫 읽기가 놓친 줄)도 불확실로 알린다
+        if k not in used_b:
+            out.append({'공종': cand['공종'], '규격': cand['규격'], '1차': None, '2차': cand['수량'], 'only_second': True})
+    return out
+
+
 def consensus(data_a, data_b):
     """두 번 읽은 결과를 합친다. 1차 분석을 기본으로 하고:
     - confirmed: 두 번 모두 같은 지적(구분·내용 같음)
@@ -401,27 +522,14 @@ def consensus(data_a, data_b):
     for f in b['findings']:
         if key(f) not in keys_a:
             out['uncertain'].append({**f, 'why': '두 번째 읽기에서만 나옴(읽은 값이 달랐음)'})
-    import difflib
-    mb = {_material_key(m): m for m in b['material']}
-    used_b = set()
-    for m in a['material']:
-        other = mb.get(_material_key(m))
-        if other is None:                                            # 규격 글자가 읽을 때마다 조금 달라지는 경우: 같은 공종에서 가장 비슷한 규격
-            best, best_r = None, 0.0
-            for k, cand in mb.items():
-                if k in used_b or k[0] != _norm(m['공종']):
-                    continue
-                r = difflib.SequenceMatcher(None, k[1], _norm(m['규격']).upper()).ratio()
-                if r > best_r:
-                    best, best_r = cand, r
-            other = best if best_r >= 0.8 else None
-        if other is None:
-            out['disagreements'].append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': None})
-            continue
-        used_b.add(_material_key(other))
-        spec_diff = _norm(m['규격']).upper() != _norm(other['규격']).upper()
-        qty_diff = (m['수량'] is None) != (other['수량'] is None) or (m['수량'] is not None and abs(m['수량'] - other['수량']) > 1e-9)
-        if qty_diff or spec_diff:
-            out['disagreements'].append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': other['수량'], 'spec2': other['규격'] if spec_diff else None})
+    pairing = _pair_blocks(a['blocks'], b['blocks'])
+    if pairing is not None:
+        for i, j in pairing:
+            for d in _diff_material(a['blocks'][i]['material'], b['blocks'][j]['material']):
+                out['disagreements'].append({**d, 'block': i})
+    else:                                                              # 두 번 읽은 표를 짝지을 수 없으면(개수가 다르거나 제목으로 구별되지 않는 순서 변화) 첫 읽기의 모든 재료표 항목을 불확실로 둔다
+        for i, ba in enumerate(a['blocks']):
+            for m in ba['material']:
+                out['disagreements'].append({'공종': m['공종'], '규격': m['규격'], '1차': m['수량'], '2차': None, 'block': i})
     return out
 

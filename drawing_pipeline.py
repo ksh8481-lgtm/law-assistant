@@ -6,6 +6,7 @@
 [한계] PDF 만 읽는다(DWG·DXF 는 안내만). 재료표가 있는 구조물 상세도와 서식이 맞는 물량산출서 집계 시트 위주이고 평면도·횡단면도의 길이·면적 물량은 아직 못 한다. 결과는 사실(숫자가 다르다)과 근거 위치만 보고하며 원인 해석은 하지 않는다.
 """
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 import drawing_tables as dt
@@ -66,8 +67,9 @@ def collect_pages(drawing_inputs, notes):
     return tasks
 
 
-def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS):
-    """도면 쪽들을 병렬로 두 번씩 읽고 합의까지 한다. 표(재료표·철근표)가 있는 쪽만 돌려준다: [{'file','page','analysis','cons'}]"""
+def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS, skipped=None):
+    """도면 쪽들을 병렬로 두 번씩 읽고 합의까지 한다. 표(재료표·철근표)가 있는 쪽만 돌려준다: [{'file','page','analysis','cons'}].
+    skipped(목록)를 주면 읽었지만 수량표(재료표·철근표)가 없는 쪽을 [{'file','page','title','other_tables'}] 로 채운다(맨홀 상세도처럼 치수만 있는 도면을 보고서에 밝히려고)."""
     read_page = read_page or _default_read_page
     results, done, total = [], [0], len(tasks)
     abort = {}
@@ -106,8 +108,10 @@ def read_all_pages(tasks, notes, progress=None, read_page=None, workers=WORKERS)
             analysis = cons['analysis']
             if analysis.get('dropped_tables'):
                 notes.append(f'도면 "{name}" {idx + 1}쪽: AI 응답 중 형식이 올바르지 않은 표 {analysis["dropped_tables"]}개는 무시했습니다.')
-            if analysis['material'] or analysis['rebar']:
+            if analysis['blocks'] or analysis['rebar']:
                 results.append({'file': name, 'page': idx + 1, 'analysis': analysis, 'cons': cons})
+            elif skipped is not None:
+                skipped.append({'file': name, 'page': idx + 1, 'title': (analysis.get('title') or '').strip(), 'other_tables': [t for t in analysis.get('other_tables', []) if t]})
     if abort:
         notes.append('도면 읽기를 중단했습니다: ' + abort['why'])
     return results, abort.get('why')
@@ -174,33 +178,41 @@ def find_bill_tables(estimate_inputs, notes):
 def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=None, read_page=None, workers=WORKERS):
     notes = []
     tasks = collect_pages(drawing_inputs, notes)
-    pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers) if tasks else ([], None)
+    no_qty = []
+    pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers, skipped=no_qty) if tasks else ([], None)
     if progress:
         progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
     summaries = find_summaries(quantity_inputs, notes)
     bill_tables = find_bill_tables(estimate_inputs, notes)
-    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted)}
-    # 도면 재료표 <-> 집계(같은 치수 유형). 두 번 읽은 값이 다른 항목은 판독 불확실로 표시한다.
+    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted), 'no_quantity_pages': no_qty}
+    # 도면 재료표 <-> 집계 시트의 유형(치수·시트 이름·TYPE-A 같은 구별 글자로 짝짓는다). 두 번 읽은 값이 다른 항목은 판독 불확실로 표시한다.
     for p in pages:
         a, cons = p['analysis'], p['cons']
-        key = qs.type_key(a.get('structure'))
-        if not a['material'] or key is None:
-            continue
-        shaky = {(qs.norm(d['공종']), qs.norm(d['규격']).upper()): d for d in cons['disagreements']}
-        entry = {'file': p['file'], 'page': p['page'], 'title': a.get('title'), 'structure': a.get('structure'), 'sheet': None,
-                 'cmp': {'type': None, 'rows': [], 'notes': ['물량산출서 집계 시트에 같은 치수의 유형이 없습니다.']}}
-        for s in summaries:
-            if any(t['key'] == key for t in s['summary']['types']):
-                cmp_ = qs.compare_drawing_to_summary(a, s['summary'])
+        multi = len(a['blocks']) > 1
+        shaky = {}
+        for d in cons['disagreements']:
+            shaky.setdefault(d.get('block', 0), {})[(qs.norm(d['공종']), qs.norm(d['규격']).upper())] = d
+        for bi, blk in enumerate(a['blocks']):
+            if not blk['material']:
+                continue
+            label = blk.get('structure') or ''
+            page_struct = '' if multi else (a.get('structure') or '')           # 표가 여럿인 쪽의 쪽 전체 구조물 이름은 표마다 다를 수 있어 쓰지 않는다
+            shown = (label or page_struct or a.get('title') or '').strip() + (f' {blk["basis"]}' if blk.get('basis') else '')
+            entry = {'file': p['file'], 'page': p['page'], 'title': a.get('title'), 'structure': shown, 'sheet': None, 'block': bi,
+                     'cmp': {'type': None, 'rows': [], 'notes': ['물량산출서 집계 시트에 같은 치수의 유형이 없습니다.']}}
+            s, t, why = qs.pair_summary_type(summaries, a.get('title') or '', page_struct, label)
+            if s is not None:
+                cmp_ = qs.compare_material_to_type(blk['material'], s['summary'], t)
                 for r in cmp_['rows']:
-                    d = shaky.get((qs.norm(r['공종']), qs.norm(r['규격']).upper()))
+                    d = shaky.get(bi, {}).get((qs.norm(r['공종']), qs.norm(r['규격']).upper()))
                     if d:                                                   # 1차가 '일치'로 나왔어도 두 번 읽은 값이 다르면 일치로 믿지 않는다
                         r['판정'] = '판독 불확실'
                         r['메모'] = f'같은 쪽을 두 번 읽은 값이 달랐습니다({_fmt(d["1차"])} / {_fmt(d["2차"])}). 원본 도면 확인 필요'
                 entry.update({'sheet': s['sheet'], 'cmp': cmp_})
-                break
-        if entry['sheet'] is not None or summaries:
-            result['drawing_vs_summary'].append(entry)
+            elif why:
+                entry['cmp']['notes'] = [why]
+            if entry['sheet'] is not None or summaries:
+                result['drawing_vs_summary'].append(entry)
     # 집계 합계 <-> 내역서
     for s in summaries:
         rows = None
@@ -237,6 +249,18 @@ def to_markdown(res):
     for n in res['notes']:
         L.append('- ⚠️ ' + n)
     L.append(f'- 읽은 도면 {res["pages_read"]}쪽 중 표(재료표·철근표)가 있는 쪽 {len(pages)}쪽 · 읽은 물량산출서 집계 시트 {len(summaries)}개')
+    nq = res.get('no_quantity_pages') or []
+    if nq:
+        def _nq(x):
+            t = x['title'] or '제목을 읽지 못함(방향이 다르거나 글자가 없는 쪽)'
+            names = ', '.join(_cell(n) for n in x['other_tables'][:3])
+            if any(k in re.sub(r'\s+', '', n) for n in x['other_tables'] for k in ('재료', '수량', '집계')):          # 이름에 재료·수량·집계가 있는데 재료표 서식(규격·수량 열)으로 읽히지 않은 표
+                extra = f' - 수량표로 보이는 표가 있으나 형식을 해석하지 못해 대조하지 못함({names})'
+            else:
+                extra = f' - 수량표가 아닌 표만 있음({names})' if x['other_tables'] else ''
+            return f'{_cell(x["file"])} {x["page"]}쪽 "{_cell(t)}"{extra}'
+        L.append(f'- 📭 **수량표(재료표·철근표)가 없어 대조하지 않은 쪽 {len(nq)}쪽** (치수·제품 규격만 있는 상세도, 평면도·횡단면도 등. 이 쪽들의 수량은 도면과 대조하지 못했습니다): '
+                 + ' / '.join(_nq(x) for x in nq[:10]) + (f' 외 {len(nq) - 10}쪽' if len(nq) > 10 else ''))
 
     # ① 확정된 도면 안 불일치
     confirmed = [(p, f) for p in pages for f in p['cons']['confirmed']]
