@@ -2586,7 +2586,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if drawing_check.get('markdown'):
-            front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (도면 표 글자는 AI 판독, 대조·계산은 프로그램)\n\n" + drawing_check['markdown'])
+            front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (대조·계산은 프로그램, PDF 도면의 표만 AI가 옮겨 적음)\n\n" + drawing_check['markdown'])
         if front:
             final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + final_text
 
