@@ -2357,6 +2357,29 @@ DESIGN_DOC_LABELS = {
 }
 
 
+def _earthwork_report(earthwork_inputs, quantity_inputs):
+    """물량산출서 칸의 PDF 중 토공량계산서를 찾아 프로그램으로 검산한 보고서 글(없으면 빈 글)."""
+    import earthwork_check
+    import estimate_check as _ec
+    grids, skipped = [], []
+    for q in quantity_inputs:
+        if q['name'].lower().endswith('.xlsx'):
+            try:
+                grids.append((q['name'], _ec.read_grid(q['path'])))
+            except Exception:
+                skipped.append(q['name'])                              # 엑셀을 못 읽어도 PDF 자체 검산은 한다(보고서에 알린다)
+        else:
+            skipped.append(q['name'])
+    results = []
+    for it in earthwork_inputs:
+        r = earthwork_check.analyze_pdf(it['path'], it['name'], grids)
+        if r.get('recognized'):
+            r['notes'] = list(r['notes']) + [f'엑셀 "{sk}"는 읽지 못했거나 .xlsx가 아니라서 집계표 값 대조에서 뺐습니다.' for sk in skipped]
+        if r.get('recognized'):
+            results.append(r)
+    return earthwork_check.markdown(results) if results else ''
+
+
 def run_design_review(job_id, project_name, project_domain, review_modes, additional_notes, saved_files):
     try:
         import os
@@ -2370,6 +2393,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         extracted_text_combined = ""
         uploaded_genai_files = []
         estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
+        earthwork_inputs = []                                                  # 물량산출서 칸에 올라온 PDF(토공량계산서일 수 있음) - 글자를 읽어 프로그램이 검산한다
 
         total_files = len(saved_files)
         for n, (file_key, file_info) in enumerate(saved_files.items(), 1):
@@ -2395,6 +2419,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     estimate_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_quantity' and fname.lower().endswith(('.xlsx', '.xls')):
                     quantity_inputs.append({'path': path, 'name': fname})
+                elif category == 'file_quantity' and fname.lower().endswith('.pdf'):
+                    earthwork_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
                     drawing_inputs.append({'path': path, 'name': fname})
                 else:
@@ -2406,6 +2432,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         # 내역서·물량산출서·도면을 코드로 검산·대조한다(수량·금액은 AI가 아니라 프로그램이 계산, AI 는 도면 표 글자 옮겨 적기만). 실패해도 검토 전체는 계속한다.
         code_check = {'markdown': '', 'notes': []}
         drawing_check = {'markdown': '', 'notes': []}
+        earthwork_md = ''
         try:
             if estimate_inputs or quantity_inputs:
                 _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
@@ -2420,8 +2447,14 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 도면 대조 실패: {type(e).__name__}: {e}")
                     drawing_check = {'markdown': '- ⚠️ 도면 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.', 'notes': []}
+            if earthwork_inputs:
+                try:
+                    _dr_stage(job_id, "토공량계산서를 프로그램으로 검산하는 중입니다")
+                    earthwork_md = _earthwork_report(earthwork_inputs, quantity_inputs)
+                except Exception as e:
+                    print(f"[Design Review] 토공량계산서 검산 실패: {type(e).__name__}: {e}")
         finally:
-            for it in estimate_inputs + quantity_inputs + drawing_inputs:
+            for it in estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs:
                 try:
                     os.remove(it['path'])
                 except Exception:
@@ -2585,6 +2618,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         front = []
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
+        if earthwork_md:
+            front.append(earthwork_md)
         if drawing_check.get('markdown'):
             front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (대조·계산은 프로그램, PDF 도면의 표만 AI가 옮겨 적음)\n\n" + drawing_check['markdown'])
         if front:

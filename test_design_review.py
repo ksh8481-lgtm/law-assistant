@@ -273,6 +273,63 @@ class DrawingFlowTests(FlowBase):
         self.assertNotIn('도면 대조 결과', self.prompts[0])
 
 
+class EarthworkFlowTests(FlowBase):
+    """물량산출서 칸에 토공량계산서 PDF 를 올리면 프로그램이 검산해 보고서 앞쪽에 붙인다. 계산 자체는 test_earthwork_check.py 에서 시험한다."""
+
+    FONT = 'C:/Windows/Fonts/malgun.ttf'
+
+    def setUp(self):
+        super().setUp()
+        if not os.path.exists(self.FONT):
+            self.skipTest('한글 글꼴 없음')
+
+    def pdf(self, name, pages):
+        import pymupdf
+        doc = pymupdf.open()
+        for t in pages:
+            pg = doc.new_page(width=1400, height=900)
+            pg.insert_font(fontname='kr', fontfile=self.FONT)
+            y = 30
+            for ln in t.split('\n'):
+                pg.insert_text((20, y), ln, fontname='kr', fontsize=6)
+                y += 9
+        doc.subset_fonts()
+        p = os.path.join(self.dir, name)
+        doc.save(p)
+        doc.close()
+        return p
+
+    def test_earthwork_pdf_in_quantity_slot_is_checked_and_removed(self):
+        from test_earthwork_check import make_pages
+        pages, _ = make_pages(mutate=('0+05.8000', 0, 3.0))
+        q = self.xlsx('q.xlsx', [['터파기', None, 'm3', 12, None, None]])
+        d = self.run_review([('file_quantity', self.pdf('t.pdf', pages), '토공량계산서.pdf'), ('file_quantity', q, '물량산출서.xlsx')])
+        self.assertEqual(d['status'], 'completed', d)
+        res = d['result']
+        self.assertIn('## 🏗️ 토공량계산서 검산', res)
+        self.assertIn('0+05.8000', res)                                       # 틀린 줄이 사실(숫자 차이)로 나온다
+        self.assertTrue(res.index('🧮') < res.index('🏗️') < res.index('AI 설계도서 검토 의견'))
+        self.assertTrue(any('토공량계산서를 프로그램으로 검산' in s for s in self.stages), self.stages)
+        time.sleep(0.2)
+        self.assertEqual([p for p in self.temp_paths if os.path.exists(p)], [])
+
+    def test_unreadable_spreadsheet_is_announced_in_the_report(self):
+        from test_earthwork_check import make_pages
+        pages, _ = make_pages()
+        bad = os.path.join(self.dir, 'bad.xlsx')
+        with open(bad, 'wb') as f:
+            f.write(b'not a zip')
+        d = self.run_review([('file_quantity', self.pdf('t.pdf', pages), '토공량계산서.pdf'), ('file_quantity', bad, '깨진.xlsx')])
+        self.assertEqual(d['status'], 'completed', d)
+        self.assertIn('엑셀 "깨진.xlsx"는 읽지 못했거나', d['result'])
+
+    def test_other_pdf_in_quantity_slot_is_ignored(self):
+        p = self.pdf('x.pdf', ['공사 개요\n일반 문서입니다'])
+        d = self.run_review([('file_quantity', p, '설명.pdf')])
+        self.assertEqual(d['status'], 'completed', d)
+        self.assertNotIn('토공량계산서 검산', d['result'])
+
+
 class SpreadsheetReadingTests(FlowBase):
     def test_xlsx_text_is_read_without_openpyxl(self):
         import builtins
