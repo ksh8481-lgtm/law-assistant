@@ -83,8 +83,8 @@ class LocationTests(unittest.TestCase):
 
 
 class MatchTests(unittest.TestCase):
-    def item(self, name, spec='', qty=1.0, unit='m'):
-        return {'group': '', 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'raw': str(qty), 'where': ''}
+    def item(self, name, spec='', qty=1.0, unit='m', where=''):
+        return {'group': '', 'name': name, 'spec': spec, 'unit': unit, 'qty': qty, 'raw': str(qty), 'where': where}
 
     def totals(self):
         t = pq.read_location_totals('횡배수 위치조서', loc_rows())
@@ -125,6 +125,23 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(v[('03.dxf', '횡배수관(PE다중벽관)')]['other_drawings'][0]['same'])
         self.assertEqual([x['name'] for x in r['unmatched']], ['전주이설'])
         self.assertEqual(len(r['cross']), 1)                                    # 같은 항목은 한 건으로 센다
+
+    def test_same_name_rows_on_one_page_match_the_location_total_by_their_sum(self):
+        """금천지구: 차선도색(백색실선) 539 + 277 = 816 = 위치조서 합계. 한 줄씩 816 과 비교해 '다름'으로 보고하면 거짓 경보다."""
+        t = pq.read_location_totals('차선도색위치조서', [(2, {2: '차 선 도 색 연 장 위 치 조 서'}), (3, {16: '백색실선'}), (4, {1: '1라인', 16: 100.0}), (20, {2: '합 계', 16: 816.0})])
+        pg = {'file': 'a', 'title': 't', 'items': [self.item('차선도색(백색실선)', qty=539.0, where='수량집계표 2번째 줄'), self.item('차선도색(백색실선)', qty=277.0, where='수량집계표 9번째 줄')]}
+        r = pq.compare([pg], t)
+        self.assertEqual([x['verdict'] for x in r['items']], ['일치', '일치'])
+        self.assertEqual(r['items'][0]['sum_of']['qty'], 816.0)
+        pg2 = {'file': 'a', 'title': 't', 'items': [self.item('차선도색(백색실선)', qty=539.0, where='수량집계표 2번째 줄'), self.item('차선도색(백색실선)', qty=270.0, where='수량집계표 9번째 줄')]}
+        self.assertEqual([x['verdict'] for x in pq.compare([pg2], t)['items']], ['다름', '다름'])           # 합계도 다르면 그대로 다름
+        other = {'file': 'b', 'title': 't', 'items': [self.item('차선도색(백색실선)', qty=277.0, where='수량집계표 9번째 줄')]}
+        self.assertEqual(pq.compare([{'file': 'a', 'title': 't', 'items': [self.item('차선도색(백색실선)', qty=539.0, where='수량집계표 2번째 줄')]}, other], t)['items'][0]['verdict'], '다름')   # 다른 도면의 줄은 합하지 않는다
+        half = lambda w1, w2: {'file': 'a', 'title': 't', 'items': [self.item('차선도색(백색실선)', qty=408.0, where=w1), self.item('차선도색(백색실선)', qty=408.0, where=w2)]}
+        self.assertEqual([x['verdict'] for x in pq.compare([half('수량집계표 2번째 줄', '수량집계표 9번째 줄')], t)['items']], ['일치'])     # 값이 같아도 서로 다른 줄이면 합한다(줄 둘 다 408 이라 결과는 한 건)
+        self.assertEqual([x['verdict'] for x in pq.compare([half('수량집계표 2번째 줄', '수량집계표 2번째 줄')], t)['items']], ['다름'])     # 같은 줄을 두 번 읽은 것은 한 번만 센다(408 != 816)
+        self.assertEqual([x['verdict'] for x in pq.compare([half('표A 2번째 줄', '표B 9번째 줄')], t)['items']], ['다름'])                  # 다른 표의 줄은 합하지 않는다
+        self.assertEqual([x['verdict'] for x in pq.compare([half('', '')], t)['items']], ['다름'])                                          # 줄 위치를 모르면 합하지 않는다
 
     def test_rounding_in_the_third_decimal_is_not_a_difference(self):
         t = pq.read_location_totals('종배수관 위치조서', [(1, {1: '종 배 수 관 연 장 산 출 조 서'}), (2, {14: 'PE다중벽관(M)'}), (3, {14: 'Ø1000'}), (4, {1: '2라인', 2: 1.0, 14: 18.29}), (5, {1: '합 계', 14: 174.19})])

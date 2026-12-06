@@ -265,6 +265,18 @@ def _key(it):
     return (_norm_text(it['name']), _norm_text(re.sub(r'^[dD](?=\d)', '', str(it['spec']))), unit_class(it.get('unit')))
 
 
+def _row_sum(rows):
+    """같은 항목의 서로 다른 줄들 -> {'qty','tol','parts'}. 줄이 둘 이상이고 모두 줄 위치가 적혀 있고 **같은 표**에서 나온 때만(다른 표의 줄이나 위치를 모르는 줄은 합치지 않는다)."""
+    if len(rows) < 2:
+        return None
+    wheres = [w for w, _ in rows]
+    tables = {re.sub(r'\s*\d+번째 줄$', '', w) for w in wheres}
+    if not all(wheres) or len(tables) != 1:
+        return None
+    its = list(rows.values())
+    return {'qty': sum(i['qty'] for i in its), 'tol': sum(_tol(i['raw']) for i in its), 'parts': [i['raw'] for i in its]}
+
+
 def compare(plan_pages, location_totals):
     """plan_pages: [{'file','title','items'}]. 반환: {'items': [행...], 'cross': [도면끼리 다른 항목...], 'unmatched': [...]}"""
     rows, unmatched = [], []
@@ -272,6 +284,10 @@ def compare(plan_pages, location_totals):
     for pg in plan_pages:
         for it in pg['items']:
             by_key.setdefault(_key(it), []).append((pg, it))
+    page_rows = {}                                                     # 같은 도면 쪽의 수량집계표에 같은 항목이 여러 줄이면(예: 백색실선 539 + 277) 줄 합계도 위치조서 합계와 맞춰 본다
+    for pg in plan_pages:
+        for it in pg['items']:
+            page_rows.setdefault((pg['file'], pg['title'], _key(it)), {})[(str(it.get('where') or ''), it['raw'])] = it     # 위치(표·줄)와 값이 같은 줄은 같은 줄을 두 번 읽은 것이므로 한 번만 센다
     seen = set()
     for pg in plan_pages:
         for it in pg['items']:
@@ -282,6 +298,11 @@ def compare(plan_pages, location_totals):
             if loc is not None:
                 row['location'] = {'sheet': loc['sheet'], 'header': loc['header'], 'qty': loc['qty']}
                 row['verdict'] = '일치' if abs(loc['qty'] - it['qty']) <= _tol(it['raw']) else '다름'
+                if row['verdict'] == '다름':
+                    ps = _row_sum(page_rows[(pg['file'], pg['title'], _key(it))])
+                    if ps and abs(loc['qty'] - ps['qty']) <= ps['tol']:
+                        row['verdict'] = '일치'                                  # 한 줄씩은 다르지만 같은 표의 같은 이름 줄들의 합계가 위치조서 합계와 같다
+                        row['sum_of'] = {'parts': ps['parts'], 'qty': ps['qty']}
             else:
                 row['note'] = why
                 unmatched.append(row)

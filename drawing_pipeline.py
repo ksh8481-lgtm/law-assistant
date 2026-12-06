@@ -356,6 +356,14 @@ def _plan_markdown(plan):
             L.append(f'\n(앞의 {LIST_LIMIT}건만 표시, {len(bad) - LIST_LIMIT}건 더 있음)')
     else:
         L.append('- 대조한 항목에서 서로 다른 숫자는 없습니다.')
+    summed, seen_sum = [], set()
+    for r in items:
+        so = r.get('sum_of')
+        if so and (r['name'], r['spec'], tuple(so['parts'])) not in seen_sum:
+            seen_sum.add((r['name'], r['spec'], tuple(so['parts'])))
+            summed.append(f'{_cell(r["name"])} {_cell(r["spec"])}'.strip() + ' ' + '+'.join(_cell(x) for x in so['parts']) + f' = {_fmt(so["qty"])}')
+    if summed:
+        L.append('- 같은 도면의 수량집계표에 같은 항목이 여러 줄이면, 한 줄씩은 위치조서 합계와 달라도 **줄 합계가 위치조서 합계와 같을 때** 일치로 봤습니다: ' + '; '.join(summed[:10]))
     unsure = plan.get('unsure') or []
     if unsure:
         L += ['', f'- ⚠️ **두 번 읽은 값이 달라 대조하지 않은 평면도 항목 {len(unsure)}개**(원본 도면에서 확인):', '', '  | 도면 | 1차 읽기 | 2차 읽기 | 이유 |', '  |---|---|---|---|']
