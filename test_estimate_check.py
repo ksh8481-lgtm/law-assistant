@@ -528,5 +528,142 @@ class SahangFormatTests(Base):
         r2 = ec.compare_quantities(est2, qty)
         self.assertEqual(len(r2['equal']), 1)
 
+
+class DuplicateAndAppliedSheetTests(Base):
+    """2026-12-08 사항지구: 같은 파일의 .xlsx/.xlsm 두 벌과 '내역서 적용수량' 총괄 시트 때문에 수량이 2~4배로 합산돼 가짜 차이가 나왔다."""
+
+    def _est(self):
+        e = self.path('e.xlsx')
+        make_xlsx(e, {'내역서': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, 100, 8500], ['벤치플륨관', None, '본', 39, 10, 390]]})
+        return e
+
+    def test_same_content_copies_are_read_once_and_announced(self):
+        e = self._est()
+        a, b = self.path('03.xlsm'), self.path('03.xlsx')
+        data = {'집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, None, None], ['벤치플륨관', None, '본', 39, None, None]]}
+        make_xlsx(a, data)
+        make_xlsx(b, data)
+        r = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': a, 'name': '03.xlsm'}, {'path': b, 'name': '03.xlsx'}])
+        self.assertEqual(len(r['compare']['equal']), 2)                    # 85 + 85 = 170 으로 합산돼 '차이'가 되지 않는다
+        self.assertEqual(r['compare']['diff'], [])
+        self.assertEqual(r['quantity_tables'], 1)
+        self.assertTrue(any('03.xlsx' in n and '내용이 완전히 같아 한 번만' in n for n in r['notes']))
+
+    def test_copies_with_different_values_are_both_kept(self):
+        e = self._est()
+        a, b = self.path('a.xlsx'), self.path('b.xlsx')
+        make_xlsx(a, {'집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 40, None, None]]})
+        make_xlsx(b, {'집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 45, None, None]]})
+        r = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': a, 'name': 'a.xlsx'}, {'path': b, 'name': 'b.xlsx'}])
+        self.assertEqual(r['quantity_tables'], 2)
+        self.assertFalse(any('내용이 완전히 같아' in n for n in r['notes']))
+        self.assertEqual(r['compare']['equal'][0]['qty_qty'], 85.0)        # 서로 다른 두 파일은 합산한다(40 + 45)
+
+    def test_same_name_sheets_with_one_changed_cell_are_not_duplicates(self):
+        a, b = self.path('a2.xlsx'), self.path('b2.xlsx')
+        make_xlsx(a, {'집계': [SIMPLE_HEAD, ['토낭', None, 'ea', 85, None, None]]})
+        make_xlsx(b, {'집계': [SIMPLE_HEAD, ['토낭', None, 'ea', 86, None, None]]})
+        notes = []
+        kept = ec.drop_duplicate_files('물량산출서', [a, b], notes)
+        self.assertEqual(kept, [a, b])
+        self.assertEqual(notes, [])
+
+    def test_duplicate_files_do_not_double_the_error_cells(self):
+        a, b = self.path('x.xlsx'), self.path('x.xlsm')
+        data = {'집계': [SIMPLE_HEAD, ['콘크리트', None, 'm3', ('e', '#REF!'), None, None]]}
+        make_xlsx(a, data)
+        make_xlsx(b, data)
+        r = ec.analyze([], [{'path': a, 'name': 'x.xlsx'}, {'path': b, 'name': 'x.xlsm'}])
+        self.assertEqual(len(r['errors']), 1)                              # #REF! 칸이 파일마다 두 번 나오지 않는다
+
+    def test_applied_quantity_sheet_is_used_alone_for_the_items_it_contains(self):
+        e = self._est()
+        q1, q2 = self.path('00.xlsx'), self.path('03.xlsx')
+        make_xlsx(q1, {'내역서 적용수량': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, None, None], ['벤치플륨관', None, '본', 39, None, None]]})
+        make_xlsx(q2, {'수량집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, None, None], ['방수', None, 'm2', 7, None, None]]})
+        r = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q1, 'name': '00.xlsx'}, {'path': q2, 'name': '03.xlsx'}])
+        c = r['compare']
+        self.assertEqual(len(c['equal']), 2)                               # 85 + 85 = 170 이 아니라 적용수량 시트의 85
+        self.assertEqual(c['diff'], [])
+        self.assertEqual(c['applied']['items'], 2)
+        self.assertEqual(c['applied']['replaced'], 1)
+        self.assertEqual([x['name'] for x in c['only_quantity']], ['방수'])  # 적용수량 시트에 없는 품목은 다른 시트 값으로 남는다
+        self.assertIn('내역서 적용수량" 시트', r['markdown'])
+
+    def test_applied_sheet_value_is_not_overridden_by_a_different_source_value(self):
+        e = self._est()
+        q1, q2 = self.path('00b.xlsx'), self.path('03b.xlsx')
+        make_xlsx(q1, {'내역서 적용수량': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 80, None, None]]})
+        make_xlsx(q2, {'수량집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, None, None]]})
+        c = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q1, 'name': '00b.xlsx'}, {'path': q2, 'name': '03b.xlsx'}])['compare']
+        self.assertEqual(c['diff'][0]['qty_qty'], 80.0)                    # 적용수량 시트 값이 기준(원본과 다르면 내역서와 그 값의 차이로 보인다)
+
+    def test_duplicate_estimate_files_are_dropped_too(self):
+        a, b = self.path('est1.xlsx'), self.path('est1.xlsm')
+        data = {'내역서': [SIMPLE_HEAD, ['토낭', None, 'ea', 5, 100, 500]]}
+        make_xlsx(a, data)
+        make_xlsx(b, data)
+        r = ec.analyze([{'path': a, 'name': 'est1.xlsx'}, {'path': b, 'name': 'est1.xlsm'}], [])
+        self.assertEqual(r['estimate_tables'], 1)
+        self.assertTrue(any('내역서 "est1.xlsm"' in n and '내용이 완전히 같아' in n for n in r['notes']))
+
+    def test_same_name_but_different_content_is_read_twice_with_a_warning(self):
+        a, b = self.path('z.xlsx'), self.path('z.xlsm')
+        make_xlsx(a, {'집계': [SIMPLE_HEAD, ['토낭', None, 'ea', 5, None, None]]})
+        make_xlsx(b, {'집계': [SIMPLE_HEAD, ['토낭', None, 'ea', 6, None, None]]})
+        notes = []
+        self.assertEqual(len(ec.drop_duplicate_files('물량산출서', [a, b], notes)), 2)
+        self.assertTrue(any('이름이 같고 확장자만 다른데 내용이 달라' in n for n in notes), notes)
+
+    def test_files_with_truncated_sheets_are_never_called_duplicates(self):
+        a, b = self.path('t1.xlsx'), self.path('t2.xlsx')
+        rows = [SIMPLE_HEAD] + [[f'품목{i}', None, 'EA', i, None, None] for i in range(6)]
+        make_xlsx(a, {'집계': rows})
+        make_xlsx(b, {'집계': rows[:-1] + [['다른', None, 'EA', 999, None, None]]})
+        old = ec.MAX_ROWS_PER_SHEET
+        ec.MAX_ROWS_PER_SHEET = 3                                           # 앞 3줄만 읽는다 = 뒤쪽 차이를 비교하지 못한다
+        try:
+            notes = []
+            self.assertEqual(ec.drop_duplicate_files('물량산출서', [a, b], notes), [a, b])
+        finally:
+            ec.MAX_ROWS_PER_SHEET = old
+
+    def test_different_files_with_the_same_sheet_names_stop_at_the_first_differing_sheet(self):
+        a, b = self.path('big1.xlsx'), self.path('big2.xlsx')
+        first = [SIMPLE_HEAD, ['토낭', None, 'ea', 1, None, None]]
+        make_xlsx(a, {'1공구': first, '2공구': first, '3공구': first})
+        make_xlsx(b, {'1공구': [SIMPLE_HEAD, ['토낭', None, 'ea', 2, None, None]], '2공구': first, '3공구': first})
+        seen = []
+        orig = ec.iter_grid
+
+        def spy(path):
+            for sheet in orig(path):
+                seen.append(sheet[0])
+                yield sheet
+        ec.iter_grid = spy
+        try:
+            self.assertFalse(ec._same_content(a, b))
+        finally:
+            ec.iter_grid = orig
+        self.assertEqual(seen, ['1공구', '1공구'])                          # 파일마다 첫 시트만 읽고 멈췄다(전체를 두 번 읽지 않는다)
+
+    def test_applied_sheet_name_must_match_exactly(self):
+        e = self._est()
+        q1, q2 = self.path('p1.xlsx'), self.path('p2.xlsx')
+        make_xlsx(q1, {'구내역서 적용수량 확인': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 80, None, None]]})
+        make_xlsx(q2, {'수량집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 5, None, None]]})
+        c = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q1, 'name': 'p1.xlsx'}, {'path': q2, 'name': 'p2.xlsx'}])['compare']
+        self.assertIsNone(c['applied'])                                    # 이름이 '내역서 적용수량'과 정확히 같지 않으면 특별 취급하지 않는다(85 = 80 + 5 합산)
+        self.assertEqual(len(c['equal']), 1)
+
+    def test_without_an_applied_sheet_nothing_changes(self):
+        e = self._est()
+        q = self.path('q.xlsx')
+        make_xlsx(q, {'수량집계': [SIMPLE_HEAD, ['토낭 흙채움', None, 'ea', 85, None, None]]})
+        c = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q, 'name': 'q.xlsx'}])['compare']
+        self.assertIsNone(c['applied'])
+        self.assertEqual(len(c['equal']), 1)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

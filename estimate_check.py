@@ -13,6 +13,7 @@
 - 법정 경비 요율(산재·고용보험료, 안전관리비 등)은 해마다 고시가 바뀌므로 여기서 판정하지 않는다(숫자를 기억에 의존해 쓰지 않는다).
 """
 import difflib
+import hashlib
 import math
 import os
 import re
@@ -32,6 +33,7 @@ FUZZY_MIN = 0.92        # 비슷한 이름으로 볼 최소 유사도
 FUZZY_MAX_PAIRS = 250000  # 짝이 없는 항목끼리 이름 유사도를 비교할 최대 쌍 수(넘으면 건너뛰고 알린다)
 LIST_LIMIT = 40         # 마크다운 표에 싣는 줄 수(나머지는 개수만)
 MAX_ERROR_CELLS = 1000  # 수식 오류 칸을 모으는 전체 상한(파일이 많아도 메모리·시간이 늘지 않게)
+APPLIED_SHEET_RE = re.compile(r'^\s*내역서\s*적용\s*수량\s*$')   # 총괄 파일의 '내역서 적용수량' 시트: 각 공종 집계표의 수량을 내역서용으로 옮겨 적은 시트(2026-12-08 사항지구)
 
 NAME_WORDS = ('품명', '품목', '공종', '명칭', '항목')
 GROUP_WORDS = ('재료비', '노무비', '경비', '합계')
@@ -66,12 +68,11 @@ def _cell_value(c, strings):
     return val
 
 
-def read_grid(path):
+def iter_grid(path):
     """[(시트 이름, [(줄 번호, {열 번호: 값})], 줄 수 제한으로 잘렸는지)]. 문자는 str, 숫자는 float. 수식 셀은 저장된 계산값.
     시트 XML 은 한 줄씩 읽고(메모리 절약), 압축을 푼 크기가 한도(project_docs.MAX_XML_BYTES)를 넘으면 읽지 않는다(압축 폭탄 방지)."""
     if str(path).lower().endswith('.xls'):
         raise EstimateError('옛 엑셀(.xls)은 읽지 못합니다. 엑셀에서 [다른 이름으로 저장] -> .xlsx 로 저장해 올려 주세요.')
-    out = []
     try:
         z = zipfile.ZipFile(path)
     except zipfile.BadZipFile:
@@ -104,12 +105,15 @@ def read_grid(path):
                         if len(rows) >= MAX_ROWS_PER_SHEET:
                             truncated = True
                             break
-                out.append((name, rows, truncated))
+                yield name, rows, truncated                        # 시트 하나씩 내보낸다(중복 파일 비교가 앞 시트에서 멈출 수 있게)
     except pd.UnsupportedDoc as e:
         raise EstimateError(str(e))
     except ET.ParseError:
         raise EstimateError('엑셀 안의 데이터를 읽지 못했습니다(파일이 손상됐을 수 있습니다).')
-    return out
+
+
+def read_grid(path):
+    return list(iter_grid(path))
 
 
 def to_number(v):
@@ -414,8 +418,20 @@ def _qty_equal(a, b):
 
 def compare_quantities(est_tables, qty_tables):
     """내역서(est)와 물량산출서(qty)의 수량 대조. 결과는 분류별 목록."""
-    est, qty = aggregate(est_tables), aggregate(qty_tables)
-    res = {'equal': [], 'diff': [], 'unit_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': []}
+    est = aggregate(est_tables)
+    applied = [t for t in qty_tables if APPLIED_SHEET_RE.search(t['sheet'])]
+    applied_info = None
+    if applied:
+        # '내역서 적용수량' 시트는 각 공종 집계표 수량을 내역서용으로 옮겨 적은 시트다. 그 시트에 있는 품목은 그 시트 값만 쓰고
+        # 원본 집계표와 더하지 않는다(같은 수량이 두 번 합산돼 2배·3배 차이로 나왔다).
+        qa = aggregate(applied)
+        qo = aggregate([t for t in qty_tables if not APPLIED_SHEET_RE.search(t['sheet'])])
+        qty = dict(qo)
+        qty.update(qa)
+        applied_info = {'sheets': sorted({f'{t.get("file", "")} / {t["sheet"]}' for t in applied}), 'items': len(qa), 'replaced': len(set(qa) & set(qo))}
+    else:
+        qty = aggregate(qty_tables)
+    res = {'equal': [], 'diff': [], 'unit_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'applied': applied_info}
     used_q = set()
     est_rest = []
     for k, e in est.items():
@@ -511,9 +527,98 @@ def _md_cell(s):
     return str(s).replace('|', '/').replace('\n', ' ').strip()
 
 
+def _path_name(p):
+    path = p['path'] if isinstance(p, dict) else p
+    return (p.get('name') if isinstance(p, dict) else None) or os.path.basename(str(path))
+
+
+def _path_of(p):
+    return p['path'] if isinstance(p, dict) else p
+
+
+def _sheet_names(path):
+    with zipfile.ZipFile(path) as z:
+        return tuple(n for n, _ in pd._sheet_list(z))
+
+
+def _sheet_hashes(path):
+    """시트 하나씩 (이름, 값 해시, 줄 수 제한으로 잘렸는지)를 내보낸다. 한 번에 시트 하나만 메모리에 둔다(해시를 줄마다 흘려 넣는다)."""
+    for name, rows, truncated in iter_grid(path):
+        h = hashlib.sha1(repr((name, truncated)).encode('utf-8', 'surrogatepass'))
+        for rn, cells in rows:
+            blob = repr((rn, sorted(cells.items()))).encode('utf-8', 'surrogatepass')
+            h.update(len(blob).to_bytes(8, 'big') + blob)                              # 길이를 붙여 줄 경계가 섞이지 않게
+        yield name, h.hexdigest(), truncated
+
+
+def _same_content(path_a, path_b):
+    """두 엑셀의 모든 시트(이름·줄 번호·칸 값)가 같으면 True. 첫 번째로 다른 시트에서 멈춘다(서로 다른 파일은 보통 첫 시트 하나만 읽는다).
+    줄 수 제한으로 잘린 시트가 있으면(뒤쪽을 비교하지 못했으므로) 같다고 하지 않는다."""
+    ga, gb = _sheet_hashes(path_a), _sheet_hashes(path_b)
+    try:
+        for a, b in zip(ga, gb):
+            if a[2] or b[2] or a[:2] != b[:2]:
+                return False
+        return True
+    finally:
+        ga.close()
+        gb.close()
+
+
+def drop_duplicate_files(label, paths, notes):
+    """내용이 완전히 같은 엑셀(같은 파일의 .xlsx·.xlsm 두 벌, 복사본)은 한 번만 읽는다. 둘 다 읽으면 수량이 두 배로 합산되고 수식 오류 칸도 두 번 나온다
+    (2026-12-08 사항지구: .xlsm 과 .xlsx 를 함께 올려 수량 차이가 2배·4배로 나왔다). 시트 이름 목록이 같은 파일끼리만 값을 비교한다.
+    같은 이름(확장자만 다름)인데 값이 달라 둘 다 읽는 경우는 알린다."""
+    cand = {}
+    for i, p in enumerate(paths):
+        path, name = _path_of(p), _path_name(p)
+        if not (name.lower().endswith(('.xlsx', '.xlsm')) or str(path).lower().endswith(('.xlsx', '.xlsm'))):
+            continue
+        try:
+            cand.setdefault(_sheet_names(path), []).append(i)
+        except Exception:
+            continue                                                # 못 읽는 파일은 여기서 판단하지 않는다(뒤에서 사유를 알린다)
+    drop = {}
+    for idxs in cand.values():
+        kept = []
+        for i in idxs:
+            first = None
+            for k in kept:
+                try:
+                    if _same_content(_path_of(paths[k]), _path_of(paths[i])):
+                        first = k
+                        break
+                except Exception as e:
+                    notes.append(f'{label} "{_path_name(paths[i])}": 같은 내용의 파일인지 확인하지 못했습니다({type(e).__name__}). 같은 파일을 두 번 올렸다면 수량이 두 배로 보일 수 있습니다.')
+            if first is None:
+                kept.append(i)
+            else:
+                drop[i] = first
+    for i, first in sorted(drop.items()):
+        notes.append(f'{label} "{_path_name(paths[i])}": 이미 읽은 "{_path_name(paths[first])}"와 내용이 완전히 같아 한 번만 읽었습니다(같은 파일을 두 번 읽으면 수량이 두 배로 합산됩니다).')
+    out = [p for i, p in enumerate(paths) if i not in drop]
+    stems = {}
+    for p in out:
+        nm = _path_name(p)
+        if nm.lower().endswith(('.xlsx', '.xlsm')):
+            stems.setdefault(os.path.splitext(nm)[0].strip().lower(), []).append(nm)
+    for names in stems.values():
+        if len(names) >= 2:
+            notes.append(f'{label} "{names[0]}" 과 "{names[1]}"는 이름이 같고 확장자만 다른데 내용이 달라 둘 다 읽었습니다. 같은 파일을 두 번 올린 것이라면 수량이 합산돼 두 배로 보이니 한 벌만 올려 주세요.')
+    return out
+
+
 def analyze(estimate_paths, quantity_paths):
     """내역서·물량산출서 엑셀 경로 목록 -> 결과 dict. 읽을 수 있는 표가 없으면 notes 에 이유만 담는다."""
     notes, est_tables, qty_tables, unreadable = [], [], [], set()
+    try:
+        estimate_paths = drop_duplicate_files('내역서', estimate_paths, notes)
+    except Exception as e:                                          # 중복 찾기가 실패해도 검토는 계속한다(중복이 그대로 읽힐 수 있음)
+        notes.append(f'내역서에서 같은 내용의 파일 찾기 중 오류가 나 건너뛰었습니다({type(e).__name__}). 같은 파일을 두 번 올렸다면 수량이 두 배로 보일 수 있습니다.')
+    try:
+        quantity_paths = drop_duplicate_files('물량산출서', quantity_paths, notes)
+    except Exception as e:
+        notes.append(f'물량산출서에서 같은 내용의 파일 찾기 중 오류가 나 건너뛰었습니다({type(e).__name__}). 같은 파일을 두 번 올렸다면 수량이 두 배로 보일 수 있습니다.')
     for label, paths, bucket in (('내역서', estimate_paths, est_tables), ('물량산출서', quantity_paths, qty_tables)):
         for p in paths:
             path = p['path'] if isinstance(p, dict) else p
@@ -642,6 +747,10 @@ def to_markdown(res, limit=LIST_LIMIT):
         lines.append('')
         lines.append('**② 물량산출서 ↔ 내역서 수량 대조** (품명·규격·단위가 같은 항목끼리 비교)')
         lines.append(f'- 일치 {len(c["equal"])}개 · 수량 차이 {len(c["diff"])}개 · 단위만 다름 {len(c["unit_diff"])}개 · 이름이 비슷해 짝지은 것(확인 필요) {len(c["similar"])}개 · 내역서에만 있음 {len(c["only_estimate"])}개 · 물량산출서에만 있음 {len(c["only_quantity"])}개')
+        if c.get('applied'):
+            ap = c['applied']
+            more = ' 외 %d개' % (len(ap['sheets']) - 3) if len(ap['sheets']) > 3 else ''
+            lines.append(f'- 물량산출서에 "내역서 적용수량" 시트({_md_cell(", ".join(ap["sheets"][:3]))}{more})가 있어, 그 시트에 있는 품목 {ap["items"]:,}개는 그 시트 값만 내역서와 비교했습니다(다른 시트의 같은 품목 {ap["replaced"]:,}개는 더하지 않음). 그 시트에 없는 품목은 다른 시트의 값으로 비교합니다.')
         multi = [p for p in c['equal'] + c['diff'] if p['lines_qty'] > 1]
         if multi:
             lines.append(f'- 참고: 물량산출서에서 같은 품목이 여러 줄이라 합산한 항목이 {len(multi)}개입니다(줄마다 "계"가 따로 있는 서식이면 이중 합산으로 보일 수 있으니 차이가 큰 항목은 원본을 확인하세요).')

@@ -136,7 +136,7 @@ class AnalyzeFlowTests(Base):
             files = []
             for i in range(4):
                 p = self.path(f'f{i}.xlsx')
-                make_xlsx(p, {'s': [['x', E, E]]})
+                make_xlsx(p, {'s': [['x', E, E, i]]})                       # 내용이 같은 파일은 한 번만 읽으므로 파일마다 값을 다르게 한다
                 files.append({'path': p, 'name': f'f{i}.xlsx'})
             r = ec.analyze([], files)
         finally:

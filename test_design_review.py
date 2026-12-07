@@ -105,6 +105,7 @@ class DesignReviewFlowTests(FlowBase):
         self.assertIn('프로그램이 직접 계산한 내역서·물량산출서 검산/대조 결과', prompt)
         self.assertIn('터파기', prompt)
         self.assertIn('다시 계산하거나 바꾸지 말고', prompt)
+        self.assertIn('원인을 추정하지 마십시오', prompt)                    # 2026-12-08: AI 가 '구간 누락 추정'·'50% 누락' 같은 근거 없는 원인을 쓰지 않게
 
     def test_ai_failure_still_returns_the_code_check_with_a_clear_reason(self):
         self.ai_error = gc.as_gemini_error(RuntimeError('402 RESOURCE_EXHAUSTED prepayment credits are depleted'))
