@@ -16,8 +16,8 @@ import plan_bill as pb
 import estimate_check as ec
 import quantity_summary as qs
 
-MAX_PDF_BYTES = 12 * 1024 * 1024        # 파일 하나(운영 메모리 512MB, 쪽 하나를 170~230dpi 로 그리면 20~35MB)
-MAX_PAGES_PER_FILE = 30
+MAX_PDF_BYTES = 30 * 1024 * 1024        # 파일 하나. 12MB 에서 올림(2026-12-07): 18MB·33쪽 CAD 도면으로 측정하니 쪽을 그릴 때 메모리 최대치가 파일 크기와 무관했다(작업 3개 병렬 279MB / 10쪽짜리 작은 파일 301MB). 메모리는 쪽 하나를 170~230dpi 로 그리는 값(20~35MB)이 정한다
+MAX_PAGES_PER_FILE = 50                  # 30 에서 올림(33쪽 도면 한 벌을 한 파일로 올리게). 쪽당 AI 호출 2번·약 9초(3개 병렬) -> 50쪽 약 8분, 백그라운드 작업
 MAX_TOTAL_PAGES = 120
 WORKERS = 3                              # 쪽 하나를 그리는 데 최대 30MB(10백만 화소) + 인코딩이 들어 동시에 3개까지만(운영 메모리 512MB)
 LIST_LIMIT = 40
@@ -76,7 +76,7 @@ def collect_pages(drawing_inputs, notes):
         except OSError:
             continue
         if size > MAX_PDF_BYTES:
-            notes.append(f'도면 "{name}": 파일이 {size / 1024 / 1024:.0f}MB 로 너무 커서({MAX_PDF_BYTES // 1024 // 1024}MB 초과) 건너뛰었습니다.')
+            notes.append(f'도면 "{name}": 파일이 {size / 1024 / 1024:.1f}MB 로 너무 커서({MAX_PDF_BYTES // 1024 // 1024}MB 초과) 건너뛰었습니다.')
             continue
         try:
             n = _pdf_page_count(path)

@@ -84,6 +84,25 @@ class CollectTests(Base):
         self.assertTrue(any('DWG' in n and 'DXF' in n for n in notes))
         self.assertEqual(len([n for n in notes if '너무 커서' in n]), 2)
 
+    def test_default_limits_accept_a_20mb_file_and_cap_at_50_pages(self):
+        real = os.path.getsize
+        pdf = self.pdf('d.pdf', pages=51)
+        try:
+            os.path.getsize = lambda p: 20 * 1024 * 1024 if str(p) == pdf['path'] else real(p)     # 12MB 를 넘고 30MB 아래인 파일
+            notes = []
+            tasks = dp.collect_pages([pdf], notes)
+            self.assertEqual(len(tasks), 50)
+            self.assertFalse(any('너무 커서' in n for n in notes))
+            self.assertTrue(any('51쪽 중 앞의 50쪽만' in n for n in notes))
+            os.path.getsize = lambda p: 30 * 1024 * 1024 if str(p) == pdf['path'] else real(p)      # 정확히 한도 = 허용(초과만 건너뜀)
+            self.assertEqual(len(dp.collect_pages([pdf], [])), 50)
+            os.path.getsize = lambda p: 31 * 1024 * 1024 if str(p) == pdf['path'] else real(p)
+            notes = []
+            self.assertEqual(dp.collect_pages([pdf], notes), [])
+            self.assertTrue(any('너무 커서(30MB 초과)' in n for n in notes))
+        finally:
+            os.path.getsize = real
+
     def test_pages_are_listed_and_capped(self):
         pdf = self.pdf('c.pdf', pages=4)
         notes = []
@@ -192,7 +211,7 @@ class FlowTests(Base):
 
     def test_summary_sheets_in_other_layouts_are_listed_as_unread(self):
         r = self.run_flow(None, extra={'맨홀집계': [row(B='아무 표'), row(B='가', C=1)]})
-        self.assertTrue(any('맨홀집계' in n and '읽지 못했습니다' in n for n in r['notes']))
+        self.assertTrue(any('맨홀집계' in n and '도면 대조에서 뺐습니다' in n for n in r['notes']))
 
     def test_without_bill_or_summary_sections_are_dropped_gracefully(self):
         r = self.run_flow(None, with_bill=False)

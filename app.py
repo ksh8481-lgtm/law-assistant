@@ -2358,11 +2358,11 @@ DESIGN_DOC_LABELS = {
 
 
 def _is_cross_section(path):
-    """도면 PDF 가 횡단면도(측점별 수량 표 틀이 앞쪽에 있음)인지. 12MB 넘는 파일은 열지 않는다."""
+    """도면 PDF 가 횡단면도(측점별 수량 표 틀이 앞쪽에 있음)인지. 도면 대조 한도(drawing_pipeline.MAX_PDF_BYTES) 넘는 파일은 열지 않는다."""
     try:
         import os
         import xsection_check
-        if os.path.getsize(path) > 12 * 1024 * 1024:
+        if os.path.getsize(path) > drawing_pipeline.MAX_PDF_BYTES:
             return False
         return xsection_check.looks_like_cross_section(path)
     except Exception:
