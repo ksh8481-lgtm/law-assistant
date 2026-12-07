@@ -177,7 +177,7 @@ def find_summaries(quantity_inputs, notes):
     found, unread = [], []
     for q in quantity_inputs:
         name = q['name']
-        if not name.lower().endswith('.xlsx'):
+        if not name.lower().endswith(('.xlsx', '.xlsm')):
             continue
         try:
             grid = ec.read_grid(q['path'])
@@ -211,7 +211,7 @@ def find_location_totals(quantity_inputs, notes):
     """물량산출서 xlsx 의 위치조서 시트들에서 열마다 합계를 읽는다(평면도 수량집계표와 대조용). [{'file','sheet','header','label','qty'}]"""
     out = []
     for q in quantity_inputs:
-        if not q['name'].lower().endswith('.xlsx'):
+        if not q['name'].lower().endswith(('.xlsx', '.xlsm')):
             continue
         try:
             grid = ec.read_grid(q['path'])
@@ -228,7 +228,7 @@ def find_location_totals(quantity_inputs, notes):
 def find_bill_tables(estimate_inputs, notes):
     tabs = []
     for e in estimate_inputs:
-        if not e['name'].lower().endswith('.xlsx'):
+        if not e['name'].lower().endswith(('.xlsx', '.xlsm')):
             continue
         try:
             t, _skipped = ec.load_tables(e['path'])

@@ -516,7 +516,7 @@ def analyze(estimate_paths, quantity_paths):
         for p in paths:
             name = p.get('name', '') if isinstance(p, dict) else str(p)
             path = p['path'] if isinstance(p, dict) else p
-            if not name.lower().endswith('.xlsx') and not str(path).lower().endswith('.xlsx'):
+            if not name.lower().endswith(('.xlsx', '.xlsm')) and not str(path).lower().endswith(('.xlsx', '.xlsm')):
                 if name.lower().endswith('.xls'):
                     notes.append(f'{label} "{name}": 옛 엑셀(.xls)이라 코드 대조를 하지 못했습니다(.xlsx 로 저장해 올리면 대조합니다).')
                 continue
@@ -540,7 +540,21 @@ def analyze(estimate_paths, quantity_paths):
             if t.get('truncated'):
                 notes.append(f'{label} "{t.get("file", "")}" 시트 "{t["sheet"]}": 줄이 {MAX_ROWS_PER_SHEET:,}줄을 넘어 앞부분만 읽었습니다(뒤쪽 항목은 검산·대조에서 빠졌습니다).')
     result = {'notes': notes, 'estimate_tables': len(est_tables), 'quantity_tables': len(qty_tables),
-              'estimate_findings': [], 'coverage': None, 'compare': None}
+              'estimate_findings': [], 'coverage': None, 'compare': None, 'matrix': None}
+    try:                                                            # 공종 세부를 열로 펼친 집계표(품명·수량 표가 아니라서 위에서 못 읽은 시트)의 칸 합계·할증·시트 간 이월 검산
+        import quantity_matrix
+        qgrids = []
+        for p in quantity_paths:
+            qname = p.get('name', '') if isinstance(p, dict) else str(p)
+            qpath = p['path'] if isinstance(p, dict) else p
+            if qname.lower().endswith(('.xlsx', '.xlsm')) or str(qpath).lower().endswith(('.xlsx', '.xlsm')):
+                try:
+                    qgrids.append((qname, read_grid(qpath)))
+                except Exception:
+                    pass                                            # 읽지 못한 사유는 위에서 이미 알렸다
+        result['matrix'] = quantity_matrix.analyze(qgrids) if qgrids else None
+    except Exception as e:
+        notes.append(f'물량산출서 펼친 집계표 검산 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     try:                                                            # 어떤 값이 들어와도 검토 전체가 아니라 이 단계만 건너뛰고 이유를 알린다
         if est_tables:
             result['estimate_findings'] = check_estimate(est_tables)
@@ -558,7 +572,7 @@ def analyze(estimate_paths, quantity_paths):
 
 def to_markdown(res, limit=LIST_LIMIT):
     lines = []
-    if not res['estimate_tables'] and not res['quantity_tables']:
+    if not res['estimate_tables'] and not res['quantity_tables'] and not res.get('matrix'):
         if res['notes']:
             return '\n'.join('- ' + n for n in res['notes'])
         return ''
@@ -635,4 +649,10 @@ def to_markdown(res, limit=LIST_LIMIT):
         lines += ['', '**② 물량산출서 대조**: 읽을 수 있는 물량산출서(.xlsx) 표가 없어 수량 대조를 하지 않았습니다.']
     elif res['quantity_tables'] and not res['estimate_tables']:
         lines += ['', '**② 물량산출서 대조**: 읽을 수 있는 내역서(.xlsx) 표가 없어 수량 대조를 하지 않았습니다.']
+    if res.get('matrix'):
+        try:
+            import quantity_matrix
+            lines.append(quantity_matrix.markdown(res['matrix'], limit))
+        except Exception as e:
+            lines.append('- ⚠️ 물량산출서 펼친 집계표 검산 결과를 표로 만드는 중 오류가 나 표시하지 못했습니다(' + type(e).__name__ + ').')
     return '\n'.join(lines)

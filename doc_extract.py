@@ -13,7 +13,7 @@ Gemini Files API에도 함께 올려서 AI가 직접 읽게 하므로 완전히 
 def extract_text_from_file(path: str) -> str:
     text = ""
     try:
-        if path.endswith('.xlsx'):
+        if path.lower().endswith(('.xlsx', '.xlsm')):
             # openpyxl 은 requirements.txt 에 없어 운영 서버에서 import 가 실패하고 빈 글이 되었을 가능성이 크다(2026-12-02 코드·의존성 목록으로 확인,
             # 운영 서버에서 직접 확인하지는 못함). 표준 라이브러리(zip+XML)로 읽는 project_docs 를 쓴다. 설계도서는 줄이 많아 읽는 줄 수를 넉넉히 둔다.
             import project_docs

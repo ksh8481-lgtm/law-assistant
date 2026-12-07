@@ -2375,7 +2375,7 @@ def _earthwork_report(earthwork_inputs, quantity_inputs):
     import estimate_check as _ec
     grids, skipped = [], []
     for q in quantity_inputs:
-        if q['name'].lower().endswith('.xlsx'):
+        if q['name'].lower().endswith(('.xlsx', '.xlsm')):
             try:
                 grids.append((q['name'], _ec.read_grid(q['path'])))
             except Exception:
@@ -2438,9 +2438,9 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
 
-                if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xls')):
+                if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xlsm', '.xls')):
                     estimate_inputs.append({'path': path, 'name': fname})
-                elif category == 'file_quantity' and fname.lower().endswith(('.xlsx', '.xls')):
+                elif category == 'file_quantity' and fname.lower().endswith(('.xlsx', '.xlsm', '.xls')):
                     quantity_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_quantity' and fname.lower().endswith('.pdf'):
                     earthwork_inputs.append({'path': path, 'name': fname})
