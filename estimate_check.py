@@ -14,6 +14,7 @@
 """
 import difflib
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -30,6 +31,7 @@ QTY_REL_TOL = 0.001
 FUZZY_MIN = 0.92        # 비슷한 이름으로 볼 최소 유사도
 FUZZY_MAX_PAIRS = 250000  # 짝이 없는 항목끼리 이름 유사도를 비교할 최대 쌍 수(넘으면 건너뛰고 알린다)
 LIST_LIMIT = 40         # 마크다운 표에 싣는 줄 수(나머지는 개수만)
+MAX_ERROR_CELLS = 1000  # 수식 오류 칸을 모으는 전체 상한(파일이 많아도 메모리·시간이 늘지 않게)
 
 NAME_WORDS = ('품명', '품목', '공종', '명칭', '항목')
 GROUP_WORDS = ('재료비', '노무비', '경비', '합계')
@@ -511,11 +513,11 @@ def _md_cell(s):
 
 def analyze(estimate_paths, quantity_paths):
     """내역서·물량산출서 엑셀 경로 목록 -> 결과 dict. 읽을 수 있는 표가 없으면 notes 에 이유만 담는다."""
-    notes, est_tables, qty_tables = [], [], []
+    notes, est_tables, qty_tables, unreadable = [], [], [], set()
     for label, paths, bucket in (('내역서', estimate_paths, est_tables), ('물량산출서', quantity_paths, qty_tables)):
         for p in paths:
-            name = p.get('name', '') if isinstance(p, dict) else str(p)
             path = p['path'] if isinstance(p, dict) else p
+            name = (p.get('name') if isinstance(p, dict) else None) or os.path.basename(str(path))
             if not name.lower().endswith(('.xlsx', '.xlsm')) and not str(path).lower().endswith(('.xlsx', '.xlsm')):
                 if name.lower().endswith('.xls'):
                     notes.append(f'{label} "{name}": 옛 엑셀(.xls)이라 코드 대조를 하지 못했습니다(.xlsx 로 저장해 올리면 대조합니다).')
@@ -524,9 +526,11 @@ def analyze(estimate_paths, quantity_paths):
                 tabs, skipped = load_tables(path)
             except EstimateError as e:
                 notes.append(f'{label} "{name}": {e}')
+                unreadable.add(name)
                 continue
             except Exception as e:                                  # 손상·특이 서식은 검토 전체를 막지 않는다
                 notes.append(f'{label} "{name}": 엑셀을 읽는 중 오류가 나 코드 대조를 건너뜁니다({type(e).__name__}).')
+                unreadable.add(name)
                 continue
             for t in tabs:
                 t['file'] = name
@@ -540,13 +544,37 @@ def analyze(estimate_paths, quantity_paths):
             if t.get('truncated'):
                 notes.append(f'{label} "{t.get("file", "")}" 시트 "{t["sheet"]}": 줄이 {MAX_ROWS_PER_SHEET:,}줄을 넘어 앞부분만 읽었습니다(뒤쪽 항목은 검산·대조에서 빠졌습니다).')
     result = {'notes': notes, 'estimate_tables': len(est_tables), 'quantity_tables': len(qty_tables),
-              'estimate_findings': [], 'coverage': None, 'compare': None, 'matrix': None}
+              'estimate_findings': [], 'coverage': None, 'compare': None, 'matrix': None, 'errors': [], 'errors_truncated': False}
+    try:                                                            # 엑셀이 #REF! 등으로 저장한 수식 오류 칸(내역서·물량산출서 모두, 표로 못 읽은 시트 포함)
+        import formula_errors
+        for label, paths in (('내역서', estimate_paths), ('물량산출서', quantity_paths)):
+            for p in paths:
+                epath = p['path'] if isinstance(p, dict) else p
+                ename = (p.get('name') if isinstance(p, dict) else None) or os.path.basename(str(epath))      # 서버 임시 경로가 보고서에 나오지 않게 이름만
+                if not (ename.lower().endswith(('.xlsx', '.xlsm')) or str(epath).lower().endswith(('.xlsx', '.xlsm'))):
+                    continue
+                if ename in unreadable:
+                    continue                                        # 읽지 못한 사유는 위에서 이미 알렸다
+                if len(result['errors']) >= MAX_ERROR_CELLS:
+                    result['errors_truncated'] = True
+                    break
+                try:
+                    cells, cut, big = formula_errors.find_error_cells(epath)
+                except Exception as e:
+                    notes.append(f'{label} "{ename}": 수식 오류 칸을 찾지 못했습니다({type(e).__name__}).')
+                    continue
+                result['errors'] += [dict(x, file=ename) for x in cells]
+                result['errors_truncated'] = result['errors_truncated'] or cut
+                if big:
+                    notes.append(f'{label} "{ename}": 다음 시트는 너무 커서 수식 오류 칸을 찾지 못했습니다 - ' + ', '.join(big[:6]))
+    except Exception as e:
+        notes.append(f'엑셀 수식 오류 칸 찾기 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     try:                                                            # 공종 세부를 열로 펼친 집계표(품명·수량 표가 아니라서 위에서 못 읽은 시트)의 칸 합계·할증·시트 간 이월 검산
         import quantity_matrix
         qgrids = []
         for p in quantity_paths:
-            qname = p.get('name', '') if isinstance(p, dict) else str(p)
             qpath = p['path'] if isinstance(p, dict) else p
+            qname = (p.get('name') if isinstance(p, dict) else None) or os.path.basename(str(qpath))
             if qname.lower().endswith(('.xlsx', '.xlsm')) or str(qpath).lower().endswith(('.xlsx', '.xlsm')):
                 try:
                     qgrids.append((qname, read_grid(qpath)))
@@ -572,7 +600,7 @@ def analyze(estimate_paths, quantity_paths):
 
 def to_markdown(res, limit=LIST_LIMIT):
     lines = []
-    if not res['estimate_tables'] and not res['quantity_tables'] and not res.get('matrix'):
+    if not res['estimate_tables'] and not res['quantity_tables'] and not res.get('matrix') and not res.get('errors'):
         if res['notes']:
             return '\n'.join('- ' + n for n in res['notes'])
         return ''
@@ -655,4 +683,10 @@ def to_markdown(res, limit=LIST_LIMIT):
             lines.append(quantity_matrix.markdown(res['matrix'], limit))
         except Exception as e:
             lines.append('- ⚠️ 물량산출서 펼친 집계표 검산 결과를 표로 만드는 중 오류가 나 표시하지 못했습니다(' + type(e).__name__ + ').')
+    if res.get('errors'):
+        try:
+            import formula_errors
+            lines.append(formula_errors.markdown(res['errors'], limit, res.get('errors_truncated')) + ('\n- ⚠️ 오류 칸이 아주 많아 파일마다 앞부분만 모았습니다.' if res.get('errors_truncated') else ''))
+        except Exception as e:
+            lines.append('- ⚠️ 엑셀 수식 오류 칸 결과를 표로 만드는 중 오류가 나 표시하지 못했습니다(' + type(e).__name__ + ').')
     return '\n'.join(lines)

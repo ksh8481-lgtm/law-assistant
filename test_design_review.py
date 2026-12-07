@@ -100,6 +100,7 @@ class DesignReviewFlowTests(FlowBase):
         self.assertIn('방수', res)                                           # 내역서에만 있는 항목
         self.assertIn('어긋난 줄은 없습니다', res)                           # 되메우기 4 x 100 = 400, 기재 399 는 절사 허용 범위(1.5원)라 오류로 치지 않는다
         self.assertTrue(res.index('프로그램 검산') < res.index('AI 설계도서 검토 의견') < res.index('## AI 의견'))
+        self.assertTrue(res.index('AI 설계도서 검토 의견') < res.index('이 아래는 AI가 쓴 의견입니다') < res.index('## AI 의견'))      # 프로그램이 확인하지 않은 AI 표를 프로그램 결과로 오해하지 않게 하는 고정 안내
         prompt = self.prompts[0]
         self.assertIn('프로그램이 직접 계산한 내역서·물량산출서 검산/대조 결과', prompt)
         self.assertIn('터파기', prompt)
@@ -214,6 +215,9 @@ class DrawingFlowTests(FlowBase):
         prompt = self.prompts[0]
         self.assertIn('프로그램이 직접 계산한 도면 대조 결과', prompt)
         self.assertIn('도면 이미지를 직접 보고 개략 물량을 산출하는 표는 만들지 마십시오', prompt)      # AI 눈대중 물량 표 대신 프로그램 결과 사용
+        self.assertIn('첨부된 도면·PDF·이미지에서 직접 읽은 수량', prompt)                       # "도면 수량" 칸에는 프로그램 결과의 값만(2026-12-07 사항지구 보고서에서 AI 가 읽은 수량이 프로그램 계산처럼 보였다)
+        self.assertIn('프로그램 미확인', prompt)
+        self.assertIn('엑셀 수식 오류 칸', prompt)
 
     def test_stage_reports_drawing_pages_and_temp_files_are_removed(self):
         self.run_review(self.files())

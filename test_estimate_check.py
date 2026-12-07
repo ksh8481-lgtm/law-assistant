@@ -38,7 +38,9 @@ def make_xlsx(path, sheets):
                     if v is None:
                         continue
                     ref = f'{col_letter(c)}{r}'
-                    if isinstance(v, str):
+                    if isinstance(v, tuple):                                       # ('e', '#REF!') = 엑셀 수식 오류 칸
+                        cells.append(f'<c r="{ref}" t="e"><v>{escape(v[1])}</v></c>')
+                    elif isinstance(v, str):
                         cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(v)}</t></is></c>')
                     else:
                         cells.append(f'<c r="{ref}"><v>{v}</v></c>')
