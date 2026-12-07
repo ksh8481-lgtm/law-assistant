@@ -152,6 +152,20 @@ def _is_label_row(cells):
     return bool(_strings_of(cells)) and not any(isinstance(v, float) for v in cells.values())
 
 
+HEADER_LABELS = set(NAME_WORDS) | {'규격', '단위', '수량', '물량', '단가', '금액', '비고', '구분'}
+
+
+def _is_group_word(v):
+    return any(v == g or (v.startswith(g) and len(v) <= len(g) + 1) for g in GROUP_WORDS)
+
+
+def _is_title_row(cells):
+    """표 제목 줄('수량집계표', '(단위: 원)' 같은 글자만 있고 묶음 머리글(재료비 등)도, 머리글 이름 그 자체('규격' 등)도 없다).
+    머리글 위 줄로 합치면 '수량집계표공종'처럼 품명 칸 이름에 '수량'이 섞여 표를 못 찾는다(2026-12-07 사항지구 물량산출서 집계표에서 확인)."""
+    t = list(_strings_of(cells).values())
+    return bool(t) and not any(_is_group_word(v) or v in HEADER_LABELS for v in t)
+
+
 def _forward_fill(cells, max_col):
     """묶음 머리글(재료비·노무비·경비·합계)은 병합 칸이라 첫 칸에만 값이 있다 -> 다음 글자가 나올 때까지 오른쪽의 빈 칸에 이어 붙인다.
     같은 줄에 '품명·수량' 같은 다른 머리글이 있어도 묶음 이름만 이어 붙인다."""
@@ -179,7 +193,7 @@ def find_tables(rows):
         if i < HEADER_SEARCH_ROWS and (_is_header_row(cells) or split):
             band = [i, i + 1] if split else [i]
             # 위 한 줄(묶음 머리글)과 아래 두 줄(단가/금액 머리글)까지 머리글로 본다
-            if i > 0 and _is_label_row(rows[i - 1][1]) and rows[i - 1][0] >= rn - 2:
+            if i > 0 and _is_label_row(rows[i - 1][1]) and rows[i - 1][0] >= rn - 2 and not _is_title_row(rows[i - 1][1]):
                 band.insert(0, i - 1)
             for j in (band[-1] + 1, band[-1] + 2):
                 if j < len(rows) and _is_label_row(rows[j][1]) and rows[j][0] <= rows[band[-1]][0] + 1 and \
@@ -359,8 +373,22 @@ def norm_text(s):
     return re.sub(r'[\s()\[\]{}「」『』·ㆍ,\.\-_/*]', '', s)
 
 
+NUMBERING_RE = re.compile(r'^\s*(?:[a-z가나다라마바사아자차카타파하](?:-\d+)?[.)]\s+|[a-z]-\d+\s+|\d+(?:-\d+)?[.)](?!\d)\s*)')     # 소문자·가나다 순번 글자 뒤에는 공백이 있어야 번호다(대문자 코드 'P.C관'·'A-1 옹벽'·'H-100'은 이름의 일부)
+
+
+def strip_numbering(name):
+    """항목 이름 앞의 순번('a. ', 'b-2 ', '1) ')을 뗀다. 내역서는 번호를 붙이고 물량산출서는 안 붙여 같은 항목이 짝지어지지 않았다(2026-12-07 사항지구)."""
+    n = NUMBERING_RE.sub('', str(name or ''), count=1)
+    return n if n.strip() else str(name or '')
+
+
 def norm_key(r):
     return (norm_text(r['name']), norm_text(r['spec']), norm_text(r['unit']))
+
+
+def _bare_key(item):
+    """순번을 뗀 키(같은 이름으로 못 짝지은 것만 이 키로 다시 짝짓는다. 처음부터 쓰면 번호만 다른 같은 이름 줄이 합산된다)."""
+    return (norm_text(strip_numbering(item['name'])), norm_text(item['spec']), norm_text(item['unit']))
 
 
 def aggregate(tables):
@@ -395,6 +423,23 @@ def compare_quantities(est_tables, qty_tables):
             (res['equal'] if _qty_equal(e['qty'], q['qty']) else res['diff']).append(_pair(e, q))
         else:
             est_rest.append((k, e))
+    # 내역서만 순번('a. ', 'b-2 ')을 붙이는 서식: 같은 이름으로 못 짝지은 것 중, 순번을 떼면 양쪽에 정확히 하나씩일 때만 짝짓는다
+    bare_e, bare_q = {}, {}
+    for k, e in est_rest:
+        bare_e.setdefault(_bare_key(e), []).append((k, e))
+    for k, q in qty.items():
+        if k not in used_q:
+            bare_q.setdefault(_bare_key(q), []).append((k, q))
+    est_rest2 = []
+    for k, e in est_rest:
+        bk = _bare_key(e)
+        if len(bare_e[bk]) == 1 and len(bare_q.get(bk, [])) == 1 and bare_q[bk][0][0] not in used_q:
+            kq, q = bare_q[bk][0]
+            used_q.add(kq)
+            (res['equal'] if _qty_equal(e['qty'], q['qty']) else res['diff']).append(_pair(e, q))
+        else:
+            est_rest2.append((k, e))
+    est_rest = est_rest2
     # 단위만 다른 경우(이름+규격 같음)
     by_ns = {}
     for k, q in qty.items():

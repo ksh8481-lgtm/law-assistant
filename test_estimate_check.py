@@ -465,5 +465,66 @@ class RealBillStructureTests(Base):
         self.assertEqual(ec.load_tables(p)[0], [])
 
 
+
+class SahangFormatTests(Base):
+    """2026-12-07 사항지구 실제 파일에서 나온 서식 차이(제목 줄이 머리글에 섞임, 내역서 항목 번호)."""
+
+    def test_a_title_row_above_the_header_does_not_hide_the_name_column(self):
+        p = self.path('q.xlsx')
+        make_xlsx(p, {'내역서 적용수량': [['수량집계표'], ['공 종', '규 격', '단 위', '수 량', '비 고'],
+                                      ['무근콘크리트깨기', 't=30cm이상', 'm³', 6.66, None]]})
+        tabs, skipped = ec.load_tables(p)
+        self.assertEqual(skipped, [])
+        self.assertEqual([r['name'] for r in tabs[0]['rows']], ['무근콘크리트깨기'])
+        self.assertEqual(tabs[0]['rows'][0]['qty'], 6.66)
+
+    def test_a_title_row_with_several_text_cells_is_still_a_title(self):
+        p = self.path('t2.xlsx')
+        make_xlsx(p, {'s': [['수량집계표', None, None, None, '(단위: 원)'], ['공 종', '규 격', '단 위', '수 량', '비 고'],
+                            ['철근', 'D13', 'ton', 2, None]]})
+        tabs, skipped = ec.load_tables(p)
+        self.assertEqual(skipped, [])
+        self.assertEqual(tabs[0]['rows'][0]['name'], '철근')
+        self.assertTrue(ec._is_title_row({1: '합계수량표'}))                       # '합계'로 시작하는 제목도 묶음 머리글이 아니다
+        self.assertFalse(ec._is_title_row({5: '재 료 비'}))                       # 띄어 쓴 묶음 머리글은 제목이 아니다
+        self.assertFalse(ec._is_title_row({1: '품 명', 2: '규 격'}))
+
+    def test_a_group_header_row_above_the_header_is_still_merged(self):
+        p = self.path('g.xlsx')
+        make_xlsx(p, {'s': [[None, None, None, None, '재료비', None], ['품명', '규격', '단위', '수량', '단가', '금액'],
+                            ['철근', 'D13', 'ton', 2, 100, 200]]})
+        tabs, _ = ec.load_tables(p)
+        self.assertEqual(tabs[0]['columns']['price'].get('재료비'), 5)           # 위 줄의 '재료비'가 아래 '단가'와 합쳐졌다
+        self.assertEqual(tabs[0]['columns']['amount'].get('재료비'), 6)
+
+    def test_leading_item_numbers_are_ignored_when_pairing(self):
+        self.assertEqual(ec.strip_numbering('a. 낙석방지책철거'), '낙석방지책철거')
+        self.assertEqual(ec.strip_numbering('c-2 임목폐기물 적재 및 운반'), '임목폐기물 적재 및 운반')
+        self.assertEqual(ec.strip_numbering('1) 산재보험료'), '산재보험료')
+        self.assertEqual(ec.strip_numbering('1.5m 보호망'), '1.5m 보호망')        # 소수로 시작하는 이름은 번호가 아니다
+        self.assertEqual(ec.strip_numbering('H형강'), 'H형강')
+        for keep in ('P.C관', 'P.V.C관', 'A-1 옹벽', 'L-2 측구', 'H-100 형강', 'D-13 철근', 'H-1.5m 울타리', 'a.토사', '좌) 측구', '신)관로'):
+            self.assertEqual(ec.strip_numbering(keep), keep)                      # 대문자 코드·공백 없는 글자는 이름의 일부(agy 검토)
+        self.assertEqual(ec.strip_numbering('a.'), 'a.')                          # 번호만 있으면 그대로 둔다
+        est = [{'sheet': 's', 'rows': [{'row': 1, 'name': 'b. 낙석방지책철거', 'spec': '', 'unit': 'm', 'qty': 36.0, 'price': {}, 'amount': {}, 'is_total': False}]}]
+        qty = [{'sheet': 'q', 'rows': [{'row': 1, 'name': '낙석방지책철거', 'spec': '', 'unit': 'm', 'qty': 72.12, 'price': {}, 'amount': {}, 'is_total': False}]}]
+        r = ec.compare_quantities(est, qty)
+        self.assertEqual(len(r['diff']), 1)
+        self.assertEqual(r['only_estimate'], [])
+
+    def test_numbers_do_not_merge_same_named_lines_and_ambiguous_pairs_stay_unpaired(self):
+        def row(n, name, qty):
+            return {'row': n, 'name': name, 'spec': '', 'unit': 'm3', 'qty': qty, 'price': {}, 'amount': {}, 'is_total': False}
+        est = [{'sheet': 's', 'rows': [row(1, 'a. 토사', 10.0), row(2, 'b. 토사', 20.0)]}]
+        qty = [{'sheet': 'q', 'rows': [row(1, '토사', 30.0)]}]
+        r = ec.compare_quantities(est, qty)
+        self.assertEqual(r['equal'] + r['diff'], [])                              # 번호만 다른 두 줄을 합쳐 30으로 '일치'시키지 않는다
+        self.assertEqual(len(r['only_estimate']), 2)
+        self.assertEqual(len(r['only_quantity']), 1)
+        # 번호 없는 같은 이름이 있으면 그것이 먼저 짝지어진다
+        est2 = [{'sheet': 's', 'rows': [row(1, '토사', 30.0)]}]
+        r2 = ec.compare_quantities(est2, qty)
+        self.assertEqual(len(r2['equal']), 1)
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
