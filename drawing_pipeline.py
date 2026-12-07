@@ -203,7 +203,7 @@ def find_summaries(quantity_inputs, notes):
             else:
                 unread.append(f'{name} / {sheet}')
     if unread:
-        notes.append('물량산출서의 다음 집계 시트는 서식이 달라 읽지 못했습니다(그 부분은 대조하지 않았습니다): ' + ', '.join(unread[:8]) + (f' 외 {len(unread) - 8}개' if len(unread) > 8 else ''))
+        notes.append('물량산출서의 다음 집계 시트는 도면 재료표와 맞춰 볼 수 있는 서식(유형별 단위당 수량·계)이 아니라서 도면 대조에서 뺐습니다(공종 세부를 열로 펼친 서식이면 칸 합계·할증은 "물량산출서 펼친 집계표 검산"에서 따로 검산합니다): ' + ', '.join(unread[:8]) + (f' 외 {len(unread) - 8}개' if len(unread) > 8 else ''))
     return found
 
 
