@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 MAX_FILE_BYTES = 25 * 1024 * 1024          # 파일 하나 25MB
 MAX_XML_BYTES = 60 * 1024 * 1024             # 엑셀 안의 XML 하나를 풀었을 때 최대 크기(압축 폭탄 방지 - 운영 서버 메모리는 512MB)
 MAX_SHEET_ROWS = 260                        # 시트 하나에서 읽는 줄 수(내역서는 수천 줄이 될 수 있어 앞부분 + 집계 시트 위주)
+MAX_SCANNED_ROWS = 300000          # 시트 하나에서 훑는 최대 줄 수(빈 줄만 잔뜩 있는 파일로 시간·메모리를 쓰지 못하게)
 MAX_CELL_CHARS = 120
 # 시트 이름에 이 말이 있으면 먼저 읽는다(길어서 잘릴 때 총괄·집계가 남도록)
 PRIORITY_SHEET_WORDS = (('총괄', '집계', '원가', '요약'), ('공종', '내역'))     # 앞 묶음일수록 먼저(세부내역보다 총괄·집계가 앞)
@@ -79,12 +80,23 @@ def read_member(z, name, limit=None):
 
 def _shared_strings(z):
     try:
-        root = ET.fromstring(read_member(z, 'xl/sharedStrings.xml'))
+        info = z.getinfo('xl/sharedStrings.xml')
     except KeyError:
         return []
-    out = []
-    for si in root.findall(NS_MAIN + 'si'):
-        out.append(''.join(t.text or '' for t in si.iter(NS_MAIN + 't')))      # 서식이 섞인 글(<r><t>)도 이어 붙인다
+    if info.file_size > MAX_XML_BYTES:
+        raise UnsupportedDoc('엑셀 안의 시트 데이터가 너무 커서(압축을 풀면 %dMB 초과) 읽지 못했습니다. 시트를 나누거나 불필요한 서식을 지운 파일로 올려 주세요.' % (MAX_XML_BYTES // (1024 * 1024)))
+    out, root, depth = [], None, 0
+    with z.open('xl/sharedStrings.xml') as raw:                                  # 하나씩 읽고 비운다(통째로 DOM 을 만들지 않는다)
+        for event, el in ET.iterparse(LimitedStream(raw), events=('start', 'end')):
+            if event == 'start':
+                depth += 1
+                if root is None:
+                    root = el
+                continue
+            if el.tag == NS_MAIN + 'si' and depth == 2:                          # <sst> 바로 아래 항목만(확장 영역 안의 si 는 번호를 어긋나게 하므로 제외)
+                out.append(''.join(t.text or '' for t in el.iter(NS_MAIN + 't')))      # 서식이 섞인 글(<r><t>)도 이어 붙인다
+                root.clear()                                                     # 읽은 항목 껍데기까지 비운다
+            depth -= 1
     return out
 
 
@@ -129,31 +141,49 @@ def xlsx_text(path, max_rows=MAX_SHEET_ROWS):
         sheets.sort(key=rank)                                                                  # 안정 정렬: 같은 등급은 원래 순서
         parts = []
         for name, spath in sheets:
-            root = ET.fromstring(read_member(z, spath))
-            rows = []
-            for row in root.iter(NS_MAIN + 'row'):
-                cells = []
-                for c in row.findall(NS_MAIN + 'c'):
-                    t = c.get('t')
-                    if t == 's':
-                        v = c.find(NS_MAIN + 'v')
-                        idx = int(v.text) if v is not None and (v.text or '').isdigit() else -1
-                        val = strings[idx] if 0 <= idx < len(strings) else ''
-                    elif t == 'inlineStr':
-                        val = ''.join(x.text or '' for x in c.iter(NS_MAIN + 't'))
-                    else:
-                        v = c.find(NS_MAIN + 'v')
-                        val = _num(v.text) if v is not None and v.text is not None else ''
-                    val = _clean(val)
-                    if val:
-                        cells.append(val)
-                if cells:
-                    rows.append(' | '.join(cells))
+            if z.getinfo(spath).file_size > MAX_XML_BYTES:                                       # 선언된 크기 확인(풀어 읽는 중에도 LimitedStream 이 다시 막는다)
+                raise UnsupportedDoc('엑셀 안의 시트 데이터가 너무 커서(압축을 풀면 %dMB 초과) 읽지 못했습니다. 시트를 나누거나 불필요한 서식을 지운 파일로 올려 주세요.' % (MAX_XML_BYTES // (1024 * 1024)))
+            rows, scanned, sheetdata = [], 0, None
+            with z.open(spath) as raw:                                                           # 줄 단위로 읽고 바로 비운다: 통째로 DOM 을 만들면 18MB 시트가 약 1GB 를 써서 운영 서버(512MB)가 죽었다(2026-12-07)
+                for event, row in ET.iterparse(LimitedStream(raw), events=('start', 'end')):
+                    if event == 'start':
+                        if sheetdata is None and row.tag == NS_MAIN + 'sheetData':
+                            sheetdata = row
+                        continue
+                    if row.tag == NS_MAIN + 'sheetData':
+                        break                                                                    # 줄 데이터 뒤(병합·조건부 서식 등)는 필요 없다 - 읽지 않는다
+                    if row.tag != NS_MAIN + 'row':
+                        continue
+                    scanned += 1
+                    cells = []
+                    for c in row.findall(NS_MAIN + 'c'):
+                        t = c.get('t')
+                        if t == 's':
+                            v = c.find(NS_MAIN + 'v')
+                            idx = int(v.text) if v is not None and (v.text or '').isdigit() else -1
+                            val = strings[idx] if 0 <= idx < len(strings) else ''
+                        elif t == 'inlineStr':
+                            val = ''.join(x.text or '' for x in c.iter(NS_MAIN + 't'))
+                        else:
+                            v = c.find(NS_MAIN + 'v')
+                            val = _num(v.text) if v is not None and v.text is not None else ''
+                        val = _clean(val)
+                        if val:
+                            cells.append(val)
+                    if cells:
+                        rows.append(' | '.join(cells))
+                    row.clear()
+                    if sheetdata is not None:
+                        sheetdata.clear()                                                        # 읽은 줄 껍데기가 쌓이지 않게
+                    if len(rows) > max_rows or scanned > MAX_SCANNED_ROWS:                       # 한도를 넘는 줄은 읽지 않는다(빈 줄만 잔뜩 있어도 멈춘다)
+                        break
+            limited = len(rows) > max_rows or scanned > MAX_SCANNED_ROWS
+            if limited:
+                truncated = True
             if not rows:
                 continue
-            if len(rows) > max_rows:
-                truncated = True
-                rows = rows[:max_rows] + [f'... (이 시트는 {len(rows)}줄이라 앞의 {max_rows}줄만 읽었습니다)']
+            if limited:
+                rows = rows[:max_rows] + [f'... (이 시트는 줄이 많아 앞의 {max_rows}줄만 읽었습니다)']
             parts.append(f'[엑셀 시트: {name}]\n' + '\n'.join(rows))
     return '\n\n'.join(parts), truncated, len(sheets)
 

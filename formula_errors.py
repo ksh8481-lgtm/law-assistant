@@ -27,6 +27,8 @@ def _scan_sheet(z, spath, name, strings, found):
                 if sheetdata is None and el.tag == pd.NS_MAIN + 'sheetData':
                     sheetdata = el
                 continue
+            if el.tag == pd.NS_MAIN + 'sheetData':
+                break                                                  # 줄 데이터 뒤(병합·조건부 서식 등)는 읽지 않는다
             if el.tag != pd.NS_MAIN + 'row':
                 continue
             errs, label = [], None

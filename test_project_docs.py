@@ -79,6 +79,66 @@ class XlsxTests(Tmp):
         self.assertIn('앞의 50줄만 읽었습니다', text)
         self.assertNotIn('항목399', text)
 
+    def test_a_huge_sheet_is_streamed_not_built_as_a_dom(self):
+        import tracemalloc
+        p = self.path('huge.xlsx')
+        rows = [[i, i * 2, i * 3, i * 4, i * 5, i * 6, i * 7, i * 8] for i in range(1, 60001)]       # 시트 XML 약 7MB(통째로 DOM 을 만들면 수십 MB 이상)
+        make_xlsx(p, [('세부내역', rows)])
+        tracemalloc.start()
+        try:
+            text, truncated, _n = pdocs.xlsx_text(p, max_rows=100)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertTrue(truncated)
+        self.assertIn('앞의 100줄만 읽었습니다', text)
+        self.assertNotIn('| 60000 |', text)
+        self.assertLess(peak, 15 * 1024 * 1024)            # 2026-12-07: 18MB 시트를 DOM 으로 읽다 운영 서버(512MB)가 약 1GB 를 쓰고 죽었다 -> 줄 단위로 읽고 한도를 넘으면 멈춘다
+
+    def test_sheet_of_only_empty_rows_stops_at_the_scan_limit_and_keeps_memory_low(self):
+        import tracemalloc
+        p = self.path('empty.xlsx')
+        old = pdocs.MAX_SCANNED_ROWS
+        pdocs.MAX_SCANNED_ROWS = 5000
+        rows = [[None] for _ in range(40000)] + [['끝', 1]]                                    # 값 없는 줄이 대부분 - max_rows 만으로는 멈추지 못한다
+        make_xlsx(p, [('빈줄', rows), ('뒤', [['뒤 시트', 1]])])
+        tracemalloc.start()
+        try:
+            text, truncated, _n = pdocs.xlsx_text(p, max_rows=100)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+            pdocs.MAX_SCANNED_ROWS = old
+        self.assertTrue(truncated)
+        self.assertNotIn('끝 | 1', text)
+        self.assertIn('뒤 시트 | 1', text)                                                    # 다음 시트는 계속 읽는다
+        self.assertLess(peak, 10 * 1024 * 1024)
+
+    def test_many_empty_rows_below_the_scan_limit_do_not_pile_up_in_memory(self):
+        import tracemalloc
+        p = self.path('empty2.xlsx')
+        old = pdocs.MAX_SCANNED_ROWS
+        pdocs.MAX_SCANNED_ROWS = 100000
+        make_xlsx(p, [('빈줄', [[None] for _ in range(60000)] + [['끝', 1]])])
+        tracemalloc.start()
+        try:
+            text, truncated, _n = pdocs.xlsx_text(p, max_rows=100)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+            pdocs.MAX_SCANNED_ROWS = old
+        self.assertFalse(truncated)
+        self.assertIn('끝 | 1', text)                                                        # 한도 안이면 끝까지 읽는다
+        self.assertLess(peak, 10 * 1024 * 1024)                                              # 읽은 빈 줄 껍데기가 쌓이면 수십 MB
+
+    def test_many_shared_strings_are_read_in_order_and_formatted_runs_are_joined(self):
+        import io as _io
+        p = self.path('ss.xlsx')
+        make_xlsx(p, [('s', [[f'문자{i}', i] for i in range(1, 3001)])])
+        with zipfile.ZipFile(p) as z:
+            self.assertEqual(pdocs._shared_strings(z)[:3], ['문자1', '문자2', '문자3'])
+            self.assertEqual(len(pdocs._shared_strings(z)), 3000)
+
     def test_matches_openpyxl_when_available(self):
         try:
             import openpyxl
