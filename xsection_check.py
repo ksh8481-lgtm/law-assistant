@@ -98,12 +98,17 @@ def looks_like_cross_section(pdf_path):
 
 def render_crop(pdf_path, page_index, rect, dpi, rotation):
     import pymupdf
-    with pymupdf.open(pdf_path) as doc:
-        pg = doc[page_index]
-        x0, y0, x1, y1 = rect
-        clip = pymupdf.Rect(x0 - PAD, y0 - PAD, x1 + PAD, y1 + PAD) & pg.rect
-        m = pymupdf.Matrix(dpi / 72.0, dpi / 72.0).prerotate(rotation)
-        return pg.get_pixmap(matrix=m, clip=clip).tobytes('png')
+    from drawing_tables import _RENDER_LOCK, release_render_cache                  # 도면 쪽 그리기와 같은 잠금(동시에 그리지 않는다)
+    with _RENDER_LOCK:
+        try:
+            with pymupdf.open(pdf_path) as doc:
+                pg = doc[page_index]
+                x0, y0, x1, y1 = rect
+                clip = pymupdf.Rect(x0 - PAD, y0 - PAD, x1 + PAD, y1 + PAD) & pg.rect
+                m = pymupdf.Matrix(dpi / 72.0, dpi / 72.0).prerotate(rotation)
+                return pg.get_pixmap(matrix=m, clip=clip).tobytes('png')
+        finally:
+            release_render_cache()                                                  # 문서를 닫은 뒤에 비워야 쓰던 항목이 남지 않는다
 
 
 # ------------------------------------------------------------------ AI 읽기

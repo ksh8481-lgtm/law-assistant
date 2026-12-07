@@ -427,6 +427,76 @@ class CodexReviewTests(unittest.TestCase):
         os.remove(p)
         os.rmdir(d)
 
+    def test_incompressible_noise_page_png_is_capped_but_a_normal_page_is_untouched(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'noise.pdf')
+        doc = pymupdf.open()
+        pg = doc.new_page(width=842, height=595)
+        pg.insert_image(pymupdf.Rect(0, 0, 842, 595), pixmap=pymupdf.Pixmap(pymupdf.csRGB, 2200, 1500, os.urandom(2200 * 1500 * 3), False))
+        doc.save(p, deflate=False)
+        doc.close()
+        png = dt.render_page_png(p, 0, dpi=230, rotation=0)
+        self.assertLessEqual(len(png), dt.MAX_PNG_BYTES * 1.05)                 # 노이즈 쪽은 해상도를 낮춰 크기를 제한(낮추지 않으면 약 12MB)
+        self.assertGreater(pymupdf.Pixmap(png).width, 100)                      # 그래도 이미지는 남는다
+        q = os.path.join(d, 'plain.pdf')
+        doc = pymupdf.open()
+        doc.new_page(width=842, height=595).insert_text((40, 60), 'hello', fontsize=20)
+        doc.save(q)
+        doc.close()
+        self.assertAlmostEqual(pymupdf.Pixmap(dt.render_page_png(q, 0, dpi=230, rotation=0)).width, 842 / 72 * 230, delta=2)   # 보통 쪽은 그대로
+        os.remove(p)
+        os.remove(q)
+        os.rmdir(d)
+
+    def test_render_releases_the_mupdf_cache_and_renders_one_page_at_a_time(self):
+        try:
+            import pymupdf
+        except Exception:
+            self.skipTest('pymupdf 를 쓸 수 없음')
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'r.pdf')
+        doc = pymupdf.open()
+        for _ in range(4):
+            doc.new_page(width=300, height=200)
+        doc.save(p)
+        doc.close()
+        calls, inside, peak = [], [0], [0]
+        real = dt.release_render_cache
+        real_inner = dt._render_page_png
+
+        def spy_release():
+            calls.append(1)
+            real()
+
+        def spy_inner(*a):
+            inside[0] += 1
+            peak[0] = max(peak[0], inside[0])
+            try:
+                import time
+                time.sleep(0.05)                                                # 겹침이 있으면 반드시 드러나게(잠금을 지우면 peak 가 2 이상)
+                return real_inner(*a)
+            finally:
+                inside[0] -= 1
+        dt.release_render_cache, dt._render_page_png = spy_release, spy_inner
+        try:
+            import threading
+            ts = [threading.Thread(target=dt.render_page_png, args=(p, i)) for i in range(4)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        finally:
+            dt.release_render_cache, dt._render_page_png = real, real_inner
+        self.assertEqual(len(calls), 4)                                         # 그릴 때마다 캐시를 비운다
+        self.assertEqual(peak[0], 1)                                            # 동시에 그리지 않는다
+        with self.assertRaises(Exception):
+            dt.render_page_png(p, 99)                                           # 없는 쪽 -> 예외
+        self.assertTrue(dt.render_page_png(p, 0))                               # 예외 뒤에도 잠금이 풀려 다음 쪽을 그린다
+        os.remove(p)
+        os.rmdir(d)
+
     def test_a_normal_a3_page_keeps_the_requested_resolution(self):
         try:
             import pymupdf

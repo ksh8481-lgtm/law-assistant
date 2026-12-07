@@ -9,9 +9,11 @@
 import json
 import math
 import re
+import threading
 
 DEFAULT_DPI = 170
 MAX_RENDER_PIXELS = 10_000_000       # 쪽 하나를 그릴 때 최대 화소(RGB 약 30MB). A0 도면을 230dpi 로 그리면 8천만 화소라 메모리 512MB 를 넘는다 -> 큰 쪽은 해상도를 낮춘다
+MAX_PNG_BYTES = 4_000_000                 # 쪽 이미지(PNG) 하나의 최대 크기. 실제 도면 표는 0.3MB 안팎인데, 압축이 안 되는 쪽(스캔 노이즈)은 12MB 라 3개 병렬 x 2번 읽기 x 복사본이 운영 메모리 512MB 를 넘겼다(2026-12-07 운영 실측)
 ROTATIONS = (270, 0, 90, 180)         # 실측: 이 공사 도면은 가로 도면이 세로 용지에 90° 돌아가 있어 270 으로 세운다. 다르면 AI 가 알려 주는 대로 다시 시도한다.
 WEIGHT_TOL = 0.0011                   # 톤. 도면의 중량은 소수 셋째 자리까지 적는다(예: 0.1445 -> 0.145). 반올림 차이만 허용
 LENGTH_TOL_M = 0.0006                 # 미터. 도면은 길이를 mm 또는 소수 셋째 자리(m)까지 적는다
@@ -90,8 +92,16 @@ def plausible_length_m(text):
 
 
 # ------------------------------------------------------------------ 이미지 만들기·AI 읽기
+_RENDER_LOCK = threading.Lock()     # 쪽을 그리는 순간(그림 해독 + 화소 버퍼 + PNG 인코딩)은 프로세스 전체에서 하나씩만. 2200x1500 그림이 든 3쪽을 3개 병렬로 그리면 운영(512MB)이 죽었다(2026-12-07 실측). AI 호출(9초)은 병렬 그대로라 전체 시간은 거의 안 늘어난다(그리기는 쪽당 약 1초)
+
+
 def render_page_png(pdf_path, page_index=0, dpi=DEFAULT_DPI, rotation=270):
     """PDF 한 쪽을 PNG 바이트로. rotation 은 쪽을 시계 방향으로 돌릴 각도(270 = 반시계 90°)."""
+    with _RENDER_LOCK:
+        return _render_page_png(pdf_path, page_index, dpi, rotation)
+
+
+def _render_page_png(pdf_path, page_index, dpi, rotation):
     import pymupdf
     doc = pymupdf.open(pdf_path)
     try:
@@ -100,9 +110,24 @@ def render_page_png(pdf_path, page_index=0, dpi=DEFAULT_DPI, rotation=270):
         w_in, h_in = pg.rect.width / 72.0, pg.rect.height / 72.0
         if w_in * h_in * dpi * dpi > MAX_RENDER_PIXELS:                      # 큰 도면은 화소 수 상한에 맞춰 해상도를 낮춘다(작은 글자는 덜 또렷해질 수 있다)
             dpi = max(60, int((MAX_RENDER_PIXELS / (w_in * h_in)) ** 0.5))
-        return pg.get_pixmap(dpi=dpi).tobytes('png')
+        while True:
+            png = pg.get_pixmap(dpi=dpi).tobytes('png')
+            if len(png) <= MAX_PNG_BYTES or dpi <= 60:
+                return png
+            png = None                                                       # 다음 그리기 전에 이전 PNG 를 놓는다
+            dpi = max(60, int(dpi * 0.7))                                    # 사진·스캔 노이즈처럼 거의 안 줄어드는 쪽은 PNG 가 10MB 를 넘는다 -> 해상도를 낮춘다
     finally:
         doc.close()
+        release_render_cache()
+
+
+def release_render_cache():
+    """MuPDF 는 풀어 놓은 그림·화소 버퍼를 전역 캐시에 쌓아 두고(기본 상한 256MB), 쪽을 하나 그릴 때마다 실측으로 약 20MB 씩 늘었다(2200x1500 그림이 든 쪽). 운영 메모리 512MB 에서 3쪽 병렬로 읽다 서버가 죽었다 -> 그린 직후 비운다(비운 뒤 3쪽 연속 48MB 로 일정)."""
+    try:
+        import pymupdf
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception:
+        pass
 
 
 def read_tables(png_bytes, generate=None, model=None, thinking_level='low'):
