@@ -241,6 +241,11 @@ def find_bill_tables(estimate_inputs, notes):
 # ------------------------------------------------------------------ 전체 흐름
 def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=None, read_page=None, workers=WORKERS):
     notes = []
+    try:                                                                # 같은 파일을 두 번 올리면(.xlsx + .xlsm) 집계·조서가 두 번 읽혀 수량이 두 배가 된다(안내는 내역서·물량산출서 검산 쪽 보고서에 이미 나온다)
+        quantity_inputs = ec.drop_duplicate_files('물량산출서', list(quantity_inputs), [])
+        estimate_inputs = ec.drop_duplicate_files('내역서', list(estimate_inputs), [])
+    except Exception:
+        pass
     tasks = collect_pages(drawing_inputs, notes)
     no_qty = []
     try:

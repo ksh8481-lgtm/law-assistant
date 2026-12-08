@@ -143,6 +143,17 @@ class FlowTests(Base):
         self.assertIn('정수 처리 2개 포함', md)                                                # 집계 합계 10.2 -> 내역서 11, 0.7 -> 1 (올림)
         self.assertEqual(r['pages_read'], 1)
 
+    def test_the_same_quantity_file_uploaded_twice_is_read_once(self):
+        d = [self.pdf('상세도.pdf')]
+        q1 = self.quantity()
+        p2 = self.path('q_copy.xlsm')
+        with open(q1['path'], 'rb') as f, open(p2, 'wb') as g:
+            g.write(f.read())
+        q = [q1, {'path': p2, 'name': '배수공 복사본.xlsm'}]
+        r = dp.analyze_project(d, q, [self.bill()], read_page=self.fake())
+        self.assertEqual(len(r['summaries']), 1)                                              # 복사본의 집계 시트가 또 읽히지 않는다
+        self.assertNotIn('복사본', r['markdown'])
+
     def test_difference_between_drawing_and_summary_is_reported(self):
         r = self.run_flow(self.fake(page_data(concrete='5.20')))
         md = r['markdown']
