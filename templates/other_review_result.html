@@ -237,6 +237,8 @@
     </div>
 
     <script>
+        const noTilde = s => String(s).replace(/(^|[^~])~(?!~)/g, '$1\\~');   // 한 문단에 '3~5%'·'35~40공'처럼 ~ 가 둘이면 marked 가 사이를 취소선으로 바꿔 문장이 지워진 것처럼 보인다(2026-12-08). ~~삭제~~ 는 그대로 둔다
+
         // 이전 화면(other_review.html)이 검토 완료 시 sessionStorage에 담아두고
         // 이 페이지를 새 탭으로 연다 (요청: "AI검토 완료되면 새로운 페이지에 뜨는걸로").
         const aiResult = sessionStorage.getItem('otherReviewResult');
@@ -249,7 +251,7 @@
             document.getElementById('main-wrapper').innerHTML =
                 '<div class="result-box"><div class="error-message">표시할 검토 결과가 없습니다. 기타 행정/감사 검토 화면에서 먼저 검토를 진행해 주세요.<br><br><a href="/other_review">기타 행정/감사 검토로 이동</a></div></div>';
         } else {
-            resultContentEl.innerHTML = marked.parse(aiResult);
+            resultContentEl.innerHTML = marked.parse(noTilde(aiResult));
             chatSessionHistory = [{ role: 'model', text: aiResult }];
         }
 
@@ -301,7 +303,7 @@
                 document.getElementById(loadingId).remove();
 
                 if(data.success) {
-                    historyEl.innerHTML += `<div class="chat-msg ai markdown-body" style="font-size:0.95rem;">${marked.parse(data.result)}</div>`;
+                    historyEl.innerHTML += `<div class="chat-msg ai markdown-body" style="font-size:0.95rem;">${marked.parse(noTilde(data.result))}</div>`;
                     chatSessionHistory.push({ role: 'user', text: text });
                     chatSessionHistory.push({ role: 'model', text: data.result });
                 } else {

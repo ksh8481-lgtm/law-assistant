@@ -577,8 +577,9 @@
 
                 if (reviewType !== 'law_review') {
                     const markdownText = typeof data === 'string' ? data : (data.result || data.text || rawData);
+                    const noTilde = s => String(s).replace(/(^|[^~])~(?!~)/g, '$1\\~');   // 한 문단에 '3~5%'·'35~40공'처럼 ~ 가 둘이면 marked 가 사이를 취소선으로 바꿔 문장이 지워진 것처럼 보인다(2026-12-08). ~~삭제~~ 는 그대로 둔다
                     if (typeof marked !== 'undefined') {
-                        contentDiv.innerHTML = '<div class="markdown-report">' + marked.parse(markdownText) + '</div>';
+                        contentDiv.innerHTML = '<div class="markdown-report">' + marked.parse(noTilde(markdownText)) + '</div>';
                     } else {
                         contentDiv.innerHTML = '<div class="markdown-report" style="white-space: pre-wrap;">' + markdownText + '</div>';
                     }
