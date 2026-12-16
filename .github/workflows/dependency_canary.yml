@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 20
     env:
       SKIP_ONLINE_TESTS: '1'
-      TESTED_MAJOR: '2' # google-genai는 2.24~2.34에서 동작을 확인했다
+      TESTED_MAJOR: '3' # google-genai는 2.24~2.34에서 동작 확인, 3.10.0은 오프라인 시험만 통과(2026-12-17, 운영 실제 호출 확인은 사용자)
 
     steps:
       - name: Checkout repository
