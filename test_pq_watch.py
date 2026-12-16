@@ -122,7 +122,7 @@ def test_award_spec_is_watched():
     src = _award_src()
     v[src['law_name']] = src['law_id']
     res = pq_watch.check(fake(v))
-    check('적격심사 명세(낙찰자 결정기준)도 감시 대상', [r['status'] for r in res if r['spec_ids'] == ['award:jibang_jeokgyeok_tech']], ['ok'])
+    check('적격심사 명세(낙찰자 결정기준)도 감시 대상', [r['status'] for r in res if 'award:jibang_jeokgyeok_tech' in r['spec_ids']], ['ok'])
 
 
 def test_award_change_report_lists_changed_numbers():
@@ -134,7 +134,7 @@ def test_award_change_report_lists_changed_numbers():
     calls = []
     pq_watch.attach_award_verification(res, lambda spec_id, serial: calls.append((spec_id, serial)) or summary)
     md = pq_watch.report_markdown(res)
-    check('개정 시 새 일련번호로 숫자 대조 호출', calls, [('jibang_jeokgyeok_tech', '2100000999999')])
+    check('개정 시 새 일련번호로 숫자 대조 호출', calls, [('jibang_gongsa_floor', '2100000999999'), ('jibang_jeokgyeok_tech', '2100000999999')])
     check('보고서에 바뀐 값(92 → 90)', '명세 92 → 원문 90' in md, True)
     check('보고서에 명세 id', 'award:jibang_jeokgyeok_tech' in md, True)
     check('다른 PQ 기준은 보고서에 없음', 'mlit_cm' in md, False)
