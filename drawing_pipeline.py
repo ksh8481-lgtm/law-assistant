@@ -14,6 +14,7 @@ import dxf_tables as dxt
 import plan_quantities as pq
 import plan_bill as pb
 import drawing_specs
+import drawing_units
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -330,7 +331,11 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
             result['specs'] = drawing_specs.compare(spec_pages, quantity_inputs, estimate_inputs)
         except Exception as e:
             notes.append(f'도면의 연장·천공 지름 표기를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
-    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs'))) if x)
+        try:
+            result['units'] = drawing_units.compare([{'file': p['file'], 'lines': p['specs'].get('units') or []} for p in spec_pages], quantity_inputs)
+        except Exception as e:
+            notes.append(f'상세도의 1m당 재료표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
+    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units'))) if x)
     return result
 
 
