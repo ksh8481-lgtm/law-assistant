@@ -2,14 +2,27 @@ name: Keep-Alive Cloudtype Server
 
 on:
   schedule:
-    # 매 15분마다 실행 (UTC 기준)
+    # 15분마다로 적혀 있지만 GitHub 가 예약을 자주 건너뛰어 실제로는 몇 시간에 한 번 돈다(2026-12 측정: 3~9시간)
     - cron: '*/15 * * * *'
   workflow_dispatch:
+
+permissions: {}
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Ping Cloudtype App
+        env:
+          APP_URL: https://port-0-law-assistant-mpgbhts4cec2050f.sel3.cloudtype.app/
         run: |
-          curl -s -o /dev/null -w "%{http_code}" https://port-0-law-assistant-mpgbhts4cec2050f.sel3.cloudtype.app/
+          # 배포 직후 1~2분은 404 가 정상이라 약 4분 동안 다시 확인하고, 그래도 200 이 아니면 실패로 끝낸다(실패해야 알림이 간다)
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /dev/null -m 30 -w "%{http_code}" "$APP_URL" || true)
+            echo "$i번째 확인: HTTP $code"
+            if [ "$code" = "200" ]; then exit 0; fi
+            if [ "$i" -lt 5 ]; then sleep "${RETRY_WAIT:-60}"; fi
+          done
+          echo "::error::운영 사이트가 열리지 않습니다(HTTP $code). https://cloudtype.io 에서 law-assistant 가 중지됐는지 보고 시작을 누르세요."
+          exit 1
