@@ -463,5 +463,20 @@ class RealSheetFindingsTests(Base):
         self.assertIn('2개 있어', why)
 
 
+class SpecDigitsTests(unittest.TestCase):
+    def test_zeros_after_the_decimal_point_are_kept(self):
+        import quantity_summary as q
+        self.assertNotEqual(q._spec('t=1.05'), q._spec('t=1.5'))
+        self.assertNotEqual(q._spec('0.05'), q._spec('0.5'))
+        self.assertEqual(q._spec('25-18-080'), q._spec('25-18-80'))
+
+    def test_a_similar_spec_does_not_take_the_item_of_an_exact_match(self):
+        import quantity_summary as q
+        summary = {'items': [{'공종': '콘크리트', '규격': '25-18-80', '단위': 'M3', 'per_type': {'A': {'unit_qty': 2.0}}}]}
+        mat = [{'공종': '콘크리트', '규격': '25-16-80', '단위': 'M3', '수량': 1.0}, {'공종': '콘크리트', '규격': '25-18-80', '단위': 'M3', '수량': 2.0}]
+        rows = q.compare_material_to_type(mat, summary, {'name': 'A'})['rows']
+        self.assertEqual([r['판정'] for r in rows], ['집계에 없음', '일치'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

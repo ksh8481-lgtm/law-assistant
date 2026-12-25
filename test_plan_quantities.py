@@ -492,5 +492,13 @@ class LengthLabelTests(unittest.TestCase):
         self.assertEqual(pq.compare_labels([self.page(items, self.labels(('U형수로', 10.0)))]), [])        # '수로'는 'U형수로'의 일부일 뿐 같은 항목이 아니다
 
 
+class TypeLetterTests(unittest.TestCase):
+    def test_type_letters_must_match_completely(self):
+        self.assertTrue(pq._spec_in('TYPE-A', '집수정 TYPE-A L=3'))
+        self.assertTrue(pq._spec_in('TYPE-A', '집수정(Type A)'))
+        self.assertFalse(pq._spec_in('TYPE-A', '집수정 TYPE-AB'))
+        self.assertFalse(pq._spec_in('TYPE-A', '집수정 TYPE-A1'))
+
+
 if __name__ == '__main__':
     unittest.main()

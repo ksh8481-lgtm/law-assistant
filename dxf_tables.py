@@ -48,7 +48,9 @@ def _decode(raw):
     m = re.search(rb'\$DWGCODEPAGE\s*\r?\n\s*3\s*\r?\n\s*([A-Za-z0-9_\-]+)', raw)
     cp = (m.group(1).decode('ascii', 'ignore').upper() if m else '')
     enc = {'ANSI_1252': 'cp1252', 'ANSI_932': 'cp932', 'ANSI_936': 'gbk', 'ANSI_950': 'cp950'}.get(cp, 'cp949')
-    return raw.decode(enc, errors='replace')
+    other, utf8 = raw.decode(enc, errors='replace'), raw.decode('utf-8', errors='replace')
+    # UTF-8 도면(AutoCAD 2007 이후)에 깨진 바이트가 조금 섞인 경우: 전체를 cp949 로 읽으면 한글이 모두 깨진다(실측: 19개 중 8개). 덜 깨지는 쪽을 쓴다
+    return utf8 if utf8.count('\ufffd') < other.count('\ufffd') else other
 
 
 def _iter_pairs(text):
@@ -795,6 +797,12 @@ def split_sheets(tables_pos, texts, fallback_title, callouts_pos=()):
 
 
 _CACHE = {}
+_SPECS = {}                                                        # 파일 경로 -> 연장·천공 지름 표기(작업마다 임시 파일 경로가 달라 섞이지 않는다)
+
+
+def take_specs(path):
+    """read_sheets 가 읽어 둔 연장·천공 지름 표기를 꺼내고 메모리에서 지운다."""
+    return _SPECS.pop(path, None)
 
 
 def clear_cache():
@@ -829,6 +837,8 @@ def _read_pages(path, fallback_title):
     del raw
     segs, texts = flatten(entities, blocks)
     del entities, blocks
+    import drawing_specs
+    _SPECS[path] = drawing_specs.extract(texts)                       # 표가 없는 도면(평면도 등)도 연장·천공 지름 표기는 쓴다
     found = []
     tindex = _TextIndex(texts)
     for g in _grid_tables(segs, texts):

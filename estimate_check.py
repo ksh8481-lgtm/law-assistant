@@ -12,6 +12,8 @@
 - 합계·소계 줄은 계산에서 빼고, 물량산출서에서 같은 품목이 여러 줄이면 수량을 합산한다(줄마다 '계'가 따로 있는 서식은 이중 합산으로 보일 수 있어 결과에 '여러 줄 합산'을 표시한다).
 - 법정 경비 요율(산재·고용보험료, 안전관리비 등)은 해마다 고시가 바뀌므로 여기서 판정하지 않는다(숫자를 기억에 의존해 쓰지 않는다).
 """
+from collections import Counter
+from decimal import Decimal, ROUND_HALF_UP
 import difflib
 import hashlib
 import math
@@ -29,6 +31,7 @@ SUM_TOL = 3.5           # 재료비+노무비+경비 = 합계: 세 칸의 절사
 PRICE_REL_TOL = 0.005   # 같은 품목 단가 불일치 허용 비율
 QTY_ABS_TOL = 0.005     # 수량 일치 허용(소수 둘째 자리 반올림 차이)
 QTY_REL_TOL = 0.001
+ROUND_MAX_PCT = 5.0       # 반올림 차이로 따로 묶을 최대 차이율(%). 1 <-> 1.4 처럼 작은 수의 큰 차이는 '수량 차이'에 남긴다
 FUZZY_MIN = 0.92        # 비슷한 이름으로 볼 최소 유사도
 FUZZY_MAX_PAIRS = 250000  # 짝이 없는 항목끼리 이름 유사도를 비교할 최대 쌍 수(넘으면 건너뛰고 알린다)
 LIST_LIMIT = 40         # 마크다운 표에 싣는 줄 수(나머지는 개수만)
@@ -308,7 +311,7 @@ def check_estimate(tables):
             q, pr, am = r['qty'], r['price'], r['amount']
             where = {'sheet': t['sheet'], 'row': r['row'], 'name': r['name'], 'spec': r['spec']}
             comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) is not None and am.get(g) is not None]
-            factor = 0.01 if r['unit'].strip() == '%' else 1.0         # 요율 줄(부가가치세·조달수수료 등)은 수량 칸이 % 값이다(10 = 10%)
+            factor = 0.01 if r['unit'].strip() in ('%', '％') else 1.0         # 요율 줄(부가가치세·조달수수료 등)은 수량 칸이 % 값이다(10 = 10%)
             note = ' x 1/100(요율)' if factor != 1.0 else ''
             if q is not None:
                 for g in comps:
@@ -334,7 +337,7 @@ def check_estimate(tables):
             if tprice is None and comps:
                 tprice = sum(pr[g] for g in comps)
             # 같은 이름이어도 '식'(일식)·'%'(요율) 줄은 줄마다 금액·기준 금액이 다른 것이 정상이라 단가 일치 검사에서 뺀다
-            if r['name'] and tprice is not None and q and r['unit'].strip() not in ('식', '%'):
+            if r['name'] and tprice is not None and q and r['unit'].strip() not in ('식', '%', '％'):
                 by_key.setdefault(norm_key(r), []).append((r, tprice))
         for key, items in by_key.items():
             prices = [p for _, p in items]
@@ -376,7 +379,9 @@ def norm_text(s):
     s = str(s or '').lower()
     s = (s.replace('㎥', 'm3').replace('㎡', 'm2').replace('m³', 'm3').replace('m²', 'm2')
           .replace('㎏', 'kg').replace('㎜', 'mm').replace('㎝', 'cm').replace('㎞', 'km'))
-    return re.sub(r'[\s()\[\]{}「」『』·ㆍ,\.\-_/*]', '', s)
+    s = re.sub(r'(?<=\d)\s*[×*]\s*(?=\d)', 'x', s)                      # 300×300 = 300*300 = 300x300
+    # 숫자 사이의 점은 소수점이라 남긴다. 지우면 t=1.5 와 t=15 가 같은 품목으로 합산돼 서로 상쇄된 차이가 '일치'로 나온다
+    return re.sub(r'[\s()\[\]{}「」『』·ㆍ,\-_/*]|(?<!\d)\.|\.(?!\d)', '', s)
 
 
 NUMBERING_RE = re.compile(r'^\s*(?:[a-z가나다라마바사아자차카타파하](?:-\d+)?[.)]\s+|[a-z]-\d+\s+|\d+(?:-\d+)?[.)](?!\d)\s*)')     # 소문자·가나다 순번 글자 뒤에는 공백이 있어야 번호다(대문자 코드 'P.C관'·'A-1 옹벽'·'H-100'은 이름의 일부)
@@ -402,7 +407,7 @@ def aggregate(tables):
     agg = {}
     for t in tables:
         for r in t['rows']:
-            if r['is_total'] or not r['name'] or r['qty'] is None or r['unit'].strip() == '%':      # 요율 줄은 수량이 아니라 % 값이다
+            if r['is_total'] or not r['name'] or r['qty'] is None or r['unit'].strip() in ('%', '％'):      # 요율 줄은 수량이 아니라 % 값이다
                 continue
             k = norm_key(r)
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
@@ -416,29 +421,151 @@ def _qty_equal(a, b):
     return d <= QTY_ABS_TOL or d <= QTY_REL_TOL * max(abs(a), abs(b))
 
 
+# 한 글자만 달라도 다른 품목인 말. 이름이 길면 글자 유사도로는 걸러지지 않는다('옹벽 콘크리트 타설(좌측)' <-> '(우측)' 0.94)
+DISTINCT_RE = re.compile(r'좌측|우측|좌안|우안|상부|하부|상행|하행|상류|하류|내측|외측|내부|외부|전면|후면|재설치|설치|철거|해체')
+TYPE_RE = re.compile(r'(?:type|타입)[\s\-_]*([a-z0-9]+)|(?<![a-z0-9])([a-z])[\s\-]*(?:형|type|타입)', re.I)
+
+
+def _numbers(text):
+    t = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', str(text or ''))
+    return tuple(float(n) for n in re.findall(r'\d+(?:\.\d+)?', t))
+
+
+def _identity(item):
+    """비슷한 이름끼리 짝지을 때 반드시 같아야 하는 것: 이름·규격 속 숫자, TYPE 글자, 좌우·상하·설치/철거 같은 구별 말."""
+    text = f'{strip_numbering(item["name"])} {item["spec"] or ""}'
+    return (_numbers(text), tuple((a or b).lower() for a, b in TYPE_RE.findall(text)), tuple(sorted(DISTINCT_RE.findall(re.sub(r'\s+', '', text)))))
+
+
+def _spec_relation(p):
+    """이름은 같고 규격이 다른 짝의 규격 비교: 숫자·TYPE 이 다르면 다른 규격, 같으면 표기 차이로 본다."""
+    a, b = str(p['spec'] or '').strip(), str(p['spec_qty'] or '').strip()
+    if not a or not b:
+        return '한쪽이 빈 칸'
+    if _identity({'name': '', 'spec': a}) != _identity({'name': '', 'spec': b}):
+        return '**규격이 다름**'
+    wa, wb = (set(re.findall(r'[가-힣]{2,}', v)) for v in (a, b))
+    return '**규격이 다를 수 있음**' if wa and wb and not wa & wb else '표기만 다름'          # '도장'과 '아연도금'처럼 숫자 없이 말이 다른 규격
+
+
+def _is_rounding(p):
+    """산출서 수량을 내역서에 적힌 소수 자릿수로 반올림하면 내역서 수량과 똑같은가(36 <-> 36.06). 내역서가 0이거나 여러 줄 합산이면 판단하지 않는다."""
+    e, q = p['qty_est'], p['qty_qty']
+    if p['lines_est'] != 1 or not e or not q or (e < 0) != (q < 0) or abs(p['diff_pct']) > ROUND_MAX_PCT + 1e-6:
+        return False
+    de = Decimal(repr(round(abs(e), 6))).normalize()
+    dq = Decimal(repr(round(abs(q), 6)))
+    places = max(0, -de.as_tuple().exponent)
+    return dq.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP) == de
+
+
+# ---- 이름은 다르지만 수량이 같은 항목(추정)
+SAME_WORDS = (('rockbolt', '락볼트'), ('록볼트', '락볼트'), ('윙카', '윙커'), ('방진막', '방진망'), ('판넬', '판'), ('패널', '판'), ('깍기', '깎기'))
+COMMON_WORDS_RE = re.compile(r'재설치|설치|해체|철거|제작|운반|타설|구입|이동|시공|현장|보통|및|기타')      # 어느 공종에나 붙는 말은 같은 항목이라는 근거가 되지 않는다
+# 양쪽에 다 적혀 있는데 겹치는 것이 없으면 다른 항목인 말의 묶음
+CONFLICT_RES = tuple(re.compile(p) for p in (r'토사|풍화암|리핑암|발파암|연암|경암', r'운반|타설|천공|상차|파쇄|구입|깨기|깎기|터파기|되메우기|쌓기', r'좌측|우측|좌안|우안|상부|하부|상행|하행|상류|하류|내측|외측|내부|외부|전면|후면',
+                                             r'기초|옹벽|측구|집수정|맨홀|암거|교대|교각', r'(?<![\d.x])\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)+',
+                                             r'(?<!\d)\d{2}-\d{2}-\d{1,3}(?!\d)', r'(?<![a-z])[dh]\d{2}(?!\d)', r'type-?[a-z0-9]+'))
+UNIT_GROUPS = {'m3': 'm3', 'm2': 'm2', 'm': 'm', 'ton': 'ton', 't': 'ton', '톤': 'ton', 'kg': 'kg', **{u: '개수' for u in ('ea', '개', '개소', '본', '주', '대', '포', '포대', '조', '경간', '공', '매')}}
+
+
+def _words(item):
+    t = norm_text(f'{strip_numbering(item["name"])} {item["spec"] or ""}')
+    for a, b in SAME_WORDS:
+        t = t.replace(a, b)
+    return t
+
+
+def _conflict_marks(item):
+    t = re.sub(r'\s+', '', f'{strip_numbering(item["name"])}|{item["spec"] or ""}').lower().replace('깍기', '깎기')
+    t = re.sub(r'(?<=\d)[×*](?=\d)', 'x', re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', t))
+    return [{re.sub(r'-0+(?=\d)', '-', m) for m in rx.findall(t)} for rx in CONFLICT_RES]
+
+
+def _pair_by_quantity(ests, qtys):
+    """짝이 없는 항목 가운데 수량이 같고(반올림 포함) 단위 종류가 같고 이름에 같은 말이 있는 것 -> [(내역서 번호, 산출서 번호)].
+    내역서 항목마다 가장 좋은 산출서 후보가 하나뿐이고, 그 산출서 항목에게도 가장 좋은 후보일 때만 짝짓는다. 산출서 한 줄을 내역서가 '구입'과 '설치'로
+    나눠 적는 일이 흔해, 똑같이 좋은 내역서 항목이 여럿이면 모두 그 줄과 짝짓는다. 수량이 같은 것만 찾으므로 수량이 틀린 항목은 목록에 그대로 남는다."""
+    def info(it):
+        return UNIT_GROUPS.get(norm_text(it['unit'])), _words(it), _conflict_marks(it)
+    ie, iq = [info(e) for e in ests], [info(q) for q in qtys]
+    score = {}
+    for i, e in enumerate(ests):
+        if ie[i][0] is None or (abs(e['qty']) <= 1 and e['qty'] == round(e['qty'])):      # 1개소 같은 수량은 우연히 같을 수 있어 근거가 되지 않는다
+            continue
+        for j, q in enumerate(qtys):
+            if ie[i][0] != iq[j][0] or not (_qty_equal(e['qty'], q['qty']) or _is_rounding(_pair(e, q))):
+                continue
+            if any(a and b and not a & b for a, b in zip(ie[i][2], iq[j][2])):
+                continue
+            # 흔한 말과 숫자를 뺀 자리는 서로 다른 글자로 끊는다: 떨어져 있던 말이 붙지 않고, '1.0x1.0' 같은 숫자가 이름보다 길게 잡히지 않는다
+            a, b = (re.sub(r'[^가-힣a-z]+', cut, COMMON_WORDS_RE.sub(cut, w)) for w, cut in ((ie[i][1], '\x01'), (iq[j][1], '\x02')))
+            m = difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match(0, len(a), 0, len(b))
+            common = a[m.a:m.a + m.size]
+            letters = len(re.findall(r'[가-힣a-z]', common))
+            if letters < (3 if abs(e['qty']) < 10 else 2) or not re.search(r'[가-힣]{2}|[a-z]{3}', common):
+                continue
+            score[i, j] = (letters, len(set(_numbers(e['spec'])) & set(_numbers(q['spec']))), bool(q.get('applied')))
+    pairs = []
+    while True:
+        best_e, best_q = {}, {}
+        for (i, j), sc in score.items():
+            best_e.setdefault(i, []).append((sc, j))
+            best_q.setdefault(j, []).append((sc, i))
+        def top(lst):
+            lst = sorted(lst, reverse=True)
+            return lst[0][1] if len(lst) == 1 or lst[0][0] > lst[1][0] else None
+        new = [(i, top(l)) for i, l in best_e.items()]
+        new = [(i, j) for i, j in new if j is not None and score[i, j] == max(best_q[j])[0]]
+        if not new:
+            return sorted(pairs)
+        pairs += new
+        ue, uq = {i for i, _ in new}, {j for _, j in new}
+        score = {k: v for k, v in score.items() if k[0] not in ue and k[1] not in uq}
+
+
+def _is_unit_cost_sheet(name):
+    """단가를 만드는 시트(일위대가·중기사용료·노임 등)인가. 이 시트의 수량은 품셈 수량이라 공사 물량과 비교하면 안 된다."""
+    n = _norm_label(name)
+    return '내역' not in n and re.search(r'일위대가|중기|노임|단가|산근', n) is not None
+
+
 def compare_quantities(est_tables, qty_tables):
     """내역서(est)와 물량산출서(qty)의 수량 대조. 결과는 분류별 목록."""
-    est = aggregate(est_tables)
+    main_tables = [t for t in est_tables if not _is_unit_cost_sheet(t['sheet'])]
+    skipped_sheets = sorted({t['sheet'].strip() for t in est_tables if _is_unit_cost_sheet(t['sheet'])}) if main_tables else []
+    est = aggregate(main_tables or est_tables)
+    # 단위수량·산출근거 시트는 1개소·1m당 수량이나 계산 과정이라 총 물량과 비교하지 않는다(다른 시트가 있을 때만 뺀다)
+    totals = [t for t in qty_tables if not re.search(r'단위수량|산출근거', _norm_label(t['sheet']))]
+    skipped_qty = sorted({t['sheet'].strip() for t in qty_tables if t not in totals}) if totals else []
+    qty_tables = totals or qty_tables
     applied = [t for t in qty_tables if APPLIED_SHEET_RE.search(t['sheet'])]
     applied_info = None
     if applied:
         # '내역서 적용수량' 시트는 각 공종 집계표 수량을 내역서용으로 옮겨 적은 시트다. 그 시트에 있는 품목은 그 시트 값만 쓰고
         # 원본 집계표와 더하지 않는다(같은 수량이 두 번 합산돼 2배·3배 차이로 나왔다).
         qa = aggregate(applied)
+        for a in qa.values():
+            a['applied'] = True
         qo = aggregate([t for t in qty_tables if not APPLIED_SHEET_RE.search(t['sheet'])])
         qty = dict(qo)
         qty.update(qa)
         applied_info = {'sheets': sorted({f'{t.get("file", "")} / {t["sheet"]}' for t in applied}), 'items': len(qa), 'replaced': len(set(qa) & set(qo))}
     else:
         qty = aggregate(qty_tables)
-    res = {'equal': [], 'diff': [], 'unit_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'applied': applied_info}
+    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': []}
+
+    def put(e, q):
+        p = _pair(e, q)
+        res['equal' if _qty_equal(e['qty'], q['qty']) else 'rounding' if _is_rounding(p) else 'diff'].append(p)
+
     used_q = set()
     est_rest = []
     for k, e in est.items():
         q = qty.get(k)
         if q is not None:
             used_q.add(k)
-            (res['equal'] if _qty_equal(e['qty'], q['qty']) else res['diff']).append(_pair(e, q))
+            put(e, q)
         else:
             est_rest.append((k, e))
     # 내역서만 순번('a. ', 'b-2 ')을 붙이는 서식: 같은 이름으로 못 짝지은 것 중, 순번을 떼면 양쪽에 정확히 하나씩일 때만 짝짓는다
@@ -454,7 +581,7 @@ def compare_quantities(est_tables, qty_tables):
         if len(bare_e[bk]) == 1 and len(bare_q.get(bk, [])) == 1 and bare_q[bk][0][0] not in used_q:
             kq, q = bare_q[bk][0]
             used_q.add(kq)
-            (res['equal'] if _qty_equal(e['qty'], q['qty']) else res['diff']).append(_pair(e, q))
+            put(e, q)
         else:
             est_rest2.append((k, e))
     est_rest = est_rest2
@@ -471,6 +598,41 @@ def compare_quantities(est_tables, qty_tables):
             res['unit_diff'].append(_pair(e, cand[0][1]))
         else:
             still.append((k, e))
+    # 이름·단위는 같고 규격 표기만 다른 경우: 그 이름·단위가 양쪽 문서 전체에 하나씩뿐일 때만 '추정'으로 짝짓는다.
+    # (이미 짝지은 품목까지 세어야 한다. D300 이 짝지어진 뒤 남은 D400 과 D500 을 같은 품목으로 보면 안 된다)
+    def name_unit(item):
+        b = _bare_key(item)
+        return (b[0], b[2])
+    # 먼저 규격 속 숫자가 똑같고 양쪽에 하나씩뿐인 것: '장비사용, 무근구조물(25-18-8)' <-> '25-18-8' (같은 이름이 여러 개여도 어느 줄인지 정해진다)
+    def spec_id(item):
+        ident = _identity({'name': '', 'spec': item['spec']})
+        return name_unit(item) + ident if ident[0] else None
+    ids_e = Counter(spec_id(e) for e in est.values())
+    ids_all_q = Counter(spec_id(q) for q in qty.values())
+    q_by_id = {spec_id(q): (kq, q) for kq, q in qty.items() if kq not in used_q}
+    rest = []
+    for k, e in still:
+        i = spec_id(e)
+        if i and i[0] and ids_e[i] == 1 and ids_all_q[i] == 1 and i in q_by_id:
+            kq, q = q_by_id[i]
+            used_q.add(kq)
+            res['spec_diff'].append(_pair(e, q))
+        else:
+            rest.append((k, e))
+    still = rest
+    count_e = Counter(name_unit(e) for e in est.values())
+    count_q = Counter(name_unit(q) for q in qty.values())
+    q_by_name = {name_unit(q): (kq, q) for kq, q in qty.items() if kq not in used_q}
+    rest = []
+    for k, e in still:
+        nu = name_unit(e)
+        if nu[0] and count_e[nu] == 1 and count_q[nu] == 1 and nu in q_by_name:
+            kq, q = q_by_name[nu]
+            used_q.add(kq)
+            res['spec_diff'].append(_pair(e, q))
+        else:
+            rest.append((k, e))
+    still = rest
     # 비슷한 이름(오타·표기 차이) - 확신하지 않는다: '추정'으로만 표시
     # 단위가 같을 때만 짝짓고(단위가 다르면 서로 다른 항목으로 남겨 보여 준다), 입력 순서와 무관하게 유사도가 가장 높은 쌍부터 1:1 로 짝짓는다.
     rest_q = [(kq, q) for kq, q in qty.items() if kq not in used_q]
@@ -480,9 +642,11 @@ def compare_quantities(est_tables, qty_tables):
         res['only_estimate'] = [e for _k, e in still]
     else:
         cands = []
+        ids_q = [_identity(q) for _kq, q in rest_q]
         for ei, (k, e) in enumerate(still):
+            id_e = _identity(e)
             for qi, (kq, q) in enumerate(rest_q):
-                if k[2] != kq[2]:
+                if k[2] != kq[2] or id_e != ids_q[qi]:               # 숫자·TYPE·좌우가 다르면 글자가 아무리 비슷해도 다른 품목이다(D300 <-> D800)
                     continue
                 sm = difflib.SequenceMatcher(None, k[0] + '|' + k[1], kq[0] + '|' + kq[1])
                 if sm.real_quick_ratio() < FUZZY_MIN or sm.quick_ratio() < FUZZY_MIN:
@@ -502,7 +666,17 @@ def compare_quantities(est_tables, qty_tables):
             res['similar'].append(p)
             used_q.add(rest_q[qi][0])
         res['only_estimate'] = [e for ei, (_k, e) in enumerate(still) if ei not in taken_e]
-    res['only_quantity'] = [q for k, q in qty.items() if k not in used_q]
+    rest_q = [(kq, q) for kq, q in qty.items() if kq not in used_q]
+    if len(res['only_estimate']) * len(rest_q) <= FUZZY_MAX_PAIRS:
+        found = _pair_by_quantity(res['only_estimate'], [q for _k, q in rest_q])
+        res['same_qty'] = [_pair(res['only_estimate'][i], rest_q[j][1]) for i, j in found]
+        used_q.update(rest_q[j][0] for _i, j in found)
+        gone = {i for i, _j in found}
+        res['only_estimate'] = [e for i, e in enumerate(res['only_estimate']) if i not in gone]
+    # 짝이 없는 '식' 줄(공종 제목·보험료·이윤 등)은 물량산출서에 나오지 않는 것이 보통이라 목록에 섞지 않고 개수만 알린다
+    res['lump'] = [e for e in res['only_estimate'] if _norm_label(e['unit']) in ('식', '일식')]
+    res['only_estimate'] = [e for e in res['only_estimate'] if _norm_label(e['unit']) not in ('식', '일식')]
+    res['only_quantity'] = sorted((q for k, q in qty.items() if k not in used_q), key=lambda q: not q.get('applied'))      # 내역서로 옮길 '적용수량' 시트의 항목을 먼저
     return res
 
 
@@ -746,12 +920,18 @@ def to_markdown(res, limit=LIST_LIMIT):
     if c is not None:
         lines.append('')
         lines.append('**② 물량산출서 ↔ 내역서 수량 대조** (품명·규격·단위가 같은 항목끼리 비교)')
-        lines.append(f'- 일치 {len(c["equal"])}개 · 수량 차이 {len(c["diff"])}개 · 단위만 다름 {len(c["unit_diff"])}개 · 이름이 비슷해 짝지은 것(확인 필요) {len(c["similar"])}개 · 내역서에만 있음 {len(c["only_estimate"])}개 · 물량산출서에만 있음 {len(c["only_quantity"])}개')
+        lines.append(f'- 일치 {len(c["equal"])}개 · 수량 차이 {len(c["diff"])}개 · 반올림 차이로 보임 {len(c["rounding"])}개 · 단위만 다름 {len(c["unit_diff"])}개 · 이름은 같고 규격이 다름(확인 필요) {len(c["spec_diff"])}개 · 이름이 비슷해 짝지은 것(확인 필요) {len(c["similar"])}개 · 이름은 다르지만 수량이 같은 것(추정) {len(c["same_qty"])}개 · 내역서에만 있음 {len(c["only_estimate"])}개 · 물량산출서에만 있음 {len(c["only_quantity"])}개')
         if c.get('applied'):
             ap = c['applied']
             more = ' 외 %d개' % (len(ap['sheets']) - 3) if len(ap['sheets']) > 3 else ''
             lines.append(f'- 물량산출서에 "내역서 적용수량" 시트({_md_cell(", ".join(ap["sheets"][:3]))}{more})가 있어, 그 시트에 있는 품목 {ap["items"]:,}개는 그 시트 값만 내역서와 비교했습니다(다른 시트의 같은 품목 {ap["replaced"]:,}개는 더하지 않음). 그 시트에 없는 품목은 다른 시트의 값으로 비교합니다.')
-        multi = [p for p in c['equal'] + c['diff'] if p['lines_qty'] > 1]
+        if c.get('skipped_sheets'):
+            lines.append(f'- 내역서 파일의 단가 시트({_md_cell(", ".join(c["skipped_sheets"][:6]))})는 공사 물량이 아니라서 이 대조에서 뺐습니다.')
+        if c.get('skipped_qty_sheets'):
+            lines.append(f'- 물량산출서의 단위수량·산출근거 시트({_md_cell(", ".join(c["skipped_qty_sheets"][:6]))})는 총 물량이 아니라서 이 대조에서 뺐습니다.')
+        if c.get('lump'):
+            lines.append(f'- 물량산출서에서 짝을 찾지 못한 "식" 단위 항목 {len(c["lump"])}개(공종 제목·보험료·이윤·검토비 등)는 아래 목록에 싣지 않았습니다.')
+        multi = [p for p in c['equal'] + c['diff'] + c['rounding'] if p['lines_qty'] > 1]
         if multi:
             lines.append(f'- 참고: 물량산출서에서 같은 품목이 여러 줄이라 합산한 항목이 {len(multi)}개입니다(줄마다 "계"가 따로 있는 서식이면 이중 합산으로 보일 수 있으니 차이가 큰 항목은 원본을 확인하세요).')
         if c['diff']:
@@ -762,15 +942,36 @@ def to_markdown(res, limit=LIST_LIMIT):
                 lines.append(f'| {_md_cell(nm)} | {_md_cell(p["unit_est"])} | {fmt(p["qty_est"])} | {fmt(p["qty_qty"])} | {fmt(p["diff"])} ({p["diff_pct"]:+.1f}%) | 내역서 {p["where_est"]} / 산출서 {p["where_qty"]} |')
             if len(rows) > limit:
                 lines.append(f'\n(앞의 {limit}개만 표시, {len(rows) - limit}개 더 있음)')
+        if c['rounding']:
+            lines += ['', '반올림 차이로 보이는 항목(산출서 수량을 내역서의 소수 자릿수로 반올림하면 같음):', '', '| 품명(규격) | 단위 | 내역서 | 물량산출서 | 위치 |', '|---|---|---|---|---|']
+            for p in c['rounding'][:limit]:
+                nm = p['name'] + (f' ({p["spec"]})' if p['spec'] else '')
+                lines.append(f'| {_md_cell(nm)} | {_md_cell(p["unit_est"])} | {fmt(p["qty_est"])} | {fmt(p["qty_qty"])} | 내역서 {_md_cell(p["where_est"])} / 산출서 {_md_cell(p["where_qty"])} |')
+            if len(c['rounding']) > limit:
+                lines.append(f'\n(앞의 {limit}개만 표시, {len(c["rounding"]) - limit}개 더 있음)')
         if c['unit_diff']:
             lines += ['', '이름·규격은 같은데 단위가 다른 항목:', '', '| 품명(규격) | 내역서 | 물량산출서 |', '|---|---|---|']
             for p in c['unit_diff'][:limit]:
                 nm = p['name'] + (f' ({p["spec"]})' if p['spec'] else '')
                 lines.append(f'| {_md_cell(nm)} | {fmt(p["qty_est"])} {_md_cell(p["unit_est"])} | {fmt(p["qty_qty"])} {_md_cell(p["unit_qty"])} |')
+        if c['spec_diff']:
+            rows = sorted(c['spec_diff'], key=lambda p: (_qty_equal(p['qty_est'], p['qty_qty']), -abs(p['diff_pct'])))      # 수량까지 다른 것을 먼저
+            lines += ['', '이름·단위는 같은데 규격이 달라 짝을 **추정**한 것("규격이 다름"은 어느 한쪽의 규격 오기이거나 서로 다른 품목일 수 있으니 원본 확인 필요):', '', '| 품명 | 규격(내역서 / 산출서) | 규격 비교 | 수량(내역서 / 산출서) | 수량 비교 | 위치 |', '|---|---|---|---|---|---|']
+            for p in rows[:limit]:
+                same = '같음' if _qty_equal(p['qty_est'], p['qty_qty']) else '반올림 차이로 보임' if _is_rounding(p) else '다름'
+                lines.append(f'| {_md_cell(p["name"])} | {_md_cell(p["spec"]) or "(빈 칸)"} / {_md_cell(p["spec_qty"]) or "(빈 칸)"} | {_spec_relation(p)} | {fmt(p["qty_est"])} / {fmt(p["qty_qty"])} ({_md_cell(p["unit_est"])}) | {same} | 내역서 {_md_cell(p["where_est"])} / 산출서 {_md_cell(p["where_qty"])} |')
+            if len(rows) > limit:
+                lines.append(f'\n(앞의 {limit}개만 표시, {len(rows) - limit}개 더 있음)')
         if c['similar']:
             lines += ['', '이름이 약간 달라 같은 항목으로 **추정**한 것(사람이 확인 필요):', '', '| 내역서 품명(규격) | 물량산출서 품명(규격) | 수량(내역서 / 산출서) | 유사도 |', '|---|---|---|---|']
             for p in c['similar'][:limit]:
                 lines.append(f'| {_md_cell(p["name"])} {_md_cell(p["spec"])} | {_md_cell(p["name_qty"])} {_md_cell(p["spec_qty"])} | {fmt(p["qty_est"])} / {fmt(p["qty_qty"])} ({_md_cell(p["unit_est"])}) | {p["similarity"]} |')
+        if c['same_qty']:
+            lines += ['', '이름은 다르지만 수량이 같고 이름에 같은 말이 있어 같은 항목으로 **추정**한 것(수량이 우연히 같은 다른 항목일 수 있음):', '', '| 내역서 품명(규격) | 물량산출서 품명(규격) | 수량(내역서 / 산출서) | 위치 |', '|---|---|---|---|']
+            for p in c['same_qty'][:limit]:
+                lines.append(f'| {_md_cell(p["name"])} {_md_cell(p["spec"])} | {_md_cell(p["name_qty"])} {_md_cell(p["spec_qty"])} | {fmt(p["qty_est"])} {_md_cell(p["unit_est"])} / {fmt(p["qty_qty"])} {_md_cell(p["unit_qty"])} | 내역서 {_md_cell(p["where_est"])} / 산출서 {_md_cell(p["where_qty"])} |')
+            if len(c['same_qty']) > limit:
+                lines.append(f'\n(앞의 {limit}개만 표시, {len(c["same_qty"]) - limit}개 더 있음)')
         if c.get('fuzzy_skipped'):
             lines += ['', f'- ⚠️ 짝이 없는 항목이 너무 많아 이름이 비슷한 항목 찾기는 건너뛰었습니다. 아래 "한쪽에만 있음" 목록에 오타·표기 차이로 짝이 안 맞은 항목이 섞여 있을 수 있습니다.']
         for key, title in (('only_estimate', '내역서에만 있고 물량산출서에서 찾지 못한 항목'), ('only_quantity', '물량산출서에만 있고 내역서에서 찾지 못한 항목')):

@@ -13,6 +13,7 @@ import drawing_tables as dt
 import dxf_tables as dxt
 import plan_quantities as pq
 import plan_bill as pb
+import drawing_specs
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -252,6 +253,12 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
         pages, aborted = read_all_pages(tasks, notes, progress, read_page, workers, skipped=no_qty) if tasks else ([], None)
     finally:
         dxt.clear_cache()
+        spec_pages = []
+        for d in drawing_inputs:
+            dpath = d['path'] if isinstance(d, dict) else d
+            sp = dxt.take_specs(dpath)
+            if sp:
+                spec_pages.append({'file': (d.get('name') if isinstance(d, dict) else None) or os.path.basename(str(dpath)), 'specs': sp})
     if any(p.get('source') == 'dxf' for p in pages):
         notes.append('DXF 도면의 철근 상세도 표기는 직경·길이·본수가 한 줄에 모두 적힌 것(예: H16 L=5,200 N=14)만 비교했습니다. 번호(①)가 도형 안에 있어 읽지 못하므로, 직경·길이·본수가 모두 같은 철근표 줄이 있으면 일치로 보고 하나만 다른 줄이 딱 하나일 때만 불일치로 지적했습니다(그 밖의 표기는 확인 불가). 일부만 적힌 표기와 그림으로 된 표기는 비교하지 않았습니다.')
     if progress:
@@ -318,7 +325,12 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
             result['bill'].append({'sheet': s['sheet'], 'rows': qs.compare_summary_to_bill(s['summary'], rows)})
         elif bill_tables:
             result['bill'].append({'sheet': s['sheet'], 'rows': None})
-    result['markdown'] = to_markdown(result)
+    if spec_pages:
+        try:
+            result['specs'] = drawing_specs.compare(spec_pages, quantity_inputs, estimate_inputs)
+        except Exception as e:
+            notes.append(f'도면의 연장·천공 지름 표기를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
+    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs'))) if x)
     return result
 
 
