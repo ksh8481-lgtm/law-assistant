@@ -847,6 +847,11 @@ def _read_pages(path, fallback_title):
         if t:
             found.append((t, ((g['xs'][0] + g['xs'][-1]) / 2, (g['ys'][0] + g['ys'][-1]) / 2)))
     found.sort(key=lambda tp: (-round(tp[0]['y'], 3), tp[0]['x']))
+    import drawing_units
+    try:
+        _SPECS[path]['units'] = drawing_units.extract([t for t, _ in found])
+    except Exception:                                                # 1m당 표를 못 읽어도 다른 도면 대조는 계속한다
+        _SPECS[path]['units'] = []
     for t, _ in found:
         t.pop('x', None)
         t.pop('y', None)
