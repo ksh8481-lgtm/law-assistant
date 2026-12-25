@@ -411,6 +411,11 @@ class SpreadsheetReadingTests(FlowBase):
         self.assertIn('385600', text)
         self.assertIn('120.5', text)
 
+    def test_upload_page_does_not_offer_old_xls(self):
+        html = appmod.app.test_client().get('/design_review').get_data(as_text=True)
+        self.assertNotRegex(html, r'accept="[^"]*\.xls[,"]')
+        self.assertIn('.xlsx로 저장해 올려 주세요', html)
+
     def test_old_xls_gets_a_clear_message(self):
         p = os.path.join(self.dir, 'o.xls')
         with open(p, 'wb') as f:

@@ -355,5 +355,20 @@ class CalloutTests(Base):
         self.assertTrue(any('2개는 비교하지 않았습니다' in w for w in page['warnings']))
 
 
+
+class MixedEncodingTests(unittest.TestCase):
+    def test_a_few_bad_bytes_do_not_garble_the_whole_utf8_drawing(self):
+        text = '0\nTEXT\n1\n표준횡단면도 수량집계표 낙석방지책\n' * 20
+        raw = text.encode('utf-8') + b'1\n\xc8\x91^M\xc8\x91\xed\xb7\x9d\xc8\n'
+        self.assertIn('수량집계표 낙석방지책', dxf_tables_decode(raw))
+        self.assertIn('수량집계표 낙석방지책', dxf_tables_decode(text.encode('cp949')))                 # 옛 도면(cp949)은 그대로 읽는다
+        self.assertIn('수량집계표 낙석방지책', dxf_tables_decode(text.encode('cp949') + b'1\n\xff\xff\n'))
+
+
+def dxf_tables_decode(raw):
+    import dxf_tables
+    return dxf_tables._decode(raw)
+
+
 if __name__ == '__main__':
     unittest.main()

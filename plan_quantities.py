@@ -130,6 +130,9 @@ def _spec_in(spec, label):
     s = re.sub(r'^d(?=\d)', '', s)
     if not s:
         return True
+    typed = re.fullmatch(r'type([a-z]+)', s.replace('-', ''))
+    if typed:                                                                          # TYPE-A 가 TYPE-AB 에 맞지 않게 유형 글자 전체를 비교한다(공백을 지우기 전 라벨에서)
+        return typed.group(1) in re.findall(r'type[\s\-_]*([a-z]+)(?![a-z\d])', str(label or '').lower())
     lab = re.sub(r'(?<![a-z])d(?=\d)', '', _norm_text(label))
     lab = lab.replace('-', '')
     s = s.replace('-', '')

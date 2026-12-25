@@ -222,7 +222,7 @@ def _spec(s):
     """규격 글자를 비교용으로 정리한다: 공백·대소문자·x/× 통일, 숫자 앞의 0 무시(25-18-080 == 25-18-80). 숫자 자체가 다르면(25-16 vs 25-18, 1100 vs 11000) 다른 규격이다."""
     t = norm(s).lower().replace('×', 'x')
     t = re.sub(r'[^0-9a-z가-힣x\-\.]', '', t)
-    return re.sub(r'\d+', lambda m: str(int(m.group(0))), t)
+    return re.sub(r'(?<![\d.])0+(?=\d)', '', t)                       # 소수점 뒤의 0 은 지우지 않는다(1.05 와 1.5 는 다른 규격)
 
 
 def _similar(a, b):
@@ -323,6 +323,7 @@ def compare_material_to_type(material, summary, t):
     out = {'type': t['name'], 'rows': [], 'notes': []}
     items = summary['items']
     used = set()
+    own = {(_kind(m['공종']), _spec(m['규격'])) for m in material}                 # 도면에 규격까지 똑같은 줄이 따로 있는 집계 항목은 비슷한 다른 규격이 가져가지 못하게 한다
     for m in material:
         kind, spec = _kind(m['공종']), _spec(m['규격'])
         best, best_score = None, 0.0
@@ -342,6 +343,8 @@ def compare_material_to_type(material, summary, t):
             if ik != kind:
                 if not (isp == spec and _similar(ik, kind) >= 0.66):                  # AI 가 글자를 잘못 읽은 경우(거푸집 -> 거부집)는 규격이 같으면 같은 공종으로 본다
                     continue
+            if isp != spec and (ik, isp) in own:
+                continue
             score = 1.0 if isp == spec else _similar(isp, spec)
             if score > best_score:
                 best, best_score = idx, score

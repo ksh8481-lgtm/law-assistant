@@ -665,5 +665,133 @@ class DuplicateAndAppliedSheetTests(Base):
         self.assertEqual(len(c['equal']), 1)
 
 
+class AccuracyTests(Base):
+    """2026-12-25: 소수점 규격 섞임, 반올림 거짓 경보, 규격 표기만 다른 항목."""
+    def cmp(self, est, qty):
+        def tab(name, rows):
+            p = self.path(name)
+            make_xlsx(p, {'s': [SIMPLE_HEAD] + rows})
+            return ec.load_tables(p)[0]
+        return ec.compare_quantities(tab('e.xlsx', [[n, s, u, q, 1, q] for n, s, u, q in est]), tab('q.xlsx', [[n, s, u, q, None, None] for n, s, u, q in qty]))
+
+    def test_decimal_point_in_spec_is_not_dropped(self):
+        c = self.cmp([('강판', 't=1.5', 'm2', 100), ('강판', 't=15', 'm2', 20)], [('강판', 't=1.5', 'm2', 90), ('강판', 't=15', 'm2', 30)])
+        self.assertEqual(c['equal'], [])                                   # 예전에는 120 = 120 '일치'로 상쇄됐다
+        self.assertEqual(len(c['diff']), 2)
+        self.assertEqual(ec.norm_text('A.B 1,200'), 'ab1200')
+        self.assertEqual(ec.norm_text('300×300'), ec.norm_text('300 * 300'))
+        self.assertNotEqual(ec.norm_text('30*0'), ec.norm_text('300'))
+
+    def test_rounding_is_separated_from_real_differences(self):
+        rounded = [(36, 36.06), (32, 32.15), (19, 18.79), (11, 10.6), (10.5, 10.45), (2, 1.9)]
+        real = [(1.72, 1.81), (0, 14.3), (1, 1.4), (36, 36.6), (100, 98), (0.5, 0.45)]
+        rows = rounded + real
+        c = self.cmp([(f'항목{chr(65 + i)}', None, 'm', e) for i, (e, _q) in enumerate(rows)], [(f'항목{chr(65 + i)}', None, 'm', q) for i, (_e, q) in enumerate(rows)])
+        self.assertEqual([(p['qty_est'], p['qty_qty']) for p in c['rounding']], rounded)
+        self.assertEqual([(p['qty_est'], p['qty_qty']) for p in c['diff']], real)
+
+    def test_spec_only_difference_is_an_estimate_and_needs_a_unique_name(self):
+        c = self.cmp([('a. 필터콘크리트', 't=30cm이상', 'm3', 10)], [('필터콘크리트', '30Cm이상', 'm3', 12)])
+        self.assertEqual([(p['qty_est'], p['qty_qty']) for p in c['spec_diff']], [(10, 12)])
+        self.assertEqual((c['equal'], c['diff'], c['only_estimate'], c['only_quantity']), ([], [], [], []))
+        # D300 이 짝지어진 뒤 남은 D400 과 D500 은 짝짓지 않는다
+        c = self.cmp([('관', 'D300', 'm', 5), ('관', 'D400', 'm', 7)], [('관', 'D300', 'm', 5), ('관', 'D500', 'm', 7)])
+        self.assertEqual(c['spec_diff'], [])
+        self.assertEqual((len(c['only_estimate']), len(c['only_quantity'])), (1, 1))
+        # 단위가 다르면 짝짓지 않는다
+        self.assertEqual(self.cmp([('관', 'A', 'm', 5)], [('관', 'B', '본', 5)])['spec_diff'], [])
+
+    def test_report_shows_the_new_groups(self):
+        e, q = self.path('e.xlsx'), self.path('q.xlsx')
+        make_xlsx(e, {'s': [SIMPLE_HEAD, ['철거', None, 'm', 36, 1, 36], ['필터', 't=30', 'm3', 10, 1, 10]]})
+        make_xlsx(q, {'s': [SIMPLE_HEAD, ['철거', None, 'm', 36.06, None, None], ['필터', '30', 'm3', 12, None, None]]})
+        md = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q, 'name': 'q.xlsx'}])['markdown']
+        self.assertIn('수량 차이 0개 · 반올림 차이로 보임 1개', md)
+        self.assertIn('| 필터 | t=30 / 30 | 표기만 다름 | 10 / 12 (m3) | 다름 |', md)
+
+    def test_different_specs_are_never_called_similar(self):
+        pairs = [('철근콘크리트관 부설 및 접합', 'D300', 'D800'), ('철근가공조립 이형철근 현장', 'SD400 D13', 'SD400 D16'), ('합판거푸집 설치 및 해체', '3회', '4회'),
+                 ('맨홀 설치 원형 조립식 콘크리트', 'TYPE-A', 'TYPE-B'), ('맨홀 설치 원형 조립식 콘크리트', 'A형', 'B형'), ('아스콘 포장 표층 기계시공', 't=5cm', 't=7cm')]
+        for name, a, b in pairs:
+            c = self.cmp([(name, a, 'm', 10), (name, '기타', 'm', 1)], [(name, b, 'm', 20), (name, '기타', 'm', 1)])     # 같은 이름이 둘이라 '유일한 이름' 규칙은 쓰이지 않는다
+            self.assertEqual((c['similar'], c['spec_diff']), ([], []), (name, a, b))
+            self.assertEqual((len(c['only_estimate']), len(c['only_quantity'])), (1, 1))
+        for a, b in [('1공구 터파기 및 되메우기 기계시공', '2공구 터파기 및 되메우기 기계시공'), ('옹벽 콘크리트 타설 (좌측) 무근구조물', '옹벽 콘크리트 타설 (우측) 무근구조물'),
+                     ('가설방음벽 및 안전시설물 설치', '가설방음벽 및 안전시설물 철거')]:
+            self.assertEqual(self.cmp([(a, None, 'm', 10)], [(b, None, 'm', 20)])['similar'], [], (a, b))
+
+    def test_a_typo_with_the_same_numbers_is_still_similar(self):
+        c = self.cmp([('철근콘크리트관 부설 및 접합', 'D300', 'm', 10)], [('철근콘크리트관 부설 및 접함', 'D300', 'm', 10)])
+        self.assertEqual(len(c['similar']), 1)
+
+    def test_unique_name_with_a_different_spec_is_labelled(self):
+        rel = lambda a, b: ec._spec_relation({'spec': a, 'spec_qty': b})
+        self.assertEqual(rel('t=30cm이상', '30Cm이상'), '표기만 다름')
+        self.assertEqual(rel('D300', 'D400'), '**규격이 다름**')
+        self.assertEqual(rel('TYPE-A', 'TYPE-B'), '**규격이 다름**')
+        self.assertEqual(rel('', 'D400'), '한쪽이 빈 칸')
+        self.assertEqual(rel('도장', '아연도금'), '**규격이 다를 수 있음**')
+        self.assertEqual(rel('장비사용, 무근구조물(25-21-8)', '25-21-8'), '표기만 다름')
+
+    def test_same_numbers_in_the_spec_pair_even_when_the_name_repeats(self):
+        c = self.cmp([('a. 무근콘크리트 타설', '장비사용, 무근구조물(25-21-8)', 'm3', 8), ('b. 무근콘크리트 타설', '장비사용, 무근구조물(25-18-8)', 'm3', 50)],
+                     [('무근콘크리트 타설', '25-21-08', 'm3', 8.3), ('무근콘크리트 타설', '25-18-8', 'm3', 0)])
+        self.assertEqual([(p['qty_est'], p['qty_qty']) for p in c['spec_diff']], [(8, 8.3), (50, 0)])
+        # 같은 숫자의 규격이 한쪽에 둘이면 어느 것인지 몰라 짝짓지 않는다
+        c = self.cmp([('유로폼', '보통6회', 'm2', 8), ('유로폼', '간단6회', 'm2', 5)], [('유로폼', '6회', 'm2', 8)])
+        self.assertEqual(c['spec_diff'], [])
+
+    def test_unit_cost_sheets_and_lump_sums_do_not_fill_the_list(self):
+        def tabs(sheets, name):
+            p = self.path(name)
+            make_xlsx(p, {k: [SIMPLE_HEAD] + v for k, v in sheets.items()})
+            return ec.load_tables(p)[0]
+        est = tabs({'내역서': [['터파기', None, 'm3', 10, 1, 10], ['방수', None, 'm2', 3, 1, 3], ['이윤', None, '식', 1, 1, 1]],
+                    '일위대가_호표': [['터파기', None, 'm3', 1, 1, 1], ['보통인부', None, '인', 0.2, 1, 1]]}, 'e.xlsx')
+        qty = tabs({'집계': [['터파기', None, 'm3', 10, None, None], ['되메우기', None, 'm3', 1, None, None]]}, 'q.xlsx')
+        c = ec.compare_quantities(est, qty)
+        self.assertEqual(len(c['equal']), 1)                               # 일위대가의 1 이 더해져 11 이 되지 않는다
+        self.assertEqual([x['name'] for x in c['only_estimate']], ['방수'])
+        self.assertEqual([x['name'] for x in c['lump']], ['이윤'])
+        self.assertEqual(c['skipped_sheets'], ['일위대가_호표'])
+        self.assertFalse(ec._is_unit_cost_sheet('내역서(단가포함)'))
+
+
+class SameQuantityPairingTests(Base):
+    cmp = AccuracyTests.cmp
+
+    def pairs(self, est, qty):
+        return [(p['name'], p['name_qty']) for p in self.cmp(est, qty)['same_qty']]
+
+    def test_different_names_with_the_same_quantity_are_an_estimate(self):
+        est = [('b. ROCK BOLT 제작 및 설치', 'L=3.0m', '공', 145), ('톤마대 쌓기 및 헐기', '1.0x1.0x1.0', 'ea', 84), ('유로폼', '보통6회', '㎡', 47), ('덤프운반(토사)', '25ton', 'm3', 73)]
+        qty = [('Rock Bolt', 'D29, L=3.0m', '공', 145), ('톤마대', '1.0x1.0x1.0', 'EA', 84), ('거푸집', '유로폼(보통)', 'm2', 46.72), ('덤프운반(토사), 순성토', '25.0ton', 'm³', 73.28)]
+        c = self.cmp(est, qty)
+        self.assertEqual([(p['name'], p['name_qty']) for p in c['same_qty']], [(e[0], q[0]) for e, q in zip(est, qty)])
+        self.assertEqual((c['only_estimate'], c['only_quantity']), ([], []))
+
+    def test_bought_and_installed_lines_share_one_takeoff_line(self):
+        self.assertEqual(len(self.pairs([('공사중 PE 드럼 구입', None, '개소', 40), ('공사중 PE 드럼 설치 및 철거', None, '개소', 40)], [('PE드럼', None, 'EA', 40)])), 2)
+
+    def test_things_that_must_not_be_paired(self):
+        cases = [
+            ([('흙운반', '토사', 'm3', 50)], [('흙운반 소계', '발파암', 'm3', 50)]),              # 토질이 다름
+            ([('펌프카 타설', '25-21-8', 'm3', 50)], [('콘크리트 펌프카', '25-18-8', 'm3', 50)]),  # 배합이 다름
+            ([('이형철근', 'H13', 'ton', 5.5)], [('철근', 'D16', 'ton', 5.5)]),                    # 지름이 다름
+            ([('폐콘크리트 상차', None, 'ton', 44)], [('폐콘크리트 운반비', None, 'ton', 44)]),    # 작업이 다름
+            ([('안전난간대 설치', None, 'm', 50)], [('개나리 설치', None, 'm', 50)]),              # 겹치는 말이 '설치'뿐
+            ([('안전난간대 설치', None, 'm', 50)], [('안전난간대', None, 'm', 55)]),               # 수량이 다름
+            ([('안전난간대 설치', None, 'm', 50)], [('안전난간대', None, 'm2', 50)]),              # 단위가 다름
+            ([('점검로 단부', None, '개소', 1)], [('점검로 끝', None, '개소', 1)]),                # 1개소는 근거가 되지 않음
+            ([('배수관 부설', '300x300', 'm', 20)], [('배수관', '400×400', 'm', 20)]),             # 치수가 다름
+            ([('기초 콘크리트', None, 'm3', 20)], [('옹벽 콘크리트', None, 'm3', 20)]),            # 구조물이 다름
+            ([('좌안 호안블록 쌓기', None, 'm2', 20)], [('우안 호안블록', None, 'm2', 20)]),
+            ([('상류 가물막이 설치', None, 'm', 20)], [('하류 가물막이', None, 'm', 20)]),
+            ([('벌개제근 작업', None, 'm2', 90)], [('벌개제근', '나무', 'm2', 90), ('벌개제근', '뿌리', 'm2', 90)]),   # 후보가 둘
+        ]
+        for est, qty in cases:
+            self.assertEqual(self.pairs(est, qty), [], est)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

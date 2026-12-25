@@ -20,6 +20,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (input) {
             input.addEventListener('change', (e) => {
+                // 옛 엑셀(.xls)은 읽지 못하므로 고르는 즉시 알리고 선택을 비운다
+                const oldExcel = Array.from(e.target.files).filter(f => /\.xls$/i.test(f.name)).map(f => f.name);
+                if (oldExcel.length > 0) {
+                    alert('옛 엑셀(.xls) 파일은 읽을 수 없습니다.\n' + oldExcel.join('\n') + '\n\n엑셀에서 열어 [다른 이름으로 저장] → [Excel 통합 문서(*.xlsx)]로 저장한 뒤 다시 골라 주세요.\n(이 칸에서 고른 파일은 모두 선택이 취소됩니다)');
+                    e.target.value = '';
+                }
                 if (e.target.files.length > 0) {
                     if (e.target.files.length === 1) {
                         const file = e.target.files[0];
