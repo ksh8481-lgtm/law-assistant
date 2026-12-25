@@ -836,9 +836,15 @@ def _read_pages(path, fallback_title):
     entities, blocks = parse(raw)
     del raw
     segs, texts = flatten(entities, blocks)
+    inserts = [((_first(e, 2, '') or '').strip(), _f(_first(e, 10)), _f(_first(e, 20)), max(1, int(_f(_first(e, 70), 1))) * max(1, int(_f(_first(e, 71), 1)))) for e in entities if e['type'] == 'INSERT']
     del entities, blocks
+    import drawing_counts
     import drawing_specs
     _SPECS[path] = drawing_specs.extract(texts)                       # 표가 없는 도면(평면도 등)도 연장·천공 지름 표기는 쓴다
+    try:
+        _SPECS[path]['counts'] = drawing_counts.extract(inserts, texts, _title_and_scale(texts, fallback_title)[0])
+    except Exception:                                                # 기호를 못 세어도 다른 도면 대조는 계속한다
+        _SPECS[path]['counts'] = []
     found = []
     tindex = _TextIndex(texts)
     for g in _grid_tables(segs, texts):
