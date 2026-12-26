@@ -46,6 +46,13 @@ class FlowBase(unittest.TestCase):
             return fd, path
         tempfile.mkstemp = spy_mkstemp
         self.ai_text = '## AI 의견\n- 🟢 적정'
+        self._kcsc = appmod.kcsc_live.build                                    # 실제 접속을 하지 않는다
+        self.kcsc_args = []
+
+        def fake_kcsc(text, project_name=''):
+            self.kcsc_args.append(text)
+            return {'context': '[KCS 11 70 10 록볼트 (2025년 판)] 시험 원문', 'used': [('KCS117010', '록볼트', '2025')], 'names': None, 'note': ''}
+        appmod.kcsc_live.build = fake_kcsc
         self.ai_error = None
 
         def fake_generate(contents, **k):
@@ -59,6 +66,7 @@ class FlowBase(unittest.TestCase):
         for k, v in self._orig.items():
             setattr(appmod, k, v)
         gc.generate_with_fallback = self._gen
+        appmod.kcsc_live.build = self._kcsc
         tempfile.mkstemp = self._mkstemp
         for f in os.listdir(self.dir):
             os.remove(os.path.join(self.dir, f))
@@ -116,6 +124,23 @@ class DesignReviewFlowTests(FlowBase):
         self.assertIn('🔴 [오류]', d['result'])
         self.assertIn('크레딧', d['result'])                                  # 원인(크레딧 소진)이 화면에 나온다
 
+    def test_construction_standards_go_to_the_prompt_and_unseen_ones_are_marked(self):
+        self.ai_text = 'KCS 11 70 10과 KCS 14 20 10에 따름'
+        res = self.run_review(self.files())['result']
+        self.assertIn('시험 원문', self.prompts[0])
+        self.assertIn('터파기', self.kcsc_args[0])
+        self.assertIn('.xlsx', self.kcsc_args[0])                              # 파일 이름도 공종을 고르는 데 쓴다
+        self.assertIn('KCS 11 70 10과 KCS 14 20 10 (⚠️ 원문 미확인)에', res)
+        self.assertIn('| KCS 11 70 10 | 록볼트 | 2025 |', res)
+
+    def test_review_continues_when_standards_crash(self):
+        def boom(*a, **k):
+            raise RuntimeError('x')
+        appmod.kcsc_live.build = boom
+        d = self.run_review(self.files())
+        self.assertEqual(d['status'], 'completed')
+        self.assertIn('원문을 받는 중 오류', d['result'])
+
     def test_stages_are_reported_in_order(self):
         self.run_review(self.files())
         joined = ' | '.join(self.stages)
@@ -148,7 +173,7 @@ class DesignReviewFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서 본문')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'], self.ai_text)
+        self.assertEqual(d['result'].split('\n\n### 📚')[0], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('프로그램이 직접 계산', self.prompts[0])
 
     def test_old_xls_is_explained_not_ignored(self):
@@ -274,7 +299,7 @@ class DrawingFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'], self.ai_text)
+        self.assertEqual(d['result'].split('\n\n### 📚')[0], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('도면 대조 결과', self.prompts[0])
 
 

@@ -19,6 +19,7 @@ except Exception as e:
     print(f"Failed to import kcsc_engine: {e}")
     kcsc_engine = None
 import gemini_client
+import kcsc_live
 import qa_grounding
 import duty_text
 from law_linkify import (linkify_law_citations, extract_law_names_from_context,
@@ -2497,8 +2498,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         _dr_stage(job_id, "국가건설기준(KDS/KCS)과 부처 지침을 찾는 중입니다")
         kcsc_context = ""
-        if kcsc_engine:
-            kcsc_context = kcsc_engine.build_kcsc_context_for_llm(project_name, project_domain, review_modes, extracted_text_combined)
+        if kcsc_engine and "cost" in review_modes:
+            kcsc_context = kcsc_engine.get_statutory_cost_guidelines(project_domain) + "\n\n"
+        try:
+            kcsc = kcsc_live.build(' '.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or ''] + [n for v in filenames_by_category.values() for n in v]), project_name)
+        except Exception as e:                                        # 기준을 못 받아도 검토는 계속한다
+            print(f"[Design Review] 국가건설기준 받기 실패: {type(e).__name__}")
+            kcsc = {'context': '(국가건설기준 원문을 받지 못했습니다. 기준 번호와 내용을 기억으로 쓰지 마십시오.)', 'used': [], 'names': None,
+                    'note': '국가건설기준 원문을 받는 중 오류가 나 넣지 못했습니다'}
+        kcsc_context += kcsc['context']
 
         guideline_context = ""
         try:
@@ -2572,7 +2580,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
            - 🟡 [도면 ↔ 내역서 ↔ 물량산출서 ↔ 보고서 간 불일치 의심 항목] (수량 상이, 공법 표기 불일치, 누락 공종 등)
            - 🟢 [적정 및 우수 반영 사항] (KCSC 기준, 부처 지침 및 안전 지침 준수 항목)
            - 💡 [KCSC 표준시방서 및 부처 지침 기반 개선 권고사항] (품질 향상 및 시공성 개선을 위한 제언)
-        2. 지적 사항에는 반드시 구체적인 법적 근거(고시명, 법조항) 또는 국가건설기준 코드(예: KDS 21 30 00, KCS 14 20 00) 또는 업로드된 지침 문서명을 명시하세요.
+        2. 지적 사항에는 반드시 구체적인 법적 근거(고시명, 법조항) 또는 국가건설기준 코드 또는 업로드된 지침 문서명을 명시하세요. 국가건설기준(KDS/KCS)은 아래에 원문 발췌가 있는 것만 번호를 쓰고, 없으면 "관련 국가건설기준 확인 필요"라고만 쓰세요.
         3. {quantity_check_instruction}
         4. 실무 전문가답게 격식 있고 구체적인 한국어로 작성하세요.
         5. 수량·금액이 서로 다를 때 그 **원인을 추정하지 마십시오**(예: "구간 누락으로 추정", "이중 계상", "설계변경 미반영", "50% 누락", "과소 반영"). 두 문서의 숫자와 위치만 쓰고, 원인은 "원본 확인 필요"라고만 쓰십시오. 프로그램 결과에 없는 비율(몇 % 누락 등)을 새로 계산해 쓰지 마십시오.
@@ -2655,6 +2663,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             ai_result = verify_law_citations_via_search(ai_result)
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
+        if not ai_result.startswith("🔴 [오류]"):
+            final_text = kcsc_live.annotate(final_text, kcsc)
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):
