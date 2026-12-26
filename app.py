@@ -13,13 +13,9 @@ import threading
 import uuid
 from rule_engine import evaluate_knowledge_base, get_all_variables
 from job_store import JobStore
-try:
-    from kcsc_mcp import kcsc_engine
-except Exception as e:
-    print(f"Failed to import kcsc_engine: {e}")
-    kcsc_engine = None
 import gemini_client
 import kcsc_live
+import overhead_rates
 import qa_grounding
 import duty_text
 from law_linkify import (linkify_law_citations, extract_law_names_from_context,
@@ -2463,6 +2459,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         code_check = {'markdown': '', 'notes': []}
         drawing_check = {'markdown': '', 'notes': []}
         earthwork_md, xsection_md, earthwork_results = '', '', []
+        overhead = {'markdown': '', 'ai': ''}
         try:
             if estimate_inputs or quantity_inputs:
                 _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
@@ -2471,6 +2468,13 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 코드 대조 실패: {type(e).__name__}: {e}")
                     code_check = {'markdown': '- ⚠️ 내역서·물량산출서 코드 대조 중 오류가 나 건너뛰었습니다. AI 검토 결과만 제공합니다.', 'notes': []}
+            if estimate_inputs and "cost" in review_modes:
+                _dr_stage(job_id, "조달청 최신 제비율표를 확인해 내역서와 맞춰 보는 중입니다")
+                try:
+                    overhead = overhead_rates.analyze(estimate_inputs, project_domain, LAW_KEY)
+                except Exception as e:
+                    print(f"[Design Review] 제비율 대조 실패: {type(e).__name__}")
+                    overhead = {'markdown': '- ⚠️ 제비율 대조 중 오류가 나 건너뛰었습니다. 제비율은 조달청 표로 직접 확인해 주세요.', 'ai': '(제비율 대조 실패. 요율을 기억으로 쓰지 마십시오.)'}
             if drawing_inputs or quantity_inputs:
                 try:
                     drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
@@ -2498,8 +2502,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         _dr_stage(job_id, "국가건설기준(KDS/KCS)과 부처 지침을 찾는 중입니다")
         kcsc_context = ""
-        if kcsc_engine and "cost" in review_modes:
-            kcsc_context = kcsc_engine.get_statutory_cost_guidelines(project_domain) + "\n\n"
+        if "cost" in review_modes:
+            kcsc_context = "=== [제비율·법정 경비 대조 - 프로그램이 조달청 최신 표로 계산] ===\n" + (overhead['ai'] or '(맞춰 볼 엑셀 내역서가 없습니다. 제비율·법정 경비 요율과 고시 번호를 기억으로 쓰지 마십시오.)') + "\n\n"
         try:
             kcsc = kcsc_live.build(' '.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or ''] + [n for v in filenames_by_category.values() for n in v]), project_name)
         except Exception as e:                                        # 기준을 못 받아도 검토는 계속한다
@@ -2629,7 +2633,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         [추출된 문서 요약/텍스트 일부 - 전체 결합]
         {extracted_text_combined[:25000]}
 
-        위 제공된 문서 파일들과 KCSC 국가건설기준, 업로드된 부처 지침, 법정 경비 고시 기준을 정밀 대조하여 4단계 등급화 판정 보고서를 마크다운 형식으로 작성해 주십시오.
+        위 제공된 문서 파일들과 KCSC 국가건설기준, 업로드된 부처 지침, 프로그램의 제비율 대조 결과를 정밀 대조하여 4단계 등급화 판정 보고서를 마크다운 형식으로 작성해 주십시오.
         """
 
         content_payload = []
@@ -2669,6 +2673,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         front = []
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
+        if overhead['markdown']:
+            front.append("## 💰 제비율·법정 경비 대조 (프로그램 계산)\n\n" + overhead['markdown'])
         if earthwork_md:
             front.append(earthwork_md)
         if xsection_md:

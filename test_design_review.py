@@ -77,8 +77,8 @@ class FlowBase(unittest.TestCase):
         make_xlsx(p, {'시트': [SIMPLE_HEAD] + rows})
         return p
 
-    def run_review(self, files, notes=''):
-        data = {'projectName': '시험 공사', 'projectDomain': 'civil', 'reviewModes': '[]', 'additionalNotes': notes}
+    def run_review(self, files, notes='', modes='[]'):
+        data = {'projectName': '시험 공사', 'projectDomain': 'civil', 'reviewModes': modes, 'additionalNotes': notes}
         for key, path, name in files:
             with open(path, 'rb') as f:
                 data.setdefault(key, []).append((io.BytesIO(f.read()), name))
@@ -132,6 +132,28 @@ class DesignReviewFlowTests(FlowBase):
         self.assertIn('.xlsx', self.kcsc_args[0])                              # 파일 이름도 공종을 고르는 데 쓴다
         self.assertIn('KCS 11 70 10과 KCS 14 20 10 (⚠️ 원문 미확인)에', res)
         self.assertIn('| KCS 11 70 10 | 록볼트 | 2025 |', res)
+
+    def test_overhead_rates_are_checked_only_when_asked(self):
+        orig, calls = appmod.overhead_rates.analyze, []
+
+        def fake(inputs, domain='', law_key=''):
+            calls.append(domain)
+            if len(calls) > 1:
+                raise RuntimeError('x')
+            return {'markdown': '시험 제비율 표', 'ai': '시험 제비율 AI'}
+        appmod.overhead_rates.analyze = fake
+        try:
+            self.assertNotIn('제비율', self.run_review(self.files())['result'])
+            self.assertEqual(calls, [])
+            res = self.run_review(self.files(), modes='["cost"]')['result']
+            self.assertIn('시험 제비율 표', res)
+            self.assertIn('시험 제비율 AI', self.prompts[-1])
+            self.assertNotIn('2023-49', self.prompts[-1])                      # 코드에 적혀 있던 옛 요율은 더 쓰지 않는다
+            d = self.run_review(self.files(), modes='["cost"]')
+            self.assertEqual(d['status'], 'completed')
+            self.assertIn('제비율 대조 중 오류', d['result'])
+        finally:
+            appmod.overhead_rates.analyze = orig
 
     def test_review_continues_when_standards_crash(self):
         def boom(*a, **k):
