@@ -112,41 +112,5 @@ class KCSCMCPEngine:
         guide += "   - 공공공사 추정금액 1억원 이상 대상 (직접노무비의 일정 비율 법정 반영)\n"
         return guide
 
-    def build_kcsc_context_for_llm(self, project_name: str, domain: str, review_modes: list, extracted_text: str) -> str:
-        """
-        LLM에게 전달할 맞춤형 KCSC 및 지침 RAG 컨텍스트 생성
-        """
-        context = f"### [LAW ASSISTANT - KCSC MCP 및 지침 검토 데이터베이스] ###\n\n"
-        
-        # 1. 법정 경비 체크
-        if "cost" in review_modes:
-            context += self.get_statutory_cost_guidelines(domain) + "\n\n"
-            
-        # 2. 키워드 기반 KCSC 자동 검색 (텍스트에서 주요 공종 단어 추출하여 검색)
-        keywords_to_search = []
-        if "굴착" in extracted_text or "터파기" in extracted_text or "흙막이" in extracted_text or "가시설" in extracted_text:
-            keywords_to_search.extend(["흙막이", "가시설", "굴착"])
-        if "콘크리트" in extracted_text or "철근" in extracted_text or "양생" in extracted_text:
-            keywords_to_search.extend(["콘크리트", "철근배근"])
-        if "포장" in extracted_text or "아스팔트" in extracted_text or "도로" in extracted_text or domain == "civil":
-            keywords_to_search.extend(["도로포장", "토공사"])
-        if "하천" in extracted_text or "제방" in extracted_text or "호안" in extracted_text or domain == "water":
-            keywords_to_search.extend(["하천제방", "배수구조물"])
-        if "건축" in extracted_text or "철거" in extracted_text or "석면" in extracted_text or domain == "building":
-            keywords_to_search.extend(["건축물 해체", "건축구조"])
-            
-        # 기본 단어 추가
-        if not keywords_to_search:
-            keywords_to_search = ["공통설계기준", "안전관리"]
-            
-        context += "=== [본 공사 연관 핵심 국가건설기준 (KCSC KDS/KCS) 추출 데이터] ===\n"
-        searched_set = set()
-        for kw in keywords_to_search:
-            if kw not in searched_set:
-                searched_set.add(kw)
-                context += self.search_kcsc_standards(kw, max_results=2) + "\n"
-                
-        return context
-
 # 싱글톤 인스턴스
 kcsc_engine = KCSCMCPEngine()
