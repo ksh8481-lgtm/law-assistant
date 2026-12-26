@@ -152,8 +152,26 @@ def _strings_of(cells):
 def _is_header_row(cells):
     t = _strings_of(cells)
     has_name = any(any(w in s for w in NAME_WORDS) and len(s) <= 8 for s in t.values())
-    has_qty = any(('수량' in s or '물량' in s) and len(s) <= 8 for s in t.values())
-    return has_name and has_qty
+    has_qty = any(('수량' in s or '물량' in s) and len(re.sub(r'\((?:ADD|NET)\)', '', s, flags=re.I)) <= 8 for s in t.values())
+    return has_qty and (has_name or _nameless_header(t))
+
+
+def _nameless_header(labels):
+    """'규 격 | (빈 칸) | (빈 칸) | 단위 | 수량' 처럼 '공종' 글자 없이 규격이 품명 칸까지 병합된 머리글(항만 집계표)이면 (품명 칸, 규격 칸)."""
+    if any(isinstance(c, tuple) for c in labels):                  # 두 줄로 나뉜 머리글을 겹쳐 본 것(칸 번호가 아니다)
+        return None
+    spec = next((c for c, v in labels.items() if v == '규격'), None)
+    unit = next((c for c, v in labels.items() if v == '단위'), None)
+    if spec is None or unit is None or unit - spec < 2 or any(c < spec or spec < c < unit for c, v in labels.items() if v):
+        return None
+    return spec, unit - 1
+
+
+def _is_sub_header(cells, header):
+    """머리글 바로 아래에서 수량을 다시 나누는 줄('기초공|상부공|합계', 'NET|ADD'). 수량 칸부터 오른쪽에만 글자가 있다."""
+    t, h = _strings_of(cells), _strings_of(header)
+    first = min((c for c, v in h.items() if '수량' in v or '물량' in v), default=None)
+    return bool(t) and first is not None and _is_label_row(cells) and min(t) >= first and all(len(v) <= 12 for v in t.values())
 
 
 def _is_label_row(cells):
@@ -206,7 +224,8 @@ def find_tables(rows):
                 band.insert(0, i - 1)
             for j in (band[-1] + 1, band[-1] + 2):
                 if j < len(rows) and _is_label_row(rows[j][1]) and rows[j][0] <= rows[band[-1]][0] + 1 and \
-                        any(w in s for s in _strings_of(rows[j][1]).values() for w in ('단가', '금액', '합계')):
+                        (any(w in s for s in _strings_of(rows[j][1]).values() for w in ('단가', '금액', '합계'))
+                         or (j == band[-1] + 1 and _is_sub_header(rows[j][1], cells))):
                     band.append(j)
             max_col = max(max(rows[b][1]) for b in band)
             labels = {c: '' for c in range(1, max_col + 1)}
@@ -228,8 +247,15 @@ def find_tables(rows):
 
 def _classify_columns(labels):
     cols = {'name': None, 'spec': None, 'unit': None, 'qty': None, 'price': {}, 'amount': {}}
+    nameless = _nameless_header(labels)
+    # '공종'(번호 칸)과 '품명'이 따로 있으면 품명 칸이 이름이다
+    main = next((c for c, lab in sorted(labels.items()) if lab in ('품명', '품목', '명칭')), None)
+    if nameless:
+        cols['name'], cols['spec'] = nameless
+    elif main is not None:
+        cols['name'] = main
     for c, lab in sorted(labels.items()):
-        if not lab:
+        if not lab or c in (cols['name'], cols['spec']) or (main is not None and c < main and lab == '공종'):
             continue
         if cols['name'] is None and any(w in lab for w in NAME_WORDS) and '수량' not in lab and '단가' not in lab and '금액' not in lab:
             cols['name'] = c
@@ -247,19 +273,45 @@ def _classify_columns(labels):
                 cols['amount'].setdefault(group or '합계', c)
             elif lab in GROUP_WORDS and group:                     # '합계' 한 칸뿐인 단순 서식
                 cols['amount'].setdefault(group, c)
+    _use_design_quantity(cols, labels)
+    after = min((c for c, lab in labels.items() if lab and cols['name'] is not None and c > cols['name']), default=0)
+    cols['sub'] = [c for c in range((cols['name'] or 0) + 1, min(after, cols['spec'] or after))]      # 품명 머리글이 병합된 오른쪽 칸('(해상수중)', 'TYPE-A')
     return cols
+
+
+def _use_design_quantity(cols, labels):
+    """할증 전(NET)·후(ADD) 수량이 함께 있으면 내역서에 쓰는 할증 후 수량을 고른다. 그 수량이 공종별로 나뉘어 있으면 합계 칸을 쓴다."""
+    start = next((c for c, lab in sorted(labels.items()) if lab and re.search(r'ADD|설계수량', lab, re.I) and not re.search(r'단가|금액|할증', lab)), None)
+    if start is None or cols['qty'] is None or cols['price']:
+        return
+    cols['qty'] = cols['qty_part'] = start
+    for c in range(start + 1, max(labels) + 1):
+        lab = labels.get(c) or ''
+        if re.search(r'비고|할증|단위|단가|금액', lab):
+            break
+        if lab in ('합계', '계'):
+            cols['qty'] = c
+            break
+    cols['amount'] = {g: c for g, c in cols['amount'].items() if c != cols['qty']}
 
 
 def parse_table(rows, table):
     """표의 데이터 줄들을 dict 목록으로."""
     cols = table['columns']
     out = []
+    last_name = last_unit = ''
     for rn, cells in rows[table['data_start']:]:
         if _is_header_row(cells):                                  # 다음 표의 머리글이 시작되면 여기서 끝
             break
         name = cells.get(cols['name'])
         name = str(name).strip() if name is not None else ''
         qty = to_number(cells.get(cols['qty'])) if cols['qty'] else None
+        if qty is None and cols.get('qty_part'):
+            qty = to_number(cells.get(cols['qty_part']))
+        extra = ''
+        if not cols['price']:                                      # 물량산출서: 병합된 품명 칸의 나머지와, 앞줄에서 이어지는 이름
+            extra = ' '.join(str(cells[c]).strip() for c in cols.get('sub') or () if isinstance(cells.get(c), str) and str(cells[c]).strip())
+            name, extra, last_name = _full_name(name, extra, last_name, cells.get(cols['spec']) if cols['spec'] else None, qty)
         if not name and qty is None:
             continue
         row = {
@@ -270,6 +322,12 @@ def parse_table(rows, table):
             'price': {g: to_number(cells.get(c)) for g, c in cols['price'].items()},
             'amount': {g: to_number(cells.get(c)) for g, c in cols['amount'].items()},
         }
+        if not cols['price']:
+            if extra:
+                row['spec'] = f'{extra} {row["spec"]}'.strip()
+            if not row['unit'] and qty is not None and cells.get(cols['name']) is None and row['spec']:
+                row['unit'] = last_unit                            # '철근 | D10 | ton' 다음 줄에 'D19' 만 적은 것
+            last_unit = row['unit'] or last_unit
         row['is_total'] = bool(TOTAL_ROW_RE.search(_norm_label(name))) if name else False
         # 공종 제목·소계 줄: 단위와 수량이 없는데(또는 수량 0) 하위 항목의 합계 금액만 들어 있다(실제 내역서 '가.토 공', '1.횡 배 수 관' 등).
         # 항목이 아니므로 줄 검산·수량 대조에서 뺀다(2026-12-05 실제 내역서로 확인: 이 줄 때문에 오탐 330건이 났다).
@@ -278,6 +336,25 @@ def parse_table(rows, table):
             row['is_heading'] = True
         out.append(row)
     return out
+
+
+PLACE_RE = re.compile(r'^[(\[]?\s*(?:해상|육상|수중|수상|좌|우|상부|하부|type|가거치)', re.I)      # 품명 옆 칸에서 품명을 나누는 말
+
+
+def _full_name(name, extra, last, spec, qty):
+    """(품명, 규격에 붙일 글, 다음 줄이 이어받을 품명)"""
+    last = name or last
+    if extra:
+        if PLACE_RE.match(extra):
+            return f'{last} {extra}'.strip(), '', last
+        if name and NUMBERING_RE.match(name):
+            return name, extra, last                               # '5. 워터홀 | pvc'
+        if norm_text(last) in norm_text(extra):
+            return extra, '', last                                 # '등부표 | 등부표(이설)': 앞 칸은 묶음 이름
+        return last, extra, last                                   # 그 밖의 말은 품명을 바꾸지 않고 규격에 붙여 보여 준다
+    if not name and spec is not None and str(spec).strip() and qty is not None:
+        return last, '', last
+    return name, '', last
 
 
 def load_tables(path):
@@ -293,9 +370,15 @@ def load_tables(path):
             continue
         for t in found:
             parsed = parse_table(rows, t)
+            if _is_unit_cost_sheet(sheet):                         # '제1호표 콘크리트깨기 ㎥ 49,018': 호표 제목 줄은 단가만 있고 수량이 없는 것이 정상이다
+                for r in parsed:
+                    if r['qty'] is None and r['unit'] and not any(r['price'].values()):
+                        r['is_total'] = True
             data = [r for r in parsed if not r['is_total']]
             if len(data) >= 1:
-                tables.append({'sheet': sheet, 'rows': parsed, 'columns': t['columns'], 'truncated': truncated})
+                head = [x for x in rows[:min(3, t['data_start'])] if len(_strings_of(x[1])) <= 2]      # 제목 줄(머리글 줄은 칸이 많다). 시트 이름이 '2.2.2' 뿐이어도 위쪽 제목에 '산출근거'라고 적혀 있다
+                title = ' '.join(_norm_label(v) for _rn, c in head for v in c.values() if isinstance(v, str))
+                tables.append({'sheet': sheet, 'rows': parsed, 'columns': t['columns'], 'truncated': truncated, 'title': title})
     return tables, skipped
 
 
@@ -344,25 +427,28 @@ def check_estimate(tables):
             comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) is not None and am.get(g) is not None]
             factor = 0.01 if r['unit'].strip() in ('%', '％') else 1.0         # 요율 줄(부가가치세·조달수수료 등)은 수량 칸이 % 값이다(10 = 10%)
             note = ' x 1/100(요율)' if factor != 1.0 else ''
+            tail = ''                                                  # 관급자재 총액을 만 원 단위로 맞추려고 수수료 줄에서 끝수를 조정한 것
+            if factor != 1.0 and pr.get('합계') and am.get('합계') and (pr['합계'] + am['합계']) % 10000 == 0:
+                tail = '. 기준 금액과 더하면 만 원 단위로 떨어져, 총액을 맞추려고 조정한 금액일 수 있음'
             if q is not None:
                 for g in comps:
                     if not pr[g]:                                     # 단가가 0·빈 칸: 금액만 적은 집계 줄(총공사비집계표 등) - 검산 대상이 아니다
                         continue
                     exp = q * pr[g] * factor
                     if abs(exp - am[g]) > LINE_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])}{note} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원)'})
+                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])}{note} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원){tail}'})
                 tp, ta = pr.get('합계'), am.get('합계')
                 if tp and ta is not None:
                     exp = q * tp * factor
                     if abs(exp - ta) > SUM_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)}{note} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원)'})
+                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)}{note} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원){tail}'})
             parts = [am[g] for g in ('재료비', '노무비', '경비') if am.get(g) is not None]
             if len(parts) >= 2 and am.get('합계') is not None and any(parts) and abs(sum(parts) - am['합계']) > SUM_TOL:
                 findings.append({**where, 'kind': '합계 불일치', 'detail': f'재료비+노무비+경비 = {fmt(sum(parts))}, 기재 합계 {fmt(am["합계"])} (차이 {fmt(am["합계"] - sum(parts))}원)'})
             total_amount = am.get('합계')
             if (q is None or q == 0) and total_amount not in (None, 0.0) and r['name']:
                 findings.append({**where, 'kind': '수량 없음', 'detail': f'수량이 비어 있거나 0인데 금액 {fmt(total_amount)}이(가) 있습니다.'})
-            if q is not None and q < 0:
+            if q is not None and q < 0 and factor == 1.0:              # '잔존율 -10 %' 같은 공제 비율은 정상
                 findings.append({**where, 'kind': '음수 수량', 'detail': f'수량 {fmt(q)}'})
             tprice = pr.get('합계')
             if tprice is None and comps:
@@ -429,7 +515,15 @@ def norm_key(r):
 
 def _bare_key(item):
     """순번을 뗀 키(같은 이름으로 못 짝지은 것만 이 키로 다시 짝짓는다. 처음부터 쓰면 번호만 다른 같은 이름 줄이 합산된다)."""
-    return (norm_text(strip_numbering(item['name'])), norm_text(item['spec']), norm_text(item['unit']))
+    return (norm_text(strip_numbering(item['name'])), _plain_spec(item['spec']), norm_text(item['unit']))
+
+
+def _plain_spec(spec):
+    """돌·블록 크기의 표기 차이를 없앤다: '0.5㎥급' = '0.5㎥/EA' = '0.5㎥급이하', '16톤급' = '16.0Ton급', 'Ø100' = 'Φ100'."""
+    s = norm_text(spec).replace('ø', 'φ').replace('∅', 'φ')
+    s = re.sub(r'(?<=m3)(?:ea)?(?:급이하|급)?(?![a-z가-힣])', '', s)
+    s = re.sub(r'(?<=\d)(?:톤|ton)급?(?![a-z가-힣])', 'ton', s)
+    return re.sub(r'(\d+\.\d*?)0+(?=ton)', lambda m: m.group(1).rstrip('.'), s)
 
 
 def _different_part(a, b):
@@ -457,6 +551,19 @@ def _copied_sheets(sheets):
     detail = [n for n in live if '집계' not in n]
     if len(summary) == 1 and detail and not any(_different_part(summary[0], n) for n in detail) and same(live[summary[0]], sum(live[n] for n in detail)):
         drop |= set(detail)
+    # (3) '2.3 호안공' 집계표의 값이 '2.3.2 기초공', '2.3.3 상부공' 값의 합이면 하위 시트를 뺀다
+    number = {n: m.group(1) for n in live for m in [re.match(r'\s*(\d+(?:\.\d+)*)(?!\d)', n)] if m}
+    for n, no in number.items():
+        kids = [k for k, v in number.items() if v.startswith(no + '.') and k not in drop]
+        if n not in drop and kids and same(live[n], sum(live[k] for k in kids)):
+            drop |= set(kids)
+    # (4) '3.2 수량집계표' 의 값이 같은 장의 '3.3 기초공', '3.4 구체공' 값의 합이면 뒤의 시트들을 뺀다
+    for n, no in number.items():
+        if n in drop or base(re.sub(r'[\d.]', '', n)) or '집계' not in n:
+            continue
+        rest = [k for k, v in number.items() if k != n and k not in drop and v.split('.')[0] == no.split('.')[0]]
+        if rest and same(live[n], sum(live[k] for k in rest)):
+            drop |= set(rest)
     return drop
 
 
@@ -468,23 +575,29 @@ def aggregate(tables, skip_copies=False):
         for t in tables:
             for r in t['rows']:
                 if not r['is_total'] and r['name'] and r['qty'] is not None:
-                    by = seen.setdefault((norm_key(r), t.get('file', '')), {})
+                    by = seen.setdefault((_bare_key(r), t.get('file', '')), {})
                     by[t['sheet']] = by.get(t['sheet'], 0.0) + r['qty']
         copied = {k: d for k, by in seen.items() if len(by) > 1 for d in [_copied_sheets(by)] if d}
+    by_bare = {}
+    for k, sheets in copied.items():
+        by_bare.setdefault(k[0], []).append((k, sheets))
     agg = {}
     for t in tables:
         for r in t['rows']:
             if r['is_total'] or not r['name'] or r['qty'] is None or r['unit'].strip() in ('%', '％'):      # 요율 줄은 수량이 아니라 % 값이다
                 continue
             k = norm_key(r)
-            if t['sheet'] in copied.get((k, t.get('file', '')), ()):
+            if t['sheet'] in copied.get((_bare_key(r), t.get('file', '')), ()):
                 continue
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
             a['qty'] += r['qty']
             a['lines'] += 1
-    for (k, _file), sheets in copied.items():
-        if k in agg:
-            agg[k].setdefault('copied', []).extend(sorted(sheets))
+            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행'})
+    marked = set()
+    for a in agg.values():
+        for bk, sheets in ((k, v) for k, v in by_bare.get(_bare_key(a), ()) if k not in marked):
+            marked.add(bk)
+            a.setdefault('copied', []).extend(sorted(sheets))
     return agg
 
 
@@ -535,7 +648,7 @@ def _is_rounding(p):
 SAME_WORDS = (('rockbolt', '락볼트'), ('록볼트', '락볼트'), ('윙카', '윙커'), ('방진막', '방진망'), ('판넬', '판'), ('패널', '판'), ('깍기', '깎기'))
 COMMON_WORDS_RE = re.compile(r'재설치|설치|해체|철거|제작|운반|타설|구입|이동|시공|현장|보통|및|기타')      # 어느 공종에나 붙는 말은 같은 항목이라는 근거가 되지 않는다
 # 양쪽에 다 적혀 있는데 겹치는 것이 없으면 다른 항목인 말의 묶음
-CONFLICT_RES = tuple(re.compile(p) for p in (r'토사|풍화암|리핑암|발파암|연암|경암', r'운반|타설|천공|상차|파쇄|구입|깨기|깎기|터파기|되메우기|쌓기', r'좌측|우측|좌안|우안|상부|하부|상행|하행|상류|하류|내측|외측|내부|외부|전면|후면',
+CONFLICT_RES = tuple(re.compile(p) for p in (r'(?<!→)(?<!\()수중|(?<!→)(?<!\()수상', r'토사|풍화암|리핑암|발파암|연암|경암', r'운반|타설|천공|상차|파쇄|구입|깨기|깎기|터파기|되메우기|쌓기', r'좌측|우측|좌안|우안|상부|하부|상행|하행|상류|하류|내측|외측|내부|외부|전면|후면',
                                              r'기초|옹벽|측구|집수정|맨홀|암거|교대|교각', r'(?<![\d.x])\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)+',
                                              r'(?<!\d)\d{2}-\d{2}-\d{1,3}(?!\d)', r'(?<![a-z])[dh]\d{2}(?!\d)', r'type-?[a-z0-9]+'))
 UNIT_GROUPS = {'m3': 'm3', 'm2': 'm2', 'm': 'm', 'ton': 'ton', 't': 'ton', '톤': 'ton', 'kg': 'kg', **{u: '개수' for u in ('ea', '개', '개소', '본', '주', '대', '포', '포대', '조', '경간', '공', '매')}}
@@ -602,15 +715,41 @@ def _is_unit_cost_sheet(name):
     return '내역' not in n and re.search(r'일위대가|중기|노임|단가|산근', n) is not None
 
 
+def _pair_lines(res, qty, used_q):
+    """공구·시설마다 같은 공종이 되풀이되는 내역서: 합산하면 짝이 맞지 않으므로, 남은 항목을 줄로 풀어 수량이 같은 줄끼리 짝짓는다(추정).
+    짝지은 줄은 res['same_qty'] 에 넣고, 남은 줄만 '한쪽에만 있음'에 남긴다."""
+    left_q = [(k, q) for k, q in qty.items() if k not in used_q]
+    e_lines = [(i, p) for i, e in enumerate(res['only_estimate']) for p in e.get('parts', [e])]
+    q_lines = [(k, dict(p, applied=q.get('applied'))) for k, q in left_q for p in q.get('parts', [q])]
+    if not e_lines or not q_lines or len(e_lines) * len(q_lines) > FUZZY_MAX_PAIRS or (len(e_lines) == len(res['only_estimate']) and len(q_lines) == len(left_q)):
+        return
+    found = _pair_by_quantity([p for _, p in e_lines], [p for _, p in q_lines])
+    if not found:
+        return
+    res['same_qty'] += [_pair(e_lines[i][1], q_lines[j][1]) for i, j in found]
+    done_e, done_q = {i for i, _ in found}, {j for _, j in found}
+    touched = {e_lines[i][0] for i in done_e}
+    rest = []
+    for i, e in enumerate(res['only_estimate']):
+        rest += [p for n, (own, p) in enumerate(e_lines) if own == i and n not in done_e] if i in touched else [e]
+    res['only_estimate'] = rest
+    for k in {q_lines[j][0] for j in done_q}:
+        qty[k]['rest'] = [p for n, (own, p) in enumerate(q_lines) if own == k and n not in done_q]
+
+
 def compare_quantities(est_tables, qty_tables):
     """내역서(est)와 물량산출서(qty)의 수량 대조. 결과는 분류별 목록."""
     main_tables = [t for t in est_tables if not _is_unit_cost_sheet(t['sheet'])]
     skipped_sheets = sorted({t['sheet'].strip() for t in est_tables if _is_unit_cost_sheet(t['sheet'])}) if main_tables else []
     est = aggregate(main_tables or est_tables)
     # 단위수량·산출근거 시트는 1개소·1m당 수량이나 계산 과정이라 총 물량과 비교하지 않는다(다른 시트가 있을 때만 뺀다)
-    totals = [t for t in qty_tables if not re.search(r'단위수량|산출근거', _norm_label(t['sheet']))]
+    totals = [t for t in qty_tables if not re.search(r'단위수량|산출근거', _norm_label(t['sheet'])) and not re.search(r'산출근거|입적외', t.get('title', ''))]
     skipped_qty = sorted({t['sheet'].strip() for t in qty_tables if t not in totals}) if totals else []
     qty_tables = totals or qty_tables
+    others = [t for t in qty_tables if '주요자재' not in _norm_label(t['sheet']) + t.get('title', '')]      # 주요자재 집계표는 공종 집계표의 자재만 다시 모은 표라 더하면 두 번 센다
+    if others and len(others) < len(qty_tables):
+        skipped_qty = sorted(set(skipped_qty) | {t['sheet'].strip() for t in qty_tables if t not in others})
+        qty_tables = others
     applied = [t for t in qty_tables if APPLIED_SHEET_RE.search(t['sheet'])]
     applied_info = None
     if applied:
@@ -647,7 +786,7 @@ def compare_quantities(est_tables, qty_tables):
     for k, q in qty.items():
         if k not in used_q:
             bare_q.setdefault(_bare_key(q), []).append((k, q))
-    est_rest2 = []
+    est_rest2, summed = [], set()
     for k, e in est_rest:
         bk = _bare_key(e)
         if len(bare_e[bk]) == 1 and len(bare_q.get(bk, [])) == 1 and bare_q[bk][0][0] not in used_q:
@@ -655,7 +794,15 @@ def compare_quantities(est_tables, qty_tables):
             used_q.add(kq)
             put(e, q)
         else:
-            est_rest2.append((k, e))
+            # 표기만 다른 줄이 여러 공구에 나뉘어 있으면 합계끼리 비교한다. 합계가 같을 때만 짝짓는다(다르면 아래에서 줄별로 본다)
+            mine, theirs = bare_e[bk], [x for x in bare_q.get(bk, []) if x[0] not in used_q]
+            same_name = len({norm_text(x['name']) for _, x in mine}) == 1      # 내역서에서 번호만 다른 두 줄은 다른 항목일 수 있어 합치지 않는다
+            if len(mine) + len(theirs) > 2 and theirs and same_name and k == mine[0][0] and _qty_equal(sum(x['qty'] for _, x in mine), sum(x['qty'] for _, x in theirs)):
+                used_q.update(x[0] for x in theirs)
+                summed.add(bk)
+                put(*(dict(g[0][1], qty=sum(x['qty'] for _, x in g), lines=sum(x['lines'] for _, x in g)) for g in (mine, theirs)))
+            elif bk not in summed:
+                est_rest2.append((k, e))
     est_rest = est_rest2
     # 단위만 다른 경우(이름+규격 같음)
     by_ns = {}
@@ -745,10 +892,11 @@ def compare_quantities(est_tables, qty_tables):
         used_q.update(rest_q[j][0] for _i, j in found)
         gone = {i for i, _j in found}
         res['only_estimate'] = [e for i, e in enumerate(res['only_estimate']) if i not in gone]
+        _pair_lines(res, qty, used_q)
     # 짝이 없는 '식' 줄(공종 제목·보험료·이윤 등)은 물량산출서에 나오지 않는 것이 보통이라 목록에 섞지 않고 개수만 알린다
     res['lump'] = [e for e in res['only_estimate'] if _norm_label(e['unit']) in ('식', '일식')]
     res['only_estimate'] = [e for e in res['only_estimate'] if _norm_label(e['unit']) not in ('식', '일식')]
-    res['only_quantity'] = sorted((q for k, q in qty.items() if k not in used_q), key=lambda q: not q.get('applied'))      # 내역서로 옮길 '적용수량' 시트의 항목을 먼저
+    res['only_quantity'] = sorted((x for k, q in qty.items() if k not in used_q for x in q.get('rest', [q])), key=lambda q: not q.get('applied'))      # 내역서로 옮길 '적용수량' 시트의 항목을 먼저
     return res
 
 
@@ -931,6 +1079,11 @@ def analyze(estimate_paths, quantity_paths):
                     qgrids.append((qname, read_grid(qpath)))
                 except Exception:
                     pass                                            # 읽지 못한 사유는 위에서 이미 알렸다
+        try:
+            import anchor_check
+            result['anchor'] = anchor_check.scan(qgrids)
+        except Exception as e:
+            notes.append(f'앵커 접착제 주입량 점검 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
         result['matrix'] = quantity_matrix.analyze(qgrids) if qgrids else None
     except Exception as e:
         notes.append(f'물량산출서 펼친 집계표 검산 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
@@ -951,7 +1104,7 @@ def analyze(estimate_paths, quantity_paths):
 
 def to_markdown(res, limit=LIST_LIMIT):
     lines = []
-    if not res['estimate_tables'] and not res['quantity_tables'] and not res.get('matrix') and not res.get('errors'):
+    if not res['estimate_tables'] and not res['quantity_tables'] and not res.get('matrix') and not res.get('errors') and not res.get('anchor'):
         if res['notes']:
             return '\n'.join('- ' + n for n in res['notes'])
         return ''
@@ -1069,6 +1222,9 @@ def to_markdown(res, limit=LIST_LIMIT):
             lines.append(quantity_matrix.markdown(res['matrix'], limit))
         except Exception as e:
             lines.append('- ⚠️ 물량산출서 펼친 집계표 검산 결과를 표로 만드는 중 오류가 나 표시하지 못했습니다(' + type(e).__name__ + ').')
+    if res.get('anchor'):
+        import anchor_check
+        lines += anchor_check.to_lines(res['anchor'])
     if res.get('errors'):
         try:
             import formula_errors
