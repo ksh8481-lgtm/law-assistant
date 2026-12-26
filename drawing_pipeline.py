@@ -16,6 +16,7 @@ import plan_bill as pb
 import drawing_counts
 import drawing_specs
 import drawing_units
+import station_areas
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -65,7 +66,7 @@ def collect_pages(drawing_inputs, notes):
             except Exception as e:
                 notes.append(f'도면 "{name}": DXF 를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__}). CAD 에서 DXF(ASCII) 로 다시 저장하거나 PDF 로 출력해 올려 주세요.')
                 continue
-            if n == 0:
+            if n == 0 and not dxt.has_stations(path):
                 notes.append(f'도면 "{name}": DXF 에서 선으로 그려진 표(재료표·철근표)를 찾지 못했습니다. 표가 선 없이 글자만 있거나 그림(이미지)이면 PDF 로 출력해 올려 주세요.')
             if n > MAX_PAGES_PER_FILE:
                 notes.append(f'도면 "{name}": 장 {n}개 중 앞의 {MAX_PAGES_PER_FILE}개만 읽습니다.')
@@ -340,7 +341,11 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
             result['counts'] = drawing_counts.compare([{'file': p['file'], 'counts': p['specs'].get('counts') or []} for p in spec_pages], quantity_inputs, estimate_inputs)
         except Exception as e:
             notes.append(f'평면도의 기호 개수를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
-    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units')), drawing_counts.markdown(result.get('counts'))) if x)
+        try:
+            result['stations'] = station_areas.compare([{'file': p['file'], 'rows': p['specs'].get('stations') or []} for p in spec_pages], quantity_inputs)
+        except Exception as e:
+            notes.append(f'횡단면도의 측점별 면적표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
+    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units')), drawing_counts.markdown(result.get('counts')), station_areas.markdown(result.get('stations'))) if x)
     return result
 
 

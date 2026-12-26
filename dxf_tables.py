@@ -805,6 +805,11 @@ def take_specs(path):
     return _SPECS.pop(path, None)
 
 
+def has_stations(path):
+    """횡단면도의 측점별 면적표를 읽었는지(선으로 그린 표가 없어도 대조할 수 있다)."""
+    return bool((_SPECS.get(path) or {}).get('stations'))
+
+
 def clear_cache():
     """읽은 표(도면 내용)를 메모리에 오래 두지 않는다. 분석이 끝나면 부른다."""
     _CACHE.clear()
@@ -845,6 +850,11 @@ def _read_pages(path, fallback_title):
         _SPECS[path]['counts'] = drawing_counts.extract(inserts, texts, _title_and_scale(texts, fallback_title)[0])
     except Exception:                                                # 기호를 못 세어도 다른 도면 대조는 계속한다
         _SPECS[path]['counts'] = []
+    import station_areas
+    try:
+        _SPECS[path]['stations'] = station_areas.extract(texts)
+    except Exception:                                                # 측점별 면적표를 못 읽어도 다른 도면 대조는 계속한다
+        _SPECS[path]['stations'] = []
     found = []
     tindex = _TextIndex(texts)
     for g in _grid_tables(segs, texts):
