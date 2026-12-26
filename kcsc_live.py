@@ -229,12 +229,71 @@ def build(text, project_name=''):
             res['note'] = str(e)
     head = '=== [국가건설기준(KDS/KCS) 원문 발췌 - 국가건설기준센터에서 받음] ===\n'
     rule = ('위 발췌에 있는 기준만 번호를 적어 인용하고, 발췌에 없는 기준의 번호나 내용·수치는 기억으로 쓰지 마십시오. '
-            '필요하면 "관련 국가건설기준 확인 필요"라고만 쓰십시오. 발췌는 일부 조항이므로, 발췌에 없다는 이유로 기준에 규정이 없다고 쓰지 말고, "(이하 줄임)"으로 끝난 조항은 뒤에 단서가 더 있을 수 있다고 보십시오.')
+            '필요하면 "관련 국가건설기준 확인 필요"라고만 쓰십시오. '
+            '"통상 ○○당 1회", "일반적으로 ○○mm"처럼 근거를 댈 수 없는 시험 빈도·횟수·간격·치수도 쓰지 말고, 발췌에 빈도가 비어 있으면 "시험 빈도는 원문·공사시방서 확인 필요"라고 쓰십시오. 발췌는 일부 조항이므로, 발췌에 없다는 이유로 기준에 규정이 없다고 쓰지 말고, "(이하 줄임)"으로 끝난 조항은 뒤에 단서가 더 있을 수 있다고 보십시오.')
+    res['parts'] = parts
     res['context'] = head + ('\n\n'.join(parts) if parts else '(이번에는 받은 원문이 없습니다)') + '\n\n' + rule
     return res
 
 
-def annotate(text, res):
+UNVERIFIED = ' (⚠️ 원문에서 확인 안 됨)'
+_UNIT = r'(?:mm|cm|km|m2|m3|m²|m³|㎡|㎥|㎜|㎝|m|MPa|kN|kg|ton|톤|%|％|℃|°C|배|회|일|시간|개소|개|본|공|경간)'
+_NUM = r'(?<![\w.%,\-/])\d+(?:,\d{3})*(?:\.\d+)?'
+_FREQ = re.compile(_NUM + r'\s*' + _UNIT + r'\s*(?:당|마다)(?:\s*\d+\s*(?:회|개소|개|본|공|번))?')      # '50공당 1회'
+_VALUE = re.compile(_NUM + r'\s*' + _UNIT + r'(?![A-Za-z0-9²³])')
+_USUAL = re.compile(r'통상|일반적으로|보통은|관례|경험상')
+_LINK = re.compile(r'(\]\([^)]*\))')
+
+
+def _flat(s):
+    s = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', re.sub(r'\s+', '', str(s or '')))
+    for a, b in (('㎡', 'm2'), ('m²', 'm2'), ('㎥', 'm3'), ('m³', 'm3'), ('㎜', 'mm'), ('㎝', 'cm'), ('°C', '℃'), ('％', '%'), ('톤', 'ton')):
+        s = s.replace(a, b)
+    return s
+
+
+def mark_numbers(text, context, documents=''):
+    """AI 답변의 수치 중 받은 기준 원문에도 올린 문서에도 없는 것에 표시를 붙인다(맞고 틀림은 판정하지 않는다).
+    보는 곳: '50공당 1회' 같은 빈도, '통상·일반적으로'가 있는 문장의 수치, 기준 번호를 인용한 줄의 수치."""
+    std, docs = _flat(context), _flat(documents)
+
+    def has(hay, token):
+        return re.search(r'(?<![\d.])' + re.escape(token) + (r'(?!m)' if token.endswith('m') else r'(?!\.?\d)'), hay) is not None
+
+    def check(m, loose):
+        token = _flat(m.group(0))
+        if has(std, token) or has(docs, token):
+            return m.group(0)
+        num = re.match(r'[\d.]+', token).group(0)
+        if loose and has(docs, num):                                    # 표에서는 수량과 단위가 다른 칸이라 문서 쪽은 숫자만 맞아도 넘어간다
+            return m.group(0)
+        return m.group(0) + UNVERIFIED
+
+    def freq(m):
+        if re.match(r'1\s*\D', m.group(0)) and not re.search(r'회|번|마다', m.group(0)):      # '1개소당', '1m당'은 단위수량 표현이다
+            return m.group(0)
+        return check(m, False)
+
+    def part(seg, cited):
+        out, last = [], 0
+        for m in _FREQ.finditer(seg):
+            out += [(seg[last:m.start()], True), (freq(m), False)]
+            last = m.end()
+        out.append((seg[last:], True))
+        usual = _USUAL.search(seg)
+        if not (usual or cited):
+            return ''.join(s for s, _ in out)
+        return ''.join(_VALUE.sub(lambda m: check(m, not usual), s) if open_ else s for s, open_ in out)
+
+    lines = []
+    for line in text.split('\n'):
+        cited = bool(_CITE.search(line))
+        sentences = re.split(r'(?<=[.!?])(?=\s)', line)
+        lines.append(''.join(s if _LINK.fullmatch(s) else part(s, cited) for x in sentences for s in _LINK.split(x)))
+    return '\n'.join(lines)
+
+
+def annotate(text, res, documents=''):
     """AI 답변에서 원문을 주지 않은 기준 번호 뒤에 표시를 붙이고, 맨 뒤에 이번에 쓴 기준 목록을 단다."""
     used = {c for c, _, _ in res['used']}
     names = res['names']
@@ -244,7 +303,7 @@ def annotate(text, res):
         if code in used:
             return m.group(0)
         return m.group(0) + (' (⚠️ 국가건설기준 목록에 없는 번호)' if names and len(code) == 9 and code not in names else ' (⚠️ 원문 미확인)')
-    out = _CITE.sub(mark, text)
+    out = _CITE.sub(mark, mark_numbers(text, '\n'.join(res.get('parts') or []), documents))
     L = ['### 📚 이번 검토에 쓴 국가건설기준 원문']
     if res['used']:
         L += ['', '| 기준 | 이름 | 판 |', '|---|---|---|'] + [f"| {label(c)} | {n.replace('|', '/')} | {v} |" for c, n, v in res['used']]
@@ -253,4 +312,6 @@ def annotate(text, res):
         L += ['', f"- ⚠️ {res['note']}."]
     if '⚠️ 원문 미확인' in out or '목록에 없는 번호' in out:
         L += ['', '**"원문 미확인"** 은 AI가 원문 없이 적은 기준이라는 뜻입니다. 번호와 내용을 직접 확인하기 전에는 근거로 쓰지 마십시오.']
+    if UNVERIFIED.strip() in out:
+        L += ['', '**"원문에서 확인 안 됨"** 은 그 수치가 이번에 받은 기준 원문(일부 조항)과 올린 문서의 글자에 없다는 뜻입니다. AI가 기억으로 쓴 숫자일 수 있으니 원문을 확인하기 전에는 쓰지 마십시오.']
     return out.rstrip() + '\n\n' + '\n'.join(L)

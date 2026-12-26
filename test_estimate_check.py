@@ -793,5 +793,58 @@ class SameQuantityPairingTests(Base):
             self.assertEqual(self.pairs(est, qty), [], est)
 
 
+class FalseAlarmTests(Base):
+    """2026-12-26 실제 서류: 운반비·처리비를 같은 품목으로 본 것, 집계 시트에 옮겨 적은 수량을 두 번 더한 것."""
+
+    @staticmethod
+    def bill(*rows):
+        head = ['품명', '규격', '단위', '수량', '합계 단가', '합계 금액']
+        p = {'name': 1}
+        return [{'sheet': '내역서', 'columns': p, 'rows': [
+            {'row': i, 'name': n, 'spec': '', 'unit': u, 'qty': q, 'price': {'합계': pr}, 'amount': {'합계': q * pr if u else am},
+             'is_total': not u, **({} if u else {'is_heading': True})} for i, (n, u, q, pr, am) in enumerate(rows, len(head))]}]
+
+    def kinds(self, *rows):
+        return [f['kind'] for f in ec.check_estimate(self.bill(*rows))]
+
+    def test_haul_and_disposal_prices_are_not_compared(self):
+        a, b = ('a.폐콘크리트', 'ton', 10, 100, 0), ('a.폐콘크리트', 'ton', 10, 200, 0)
+        self.assertEqual(self.kinds(('1. 폐기물 운반비', '', 0, None, 1000), a, ('2.폐기물 처리비', '', 0, None, 2000), b), [])
+        for h1, h2 in (('1. 옹벽공', '2. 배수공'), ('1. 폐기물 운반비', '2. 기타'), ('1. 폐기물 운반비', '2. 토사 운반'), ('1. 운반비', '2. 운반 및 처리')):
+            self.assertEqual(self.kinds((h1, '', 0, None, 1000), a, (h2, '', 0, None, 2000), b), ['같은 품목 단가 다름'], (h1, h2))
+
+    def test_difference_under_the_same_heading_is_still_reported(self):
+        a, b, c = (('폐콘크리트', 'ton', 10, x, 0) for x in (100, 200, 300))
+        f = ec.check_estimate(self.bill(('운반비', '', 0, None, 1), a, b, ('처리비', '', 0, None, 1), c))
+        self.assertEqual(len(f), 1)
+        self.assertNotIn('300', f[0]['detail'])
+
+    def qty(self, sheets, files=None):
+        t = [{'sheet': s, 'file': (files or {}).get(s, 'a.xlsx'), 'rows': [{'row': 1, 'name': '고재대', 'spec': '', 'unit': 'ton', 'qty': q, 'is_total': False}]} for s, q in sheets]
+        return next(iter(ec.aggregate(t, skip_copies=True).values()))['qty']
+
+    def test_value_copied_to_the_summary_is_counted_once(self):
+        self.assertEqual(self.qty([('처리공 수량집계', 0.9), ('가드레일철거', 0.0), ('방지책철거', 0.9)]), 0.9)
+        self.assertAlmostEqual(self.qty([('처리공 수량집계', 5.0), ('철거 A', 2.0), ('철거 B', 3.0)]), 5.0)
+        self.assertEqual(self.qty([('보강공 수량집계', 53), ('보강공 자재집계', 53)]), 53)
+
+    def test_different_quantities_are_still_added(self):
+        self.assertEqual(self.qty([('1구간 집계', 40), ('2구간 집계', 40)]), 80)
+        self.assertEqual(self.qty([('1구간 집계', 40), ('2구간', 40)]), 80)
+        self.assertEqual(self.qty([('좌측 집계', 40), ('우측 옹벽', 40)]), 80)
+        self.assertAlmostEqual(self.qty([('사다리집계', 0.2), ('방지책집계', 8.2)]), 8.4)
+        self.assertEqual(self.qty([('철거 A', 2), ('철거 B', 2)]), 4)
+        self.assertEqual(self.qty([('집계', 5), ('철거', 5)], {'집계': 'a.xlsx', '철거': 'b.xlsx'}), 10)
+
+    def test_report_says_what_was_left_out(self):
+        e, q = self.path('fe.xlsx'), self.path('fq.xlsx')
+        make_xlsx(e, {'내역서': [SIMPLE_HEAD, ['고재대', None, 'ton', 7, 100, 700], ['철망', None, 'm2', 3, 10, 30]]})
+        make_xlsx(q, {'철거공 수량집계': [SIMPLE_HEAD, ['고재대', None, 'ton', 7, None, None]], '방지책철거': [SIMPLE_HEAD, ['고재대', None, 'ton', 7, None, None]]})
+        r = ec.analyze([{'path': e, 'name': 'e.xlsx'}], [{'path': q, 'name': 'q.xlsx'}])
+        self.assertEqual(r['compare']['diff'], [])
+        self.assertIn('**한 번만 센** 항목: 고재대 7ton', ec.to_markdown(r))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+

@@ -144,5 +144,41 @@ class AnnotateTests(unittest.TestCase):
         self.assertIn('KCS 14 20 (⚠️ 원문 미확인) 계열', k.annotate('KCS 14 20 계열', self.R))
 
 
+class NumberTests(unittest.TestCase):
+    """AI가 원문에 없는 시험 빈도를 '통상'이라며 쓴 일(2026-12-26)."""
+    STD = '[KCS 11 70 10]\n- <3.2.1> 설계인발내력의 80%에 달하면 합격, 간격 2m ~ 3m, 단부 60m ~ 100m마다, 온도 10℃～25℃'
+
+    def m(self, t, docs=''):
+        return k.mark_numbers(t, self.STD, docs)
+
+    def test_invented_frequency_is_marked(self):
+        self.assertIn('50공당 1회 (⚠️ 원문에서 확인 안 됨)', self.m('시험 빈도(통상 50공당 1회)가 충분한지 검토'))
+        self.assertIn('200㎡마다 (⚠️', self.m('200㎡마다 시험할 것'))
+
+    def test_frequency_in_the_source_or_documents_is_not_marked(self):
+        self.assertNotIn('⚠️', self.m('단부지주는 100 m마다 설치'))
+        self.assertNotIn('⚠️', self.m('통상 50공당 1회', '시방: 50공 당 1회 시험'))
+
+    def test_quoted_numbers(self):
+        self.assertNotIn('⚠️', self.m('KCS 11 70 10에 따르면 80%, 2m~3m, 25℃ 이하'))
+        self.assertIn('90% (⚠️', self.m('KCS 11 70 10에 따르면 90% 이상'))
+        self.assertNotIn('⚠️', self.m('KCS 11 70 10 관련 연장 36.06m', '낙석방지책 | m | 36.06'))      # 표에서는 단위가 다른 칸
+        self.assertIn('8% (⚠️', self.m('KCS 11 70 10에 따라 8%'))                                      # 80% 의 일부로 맞추지 않는다
+
+    def test_partial_matches_do_not_count(self):
+        self.assertIn('1m마다 (⚠️', self.m('통상 1m마다 시험'))
+        self.assertIn('2m (⚠️', k.mark_numbers('통상 2m 간격', '두께 2mm'))
+        self.assertIn('8% (⚠️', k.mark_numbers('KCS 11 70 10에 따라 8%', '없음', '요율 | 8.5'))
+
+    def test_ordinary_text_and_links_are_untouched(self):
+        for t in ('내역서 7 m³ ↔ 산출서 6.66 m³', '1개소당 수량과 1m당 재료', 'KCS 11 70 10 [법](https://a.kr/%EA%B1%84%)', '통상적인 검토'):
+            self.assertEqual(self.m(t), t)
+
+    def test_annotate_explains_the_mark(self):
+        t = k.annotate('통상 50공당 1회', dict(AnnotateTests.R, parts=[self.STD]))
+        self.assertIn('**"원문에서 확인 안 됨"** 은', t)
+        self.assertNotIn('확인 안 됨', k.annotate('이상 없음', dict(AnnotateTests.R, parts=[self.STD])))
+
+
 if __name__ == '__main__':
     unittest.main()

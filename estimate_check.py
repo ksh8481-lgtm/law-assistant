@@ -300,12 +300,43 @@ def load_tables(path):
 
 
 # ------------------------------------------------------------------ 내역서 검산
+# 바로 위 제목이 말하는 일의 종류. '폐기물 운반비' 아래와 '폐기물 처리비' 아래의 '폐콘크리트'는 이름이 같아도 다른 일이라 단가가 다른 것이 정상이다.
+WORK_KINDS = (('운반', r'운반'), ('처리', r'처리'), ('상차', r'상차'), ('설치', r'(?<!재)설치'), ('재설치', r'재설치'), ('철거', r'철거|해체'),
+              ('제작', r'제작'), ('자재', r'자재|재료|구입'), ('파쇄', r'파쇄'))
+
+
+def _work_kinds(heading):
+    t = _norm_label(heading)
+    return frozenset(k for k, rx in WORK_KINDS if re.search(rx, t))
+
+
+def _price_conflict(items):
+    """같은 품목 [(줄, 단가, 일의 종류)] 중 단가가 다른 것. 제목의 일의 종류가 서로 겹치지 않는 줄끼리는 비교하지 않는다(제목에서 종류를 모르면 비교한다)."""
+    groups = {}
+    for it in items:
+        groups.setdefault(it[2], []).append(it)
+    bad = set()
+    kinds = list(groups)
+    for i, a in enumerate(kinds):
+        for b in kinds[i:]:
+            if a is not b and a and b and not a & b:
+                continue
+            prices = [p for g in {a, b} for _, p, _ in groups[g]]
+            hi = max(prices)
+            if len(prices) >= 2 and hi > 0 and (hi - min(prices)) / hi > PRICE_REL_TOL:
+                bad |= {a, b}
+    return [it for it in items if it[2] in bad]
+
+
 def check_estimate(tables):
     """내역서 안에서 코드로 확인 가능한 오류 목록(사실만)."""
     findings = []
     for t in tables:
         by_key = {}
+        kinds = frozenset()
         for r in t['rows']:
+            if r['name'] and (r.get('is_heading') or (not r['is_total'] and not r['unit'] and not r['qty'])):
+                kinds = _work_kinds(r['name'])
             if r['is_total']:
                 continue
             q, pr, am = r['qty'], r['price'], r['amount']
@@ -338,13 +369,12 @@ def check_estimate(tables):
                 tprice = sum(pr[g] for g in comps)
             # 같은 이름이어도 '식'(일식)·'%'(요율) 줄은 줄마다 금액·기준 금액이 다른 것이 정상이라 단가 일치 검사에서 뺀다
             if r['name'] and tprice is not None and q and r['unit'].strip() not in ('식', '%', '％'):
-                by_key.setdefault(norm_key(r), []).append((r, tprice))
+                by_key.setdefault(norm_key(r), []).append((r, tprice, kinds))
         for key, items in by_key.items():
-            prices = [p for _, p in items]
-            lo, hi = min(prices), max(prices)
-            if len(items) >= 2 and hi > 0 and (hi - lo) / hi > PRICE_REL_TOL:
+            items = _price_conflict(items)
+            if items:
                 r0 = items[0][0]
-                rows_txt = ', '.join(f'{r["row"]}행 {fmt(p)}원' for r, p in items[:6])
+                rows_txt = ', '.join(f'{r["row"]}행 {fmt(p)}원' for r, p, _ in items[:6])
                 findings.append({'sheet': t['sheet'], 'row': r0['row'], 'name': r0['name'], 'spec': r0['spec'],
                                  'kind': '같은 품목 단가 다름', 'detail': f'같은 품명·규격·단위인데 단가가 서로 다릅니다: {rows_txt}'})
     return findings
@@ -402,17 +432,59 @@ def _bare_key(item):
     return (norm_text(strip_numbering(item['name'])), norm_text(item['spec']), norm_text(item['unit']))
 
 
-def aggregate(tables):
-    """품목(이름·규격·단위)별 수량 합계. 같은 품목이 여러 줄이면 합산하고 줄 수를 기록한다."""
+def _different_part(a, b):
+    """시트 이름이 서로 다른 구간·위치를 가리키는가('1구간 집계' <-> '2구간', '좌측' <-> '우측')."""
+    return any(x and y and x != y for x, y in ((_numbers(a), _numbers(b)), (set(DISTINCT_RE.findall(a)), set(DISTINCT_RE.findall(b)))))
+
+
+def _copied_sheets(sheets):
+    """한 파일 안의 {시트: 수량} 에서 다른 시트의 수량을 옮겨 적은 것으로 볼 시트들(더하지 않는다).
+    (1) 집계 시트의 수량 = 나머지 산출 시트들의 합  (2) '○○공 수량집계'와 '○○공 자재집계'처럼 같은 공종의 두 집계가 같은 수량.
+    구간이 다른 두 집계처럼 우연히 같을 수 있는 것은 빼지 않는다."""
+    def same(a, b):
+        return abs(a - b) <= 1e-6 * max(abs(a), abs(b))
+
+    def base(n):
+        return re.sub(r'수량|자재|재료|총괄|집계|표|\s', '', n)
+    live = {n: q for n, q in sheets.items() if q}
+    drop = set()
+    summary = [n for n in live if '집계' in n]
+    for i, a in enumerate(summary):
+        for b in summary[i + 1:]:
+            if b not in drop and base(a) and base(a) == base(b) and same(live[a], live[b]):
+                drop.add(b)
+    summary = [n for n in summary if n not in drop]
+    detail = [n for n in live if '집계' not in n]
+    if len(summary) == 1 and detail and not any(_different_part(summary[0], n) for n in detail) and same(live[summary[0]], sum(live[n] for n in detail)):
+        drop |= set(detail)
+    return drop
+
+
+def aggregate(tables, skip_copies=False):
+    """품목(이름·규격·단위)별 수량 합계. 같은 품목이 여러 줄이면 합산하고 줄 수를 기록한다.
+    skip_copies: 산출 시트의 값을 집계 시트에 옮겨 적은 것은 한 번만 센다(물량산출서용)."""
+    copied, seen = {}, {}
+    if skip_copies:
+        for t in tables:
+            for r in t['rows']:
+                if not r['is_total'] and r['name'] and r['qty'] is not None:
+                    by = seen.setdefault((norm_key(r), t.get('file', '')), {})
+                    by[t['sheet']] = by.get(t['sheet'], 0.0) + r['qty']
+        copied = {k: d for k, by in seen.items() if len(by) > 1 for d in [_copied_sheets(by)] if d}
     agg = {}
     for t in tables:
         for r in t['rows']:
             if r['is_total'] or not r['name'] or r['qty'] is None or r['unit'].strip() in ('%', '％'):      # 요율 줄은 수량이 아니라 % 값이다
                 continue
             k = norm_key(r)
+            if t['sheet'] in copied.get((k, t.get('file', '')), ()):
+                continue
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
             a['qty'] += r['qty']
             a['lines'] += 1
+    for (k, _file), sheets in copied.items():
+        if k in agg:
+            agg[k].setdefault('copied', []).extend(sorted(sheets))
     return agg
 
 
@@ -547,13 +619,13 @@ def compare_quantities(est_tables, qty_tables):
         qa = aggregate(applied)
         for a in qa.values():
             a['applied'] = True
-        qo = aggregate([t for t in qty_tables if not APPLIED_SHEET_RE.search(t['sheet'])])
+        qo = aggregate([t for t in qty_tables if not APPLIED_SHEET_RE.search(t['sheet'])], skip_copies=True)
         qty = dict(qo)
         qty.update(qa)
         applied_info = {'sheets': sorted({f'{t.get("file", "")} / {t["sheet"]}' for t in applied}), 'items': len(qa), 'replaced': len(set(qa) & set(qo))}
     else:
-        qty = aggregate(qty_tables)
-    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': []}
+        qty = aggregate(qty_tables, skip_copies=True)
+    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'copied': [q for q in qty.values() if q.get('copied')], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': []}
 
     def put(e, q):
         p = _pair(e, q)
@@ -934,6 +1006,10 @@ def to_markdown(res, limit=LIST_LIMIT):
         multi = [p for p in c['equal'] + c['diff'] + c['rounding'] if p['lines_qty'] > 1]
         if multi:
             lines.append(f'- 참고: 물량산출서에서 같은 품목이 여러 줄이라 합산한 항목이 {len(multi)}개입니다(줄마다 "계"가 따로 있는 서식이면 이중 합산으로 보일 수 있으니 차이가 큰 항목은 원본을 확인하세요).')
+        if c.get('copied'):
+            names = ', '.join(f'{q["name"]} {fmt(q["qty"])}{q["unit"]}({q["where"]}, 뺀 시트: {"·".join(n.strip() for n in q["copied"][:3])})' for q in c['copied'][:6])
+            more = f' 외 {len(c["copied"]) - 6}개' if len(c['copied']) > 6 else ''
+            lines.append(f'- 참고: 같은 수량이 한 파일의 집계 시트와 다른 시트에 똑같이 있어 옮겨 적은 것으로 보고 **한 번만 센** 항목: {_md_cell(names)}{more}. 서로 다른 물량이면 더해야 하니 확인하세요.')
         if c['diff']:
             rows = sorted(c['diff'], key=lambda p: -abs(p['diff_pct']))
             lines += ['', '수량 차이(차이율 큰 순):', '', '| 품명(규격) | 단위 | 내역서 | 물량산출서 | 차이 | 위치 |', '|---|---|---|---|---|---|']

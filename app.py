@@ -2668,7 +2668,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         if not ai_result.startswith("🔴 [오류]"):
-            final_text = kcsc_live.annotate(final_text, kcsc)
+            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '']))
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):
