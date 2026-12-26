@@ -36,8 +36,8 @@ ITEMS = [
     ('환경보전비', '환경보전비', '환경보전비', 'list'),
     ('기타경비', '기타경비', '기타경비', 'grid'),
     ('하도급대금 지급보증 수수료', '(?:건설)?하도급대금지급보증', '건설하도급대금지급보증서발급수수료', 'list'),
-    ('건설기계대여대금 지급보증', '건설기계대여대금지급보증', '건설기계대여대금지급보증액발급금액', 'list'),
-    ('석면분담금', '석면(?:피해구제)?분담금', '석면분담금', 'one'),
+    ('건설기계대여대금 지급보증', '건설기계대여(?:대금|금)지급보증', '건설기계대여대금지급보증액발급금액', 'list'),
+    ('석면분담금', '석면(?:피해구제)?[분부]담금', '석면분담금', 'one'),
     ('임금채권부담금', '임금채권(?:보장)?부담금', '임금채권부담금', 'one'),
     ('일반관리비', '일반관리비', '일반관리비', 'grid'),
     ('이윤', '이윤', '이윤', 'grid'),
@@ -286,7 +286,9 @@ def scan(estimate_inputs):
                     nums = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
                     if here_direct is None and name.startswith('직접공사비') and nums and max(nums) > 1000:
                         here_direct = max(nums)
-                    item = next((n for n, rx, _h, _s in ITEMS if re.match(rx, name)), None)
+                    # '무 | 간 접 노 무 비'처럼 세로로 병합한 묶음 이름이 앞 칸에 있으면 그다음 칸의 비목 이름을 본다
+                    names = [name] + ([_flat(v) for v in [x for x in vals if isinstance(x, str)][1:3]] if len(name) <= 1 else [])
+                    item = next((n for nm in names for n, rx, _h, _s in ITEMS if re.match(rx, nm)), None)
                     if not item:
                         continue
                     rate = next((float(m.group(1)) for v in vals if isinstance(v, str) and not re.match(r'\.?EQ', v.strip(), re.I)
@@ -306,6 +308,9 @@ def scan(estimate_inputs):
                             found[item].append(h)
         except Exception as e:
             notes.append(f'내역서 "{fname}"에서 제비율을 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
+    for item, hits in found.items():                                  # 원가계산서에 비율이 있으면, 같은 금액만 옮겨 적은 총괄표 줄은 뺀다
+        known = {h['amount'] for h in hits if h['rate'] is not None}
+        found[item] = [h for h in hits if h['rate'] is not None or h['amount'] not in known]
     return found, notes
 
 
