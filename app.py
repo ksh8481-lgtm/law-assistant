@@ -27,6 +27,7 @@ import award_engine
 import award_reverse
 from doc_extract import extract_text_from_file
 import estimate_check
+import doc_consistency
 import drawing_pipeline
 
 app = Flask(__name__)
@@ -2417,6 +2418,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         uploaded_genai_files = []
         estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
         xsection_inputs = []                                                   # 도면 칸의 횡단면도 PDF(측점별 수량 표가 있는 것) - 토공량계산서와 대조한다
+        report_inputs = []                                                     # 설계보고서·시방서 - 끝까지 나눠 읽어 서로 다른 값을 찾는다(doc_consistency)
         earthwork_inputs = []                                                  # 물량산출서 칸에 올라온 PDF(토공량계산서일 수 있음) - 글자를 읽어 프로그램이 검산한다
 
         total_files = len(saved_files)
@@ -2449,6 +2451,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     xsection_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
                     drawing_inputs.append({'path': path, 'name': fname})
+                elif category == 'file_report' and fname.lower().endswith(('.pdf', '.hwp', '.hwpx', '.docx', '.txt')):
+                    report_inputs.append({'path': path, 'name': fname})
                 else:
                     try:
                         os.remove(path)
@@ -2459,6 +2463,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         code_check = {'markdown': '', 'notes': []}
         drawing_check = {'markdown': '', 'notes': []}
         earthwork_md, xsection_md, earthwork_results = '', '', []
+        consistency_md = ''
         overhead = {'markdown': '', 'ai': ''}
         try:
             if estimate_inputs or quantity_inputs:
@@ -2493,8 +2498,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
                     xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
+            if report_inputs:
+                try:
+                    consistency_md = doc_consistency.analyze(report_inputs, [x for x in estimate_inputs + quantity_inputs if not x['name'].lower().endswith('.xls')],
+                                                             progress=lambda text: _dr_stage(job_id, text))['markdown']
+                except Exception as e:
+                    print(f"[Design Review] 서류 값 견주기 실패: {type(e).__name__}: {e}")
+                    consistency_md = '- ⚠️ 서류끼리 값을 견주는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
         finally:
-            for it in estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
+            for it in report_inputs + estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
                 try:
                     os.remove(it['path'])
                 except Exception:
@@ -2615,6 +2627,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         위 결과의 숫자·차이·판정은 프로그램이 계산한 값입니다. 다시 계산하거나 바꾸지 말고, '판독 불확실'로 분류된 항목은 단정하지 말고 원본 도면 확인이 필요하다고 쓰십시오. ⑦(연장·천공 지름), ⑧(1m당·개당 재료표), ⑨(기호 개수)의 차이는 도면마다 보여 주는 구간, 천공 작업, 적용한 도면 줄, 적용률이 다를 수 있으므로 오류로 확정하지 말고 확인이 필요하다고만 쓰십시오.
         """
 
+        consistency_block = ""
+        if consistency_md:
+            consistency_block = f"""
+        [서류끼리 다르게 적힌 값 - 원문에 실제로 있는 것을 프로그램이 확인함]
+        {consistency_md[:8000]}
+
+        위 표의 '서로 다르게 적힌 값'은 🟡 판정에 값과 위치를 그대로 인용해 반영하십시오. 어느 쪽이 맞는지, 왜 다른지는 쓰지 마십시오. '확실하지 않은 값'은 지적으로 쓰지 마십시오.
+        """
+
         prompt = f"""
         [공사 기본 정보]
         - 공사명: {project_name}
@@ -2625,6 +2646,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         [첨부된 문서 종류]
         {doc_summary}
         {code_check_block}
+        {consistency_block}
         {drawing_check_block}
         {kcsc_context}
 
@@ -2681,6 +2703,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             front.append(xsection_md)
         if drawing_check.get('markdown'):
             front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (대조·계산은 프로그램, PDF 도면의 표만 AI가 옮겨 적음)\n\n" + drawing_check['markdown'])
+        if consistency_md:
+            front.append("## 📖 서류끼리 다르게 적힌 값 (옮겨 적기는 AI, 원문 확인·비교는 프로그램)\n\n" + consistency_md)
         if front:
             final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + final_text
 
