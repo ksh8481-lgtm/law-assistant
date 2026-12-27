@@ -104,6 +104,7 @@ def parse_sheet(rows):
     for c, v in list(cols.items()):                             # 합친 머리글이라 경로까지 같으면 열 번호를 붙인다
         if isinstance(v, tuple) and names.count(v[1]) > 1:
             cols[c] = ('part', f'{v[1]}#{c}')
+    pairs = _unit_pairs(rows[band[-1] + 1:], cols, (name_c, spec_c, unit_c), set(seg))
     items, cur_name = [], ''
     for rn, cells in rows[band[-1] + 1:]:
         name = cells.get(name_c)
@@ -115,11 +116,16 @@ def parse_sheet(rows):
         if not any(isinstance(cells.get(c), float) for c in cols):
             continue
         it = {'row': rn, 'name': cur_name, 'spec': spec, 'unit': str(cells.get(unit_c) or '').strip(), 'parts': {}, 'total': None, 'qty': None,
-              'rate': None, 'extra': None, 'grand': None}
+              'rate': None, 'extra': None, 'grand': None, 'units': []}
         it['key'] = (_n(ec.strip_numbering(cur_name)), _n(spec))
         it['subtotal'] = bool(ec.TOTAL_ROW_RE.search(_n(spec))) or name_is_total
         for c, kind in cols.items():
             v = cells.get(c)
+            if c in pairs:                                       # '1m당 수량 | 수량' 두 칸: 합산하는 것은 오른쪽의 수량이다
+                w = cells.get(c + 1)
+                if isinstance(v, float) and isinstance(w, float):
+                    it['units'].append((kind[1], v, pairs[c], w))
+                v = w
             if not isinstance(v, float):
                 continue
             if isinstance(kind, tuple):
@@ -132,6 +138,28 @@ def parse_sheet(rows):
     if not items or not (part_labels or 'rate' in kinds or 'qty' in kinds or 'total' in kinds or 'grand' in kinds):
         return None
     return {'items': items, 'part_labels': part_labels, 'kinds': kinds}
+
+
+def _unit_pairs(rows, cols, left, headed):
+    """유형마다 '단위당 수량 | 수량' 두 칸이고 머리글 바로 아래 줄에 연장·개소가 적힌 서식이면 {단위당 칸: 연장}.
+    두 칸이 다 있는 곳의 60% 이상에서 단위당 x 연장 = 수량일 때만 그 서식으로 본다."""
+    base = {}
+    for _rn, cells in rows[:3]:
+        if any(cells.get(c) not in (None, '') for c in left if c is not None):
+            break
+        base.update({c: v for c, v in cells.items() if isinstance(v, float) and v > 0 and isinstance(cols.get(c), tuple) and c + 1 not in headed})
+    ok = n = 0
+    for _rn, cells in rows:
+        for c, b in base.items():
+            u, w = cells.get(c), cells.get(c + 1)
+            if isinstance(u, float) and isinstance(w, float) and w:
+                n += 1
+                ok += _product_ok(u, b, w)
+    return base if n and ok >= 0.6 * n else {}
+
+
+def _product_ok(u, b, w):
+    return _close(u * b, w, 0.0006) or _ceil_ok(w, u * b)
 
 
 def _base_qty(it, sh):
@@ -173,6 +201,11 @@ def check_sheet(sheet, sh):
             if not _close(s, total, 0.005 * max(0, len(it['parts']) - 1)):
                 findings.append({'kind': '칸 합계 불일치', 'sheet': sheet, 'row': it['row'], 'name': it['name'], 'spec': it['spec'],
                                  'detail': f'칸 {len(it["parts"])}개의 합 {ec.fmt(s)} / 기재 계 {ec.fmt(total)} (차이 {ec.fmt(total - s)})'})
+        for label, u, b, w in it['units']:
+            checked += 1
+            if not _product_ok(u, b, w):
+                findings.append({'kind': '단위수량 계산 불일치', 'sheet': sheet, 'row': it['row'], 'name': it['name'], 'spec': it['spec'],
+                                 'detail': f'"{label}" {ec.fmt(u)} x {ec.fmt(b)} = {ec.fmt(u * b)} / 기재 {ec.fmt(w)}'})
         base = _base_qty(it, sh)
         if base is not None and it['rate'] is not None:
             raw = it['rate']

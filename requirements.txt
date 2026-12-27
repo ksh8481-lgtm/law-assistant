@@ -6,6 +6,7 @@ python-dotenv==1.0.0
 gunicorn==21.2.0
 pymupdf
 shapely>=2.0,<3
+olefile>=0.46,<1
 PyPDF2
 mcp
 fastmcp

@@ -103,8 +103,21 @@ def _header(rows, i):
         kinds = [bool(_AREA.match(sub[a])) for a, _ in pairs]
         if pairs:
             names = {c: v for c, v in cells.items() if isinstance(v, str) and c > dist} if j > i else {}
-            return dist, [(a, b, re.sub(r'\s+', ' ', names.get(a) or '').strip()) for a, b in pairs], j + 1, kinds
+            return dist, [(a, b, re.sub(r'\s+', ' ', names.get(a) or '').strip()) for a, b in pairs], j + 1, kinds, _full_names(rows[i:j], dist, pairs)
     return None
+
+
+def _full_names(head, dist, pairs):
+    """여러 줄·병합 머리글('흙깎기(중형)' 아래 '토사|리핑암')을 이어 붙인 공종 이름."""
+    out = [''] * len(pairs)
+    for _rn, cells in head:
+        cur, seen = '', {c: v for c, v in cells.items() if isinstance(v, str) and c > dist}
+        for n, (a, _b) in enumerate(pairs):
+            prev = pairs[n - 1][0] if n else dist
+            hit = [c for c in seen if prev < c <= a]
+            cur = _flat(seen[max(hit)]) if hit else cur
+            out[n] = f'{out[n]} {cur}'.strip()
+    return out
 
 
 def _station(cells, dist, first):
@@ -129,8 +142,8 @@ def tables(rows):
         if not h:
             i += 1
             continue
-        dist, pairs, i, kinds = h
-        tb = {'names': [p[2] for p in pairs], 'is_area': kinds, 'rows': [], 'total': None, 'total_row': None, 'skipped': []}
+        dist, pairs, i, kinds, full = h
+        tb = {'names': [p[2] for p in pairs], 'full': full, 'is_area': kinds, 'rows': [], 'total': None, 'total_row': None, 'skipped': []}
         broken = False
         while i < len(rows) and not _header(rows, i):
             rn, cells = rows[i]

@@ -821,7 +821,8 @@ def take_specs(path):
 
 def has_stations(path):
     """횡단면도의 측점별 면적표를 읽었는지(선으로 그린 표가 없어도 대조할 수 있다)."""
-    return bool((_SPECS.get(path) or {}).get('stations'))
+    s = _SPECS.get(path) or {}
+    return bool(s.get('stations') or s.get('cards'))
 
 
 def clear_cache():
@@ -870,6 +871,11 @@ def _read_pages(path, fallback_title):
         _SPECS[path]['stations'], titles = station_areas.read(texts)
     except Exception:                                                # 측점별 면적표를 못 읽어도 다른 도면 대조는 계속한다
         _SPECS[path]['stations'], titles = [], []
+    import station_cards
+    try:
+        _SPECS[path]['cards'] = station_cards.read(texts)
+    except Exception:                                                # 측점마다 따로 적힌 수량표를 못 읽어도 다른 대조는 계속한다
+        _SPECS[path]['cards'] = []
     if _SPECS[path]['stations']:
         import station_shapes
         t0 = time.monotonic()
