@@ -2453,7 +2453,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
                     drawing_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_report' and fname.lower().endswith(('.pdf', '.hwp', '.hwpx', '.docx', '.txt')):
-                    report_inputs.append({'path': path, 'name': fname})
+                    # 이름이 같은 파일이 둘이면 위치 표시와 그림 결과가 섞이므로 번호를 붙인다
+                    n, label, used = 1, fname, {x['name'] for x in report_inputs}
+                    while label in used:
+                        n += 1
+                        label = f'{fname} ({n}번째)'
+                    report_inputs.append({'path': path, 'name': label})
                 else:
                     try:
                         os.remove(path)
@@ -2501,15 +2506,16 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
                     xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
             if report_inputs:
+                picture_store = {}                            # 그림에서 옮겨 적은 글. 두 대조가 나눠 써서 같은 쪽을 AI 에 두 번 보내지 않는다
                 try:
                     consistency_md = doc_consistency.analyze(report_inputs, [x for x in estimate_inputs + quantity_inputs if not x['name'].lower().endswith('.xls')],
-                                                             progress=lambda text: _dr_stage(job_id, text))['markdown']
+                                                             progress=lambda text: _dr_stage(job_id, text), store=picture_store)['markdown']
                 except Exception as e:
                     print(f"[Design Review] 서류 값 견주기 실패: {type(e).__name__}: {e}")
                     consistency_md = '- ⚠️ 서류끼리 값을 견주는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
                 try:
                     _dr_stage(job_id, "기준값과 설계값을 맞춰 보는 중입니다")
-                    standard_md = standard_check.analyze(report_inputs, kcsc_live.known_names(), project_name, extracted_text_combined, progress=lambda text: _dr_stage(job_id, text))
+                    standard_md = standard_check.analyze(report_inputs, kcsc_live.known_names(), project_name, extracted_text_combined, progress=lambda text: _dr_stage(job_id, text), store=picture_store)
                 except Exception as e:
                     print(f"[Design Review] 기준값 대조 실패: {type(e).__name__}")
                     standard_md = '- ⚠️ 기준값과 설계값을 맞춰 보는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'

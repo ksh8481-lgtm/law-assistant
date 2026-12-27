@@ -3,6 +3,7 @@
 숫자를 잘못 읽을 수 있어, 볼 만한 말이 있는 쪽은 다른 모델로 한 번 더 읽고 두 번 모두 나온 숫자만 남긴다.
 """
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,9 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 import gemini_client as gc
 
 MAX_IMAGES = 100                          # 한 번 검토에서 AI 로 읽는 그림 수
+RESERVE = 30                              # 앞 단계(서류끼리 견주기)가 한도를 다 써도 기준값 대조가 새로 읽을 수 있는 수
 WORKERS = 2                               # 그림 하나를 그리는 데 최대 30MB 안팎(운영 메모리 512MB)
 MAX_SIDE = 2000                           # 긴 쪽 화소
 KEYWORDS = re.compile(r'안전율|F\.?\s?S|S\.?\s?F|마찰계수|월파|피복|경사|1\s*:\s*\d|인발|KDS|KCS')
+# 서류끼리 값을 견줄 때는 단위가 붙은 숫자가 있는 쪽이면 모두 쓴다
+ANY_VALUE = re.compile(KEYWORDS.pattern + r'|\d\s*(?:mm|cm|km|m\b|m[23²³]|[㎜㎝㎞㎡㎥㎏㎫㎪%]|kN|kg|t\b|MPa|톤|원|억|개|본|기|공|년|초|sec)|[DE]\.?\s?L\.?\s*\(?[+-]?\)?\s*\d')
 _NUM = re.compile(r'\d+(?:\.\d+)?')
 PROMPT = """이 그림은 공사 설계 서류의 한 쪽입니다. 보이는 글자를 그대로 옮겨 적으십시오.
 - 계산하거나 고치거나 짐작하지 마십시오. 흐려서 읽을 수 없는 칸은 "?"로 적으십시오.
@@ -39,6 +43,35 @@ def page_png(path, index):
         r = d[index].rect
         k = MAX_SIDE / max(r.width, r.height, 1)
         return d[index].get_pixmap(matrix=pymupdf.Matrix(k, k), alpha=False).tobytes('png')
+
+
+def pictures(path, name):
+    """글자가 거의 없는 PDF 쪽과 한글·워드 속 그림 -> [(이름, 위치, PNG 를 만드는 함수)]. 위치는 standard_check 와 같은 글자를 써서 결과를 나눠 쓴다."""
+    low = path.lower()
+    if low.endswith(('.hwp', '.hwpx', '.docx')):
+        import doc_tables
+        # 파일은 검토가 끝날 때까지 남아 있다. 그림 바이트를 모두 들고 있지 않게 하나씩 다시 읽는다
+        names = [n for n, b in doc_tables.images(path) if len(b) > 8000] if os.path.getsize(path) < 60 * 1024 * 1024 else []
+        return [(name, f'{n} (그림)', lambda n=n: _png(next(b for _, b in doc_tables.images(path, n)))) for n in names]
+    if not low.endswith('.pdf'):
+        return []
+    import pymupdf
+    out = []
+    with pymupdf.open(path) as doc:
+        for i, page in enumerate(doc):
+            n = len(re.sub(r'\s', '', page.get_text('text', flags=pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_PRESERVE_IMAGES)))
+            if n < 60 and (scan_area(page) > .5 or n < 10 and page.get_bboxlog()):          # 글자를 선으로 바꿔 저장한 쪽도 그림으로 본다
+                out.append((name, f'{i + 1}쪽(그림)', lambda i=i: page_png(path, i)))
+            page = None
+            if i % 10 == 9:
+                pymupdf.TOOLS.store_shrink(100)
+    return out
+
+
+def scan_area(page):
+    """쪽에서 그림이 차지하는 비율."""
+    import pymupdf
+    return sum(max(0, r.width) * max(0, r.height) for r in (pymupdf.Rect(x['bbox']) for x in page.get_image_info())) / max(1, page.rect.width * page.rect.height)
 
 
 def _ask(png, second=False):
@@ -73,21 +106,24 @@ def _agree(a, b):
     return out
 
 
-def read(tasks, until, ask=None, progress=None):
-    """tasks: [(이름, 위치, PNG 를 만드는 함수)] -> ([(이름, 위치, items)], 읽지 못한 수, 중단한 이유)"""
+def read(tasks, until, ask=None, progress=None, wanted=KEYWORDS, store=None):
+    """tasks: [(이름, 위치, PNG 를 만드는 함수)] -> ([(이름, 위치, items)], 읽지 못한 수, 중단한 이유)
+    store: {(이름, 위치): items}. 이미 읽은 쪽은 다시 묻지 않는다. 넓은 wanted(ANY_VALUE)로 먼저 읽은 결과를 KEYWORDS 로 다시 쓸 수 있다."""
+    store = {} if store is None else store
+    has = lambda items: wanted.search(json.dumps(items, ensure_ascii=False))
     ask, stop = ask or _ask, {}
 
     def work(t):
+        key = t[0], t[1]
+        if key in store:
+            return (*key, store[key] if has(store[key]) else [])
         if stop or time.time() > until:
             return None
         try:
             png = t[2]()
-            if png is None:
-                return t[0], t[1], []
-            a = ask(png)
-            if not KEYWORDS.search(json.dumps(a, ensure_ascii=False)):
-                return t[0], t[1], []
-            return t[0], t[1], _agree(a, ask(png, True))
+            a = ask(png) if png is not None else []
+            store[key] = _agree(a, ask(png, True)) if has(a) else []
+            return (*key, store[key])
         except Exception as e:
             if getattr(e, 'kind', None) in gc.FAIL_FAST_KINDS:
                 stop.setdefault('why', getattr(e, 'user_message', '') or 'AI 를 쓸 수 없음')

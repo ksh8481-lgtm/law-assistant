@@ -118,6 +118,20 @@ class AnalyzeTests(Base):
                             fact('길', '강도', '24', '', 1, '강도 24MPa로')], sec)
         self.assertEqual([f['u'] for f in got], ['m', 'mm', '', 'mpa'])
 
+    def test_neighbouring_table_cells_are_not_joined(self):
+        sec = dict(file='a', no=1, loc='1쪽', text='옹벽 3.5m\n150.0m\n24MPa\n활동 1.62\n1.5\n체적 12.0 m 3 이다\n면적 7.5m2 이다\n총액 1,250 천원\n관 11.5')
+        def one(v, u, q):
+            ok, bad = dc.verify([fact('옹벽', '값', v, u, 1, q)], [sec])
+            return ok[0]['num'][:2] if ok else None
+        self.assertEqual(one('150.0', 'm', '옹벽 3.5m 150.0m 24MPa'), ('길이', 150.0))
+        self.assertEqual(one('1.62', '', '활동 1.62 1.5')[1], 1.62)
+        self.assertEqual(one('1.5', '', '활동 1.62 1.5')[1], 1.5)
+        self.assertEqual(one('12.0', 'm3', '체적 12.0 m 3 이다'), ('부피', 12.0))
+        self.assertEqual(one('7.5', 'm', '면적 7.5m2 이다'), ('면적', 7.5))                 # AI 가 단위를 잘못 적으면 원문을 믿는다
+        self.assertEqual(one('1,250', '천원', '총액 1,250 천원'), ('돈', 1250000.0))
+        self.assertIsNone(one('1.5', '', '관 11.5'))
+        self.assertIsNone(one('621', '', '활동 1.62 1.5'))
+
     def test_a_huge_page_is_split(self):
         ch = dc.chunks([{'file': 'a', 'no': 3, 'loc': '3쪽', 'text': '가' * 30000}])
         self.assertEqual([len(c[0]['text']) for c in ch], [14000, 14000, 2000])
@@ -206,6 +220,62 @@ class AnalyzeTests(Base):
         self.assertEqual(ai.prompts, [])
 
 
+class PictureTests(Base):
+    """그림으로 된 쪽. 그림을 읽는 AI 는 가짜(ask_image)."""
+
+    def scan(self, name, blank=False):
+        import pymupdf
+        p = os.path.join(self.tmp.name, name)
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 500), False)
+        pix.clear_with(200)
+        with pymupdf.open() as d:
+            page = d.new_page()
+            page.insert_image(page.rect, pixmap=pix)
+            if blank:
+                d.new_page()
+            d.save(p)
+        return {'path': p, 'name': name}
+
+    ITEMS = ['가상천 도로 계획', ['구분', '연장', '폭'], ['시험도로', '275.0m', '6.0m']]
+
+    def run_scan(self, ask, store=None, **k):
+        a = self.doc('a.txt', '시험도로 연장은 240.0m 이다')
+        gc.generate = self.ai = FakeAI({'a.txt': [fact('시험도로', '연장', '240.0', 'm', 1, '연장은 240.0m')], 's.pdf': [fact('시험도로', '연장', '275.0', 'm', 1, '시험도로 275.0m')]})
+        return dc.analyze([a, self.scan('s.pdf', **k)], ask_image=ask, store=store)['markdown']
+
+    def test_value_in_a_picture_is_compared_and_reused(self):
+        import image_tables
+        calls, store = [], {}
+
+        def ask(png, second=False):
+            calls.append(second)
+            return self.ITEMS
+        md = self.run_scan(ask, store, blank=True)
+        self.assertIn('서로 다르게 적힌 값 1건', md)
+        self.assertIn('s.pdf 1쪽(그림)', md)
+        self.assertIn('원본 그림과 맞춰', md)
+        self.assertIn('2쪽 중 1쪽은 글자가 없어(그림·스캔) 읽지 못했습니다: 2쪽', md)          # 정말 빈 쪽만 남는다
+        self.assertEqual(calls, [False, True])
+        got = image_tables.read([('s.pdf', '1쪽(그림)', None)], 0, ask, store=store)                 # 뒤의 기준값 대조는 AI 를 다시 부르지 않는다
+        self.assertEqual((got[0], got[1], len(calls)), ([], 0, 2))                                   # 안전율 같은 말이 없으니 쓰지 않는다
+
+    def test_numbers_that_differ_between_two_readings_are_dropped(self):
+        md = self.run_scan(lambda png, second=False: json.loads(json.dumps(self.ITEMS).replace('275.0', '215.0')) if second else self.ITEMS)
+        self.assertIn('서로 다르게 적힌 값을 찾지 못했습니다', md)
+        self.assertNotIn('275.0', [q for q in self.ai.prompts if '이름] s.pdf' in q][0])
+
+    def test_failure_is_told_and_the_rest_goes_on(self):
+        def ask(png, second=False):
+            raise RuntimeError('x')
+        md = self.run_scan(ask)
+        self.assertIn('그림으로 된 1곳은 읽지 못했습니다', md)
+        self.assertIn('1쪽 중 1쪽은 글자가 없어', md)
+
+    def test_picture_without_values_is_not_called_unread(self):
+        md = self.run_scan(lambda png, second=False: ['현장 사진'])
+        self.assertNotIn('읽지 못했습니다', md)
+
+
 class HwpTests(unittest.TestCase):
     def test_paragraph_text_skips_control_characters(self):
         q = '가나'.encode('utf-16-le') + struct.pack('<H', 11) + b'\xff' * 14 + '다 1.5m'.encode('utf-16-le') + struct.pack('<H', 13)
@@ -258,6 +328,21 @@ class FlowTests(FlowBase):
         self.assertIn('서로 다르게 적힌 값 1건', self.prompts[-1])
         self.assertTrue(any('처음부터 끝까지' in s for s in self.stages))
         self.assertFalse([x for x in self.temp_paths if os.path.exists(x)])
+
+
+    def test_files_with_the_same_name_are_told_apart(self):
+        import app as appmod
+        seen, orig = [], appmod.doc_consistency.analyze
+        appmod.doc_consistency.analyze = lambda docs, *a, **k: seen.extend(d['name'] for d in docs) or {'markdown': ''}
+        try:
+            ps = [os.path.join(self.dir, n) for n in ('x1.txt', 'x2.txt')]
+            for p in ps:
+                with open(p, 'w', encoding='utf-8') as f:
+                    f.write('시험')
+            self.run_review([('file_report', p, '계산서.txt') for p in ps])
+        finally:
+            appmod.doc_consistency.analyze = orig
+        self.assertEqual(seen, ['계산서.txt', '계산서.txt (2번째)'])
 
 
 class ShortTextTests(unittest.TestCase):
