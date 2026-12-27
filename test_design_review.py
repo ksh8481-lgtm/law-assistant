@@ -219,6 +219,18 @@ class DesignReviewFlowTests(FlowBase):
         self.assertEqual(d['status'], 'completed')
         self.assertIn('맞춰 보는 중 오류', d['result'])
 
+    def test_ai_gets_the_table_and_contradiction_is_warned(self):
+        txt = os.path.join(self.dir, 'w.txt')
+        with open(txt, 'w', encoding='utf-8') as f:
+            f.write('가상 방파제 설계\n콘크리트와 사석 0.55\n방파제 소파블록 방파제 피복석')
+        d = self.run_review([('file_report', txt, '보고서.txt')])
+        self.assertIn('기준값 ↔ 설계값 대조 결과', self.prompts[0])
+        self.assertIn('0.55 — 보고서.txt', self.prompts[0])
+        self.assertNotIn('대조표와 다릅니다', d['result'])
+        self.ai_text = '### 🟢 [적정 및 우수 반영 사항]\n- 마찰계수 0.55를 적정하게 적용함'
+        d = self.run_review([('file_report', txt, '보고서.txt')])
+        self.assertIn('대조표와 다릅니다: 마찰계수(콘크리트와 사석)', d['result'])
+
     def test_old_xls_is_explained_not_ignored(self):
         old = os.path.join(self.dir, 'o.xls')
         with open(old, 'wb') as f:

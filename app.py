@@ -2644,6 +2644,18 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         위 표의 '서로 다르게 적힌 값'은 🟡 판정에 값과 위치를 그대로 인용해 반영하십시오. 어느 쪽이 맞는지, 왜 다른지는 쓰지 마십시오. '확실하지 않은 값'은 지적으로 쓰지 마십시오.
         """
 
+        standard_block = ""
+        if '|' in standard_md:                                        # 표가 있을 때만(오류 안내문만 있으면 주지 않는다)
+            standard_block = f"""
+        [기준값 ↔ 설계값 대조 결과 - 프로그램이 기준 원문의 값과 견줌]
+        {standard_md[:8000]}
+
+        위 결과는 보고서 앞부분에 따로 붙습니다. 등급 판정을 이 결과와 어긋나게 쓰지 마십시오.
+        - '확인 필요' 항목은 🟢(적정)로 쓰지 말고, 🟡에 값과 위치를 그대로 인용해 "확인 필요"로 쓰십시오. 적용 조건이 있으므로 "위반"·"위배"로 단정하지 마십시오.
+        - '참고' 항목은 적정 여부를 단정하지 마십시오.
+        - 이 표에 없는 항목은 프로그램이 대조하지 않은 것입니다. 맞다고 확인된 것처럼 쓰지 마십시오.
+        """
+
         prompt = f"""
         [공사 기본 정보]
         - 공사명: {project_name}
@@ -2655,6 +2667,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         {doc_summary}
         {code_check_block}
         {consistency_block}
+        {standard_block}
         {drawing_check_block}
         {kcsc_context}
 
@@ -2698,7 +2711,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         if not ai_result.startswith("🔴 [오류]"):
-            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '']))
+            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', standard_md]))
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):
@@ -2716,7 +2729,9 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if standard_md:
             front.append("## 📏 기준값 ↔ 설계값, 옛 기준 찾기 (대조는 프로그램, 그림으로 된 표만 AI가 옮겨 적음)\n\n" + standard_md)
         if front:
-            final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + final_text
+            clash = standard_check.conflicts(standard_md, ai_result)
+            warning = f"> ⚠️ **앞의 📏 대조표와 다릅니다: {', '.join(clash)}.** 대조표는 \"확인 필요\"인데 아래 AI 의견은 🟢(적정)로 적었습니다. 📏 대조표를 먼저 보고 원본을 확인하세요.\n\n" if clash else ""
+            final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + warning + final_text
 
         JOBS[job_id] = {
             "status": "completed",
