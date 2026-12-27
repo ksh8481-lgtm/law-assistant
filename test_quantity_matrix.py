@@ -201,5 +201,28 @@ class MatrixTests(Base):
         self.assertEqual(len(dp.find_bill_tables([{'path': p, 'name': 'b.xlsm'}], [])), 1)
 
 
+class UnitPairTests(Base):
+    """유형마다 '1m당 수량 | 수량' 두 칸, 머리글 아래에 연장이 적힌 집계표(값은 지어낸 것)."""
+    def sheet(self):
+        return [['측구 수량집계'], ['번호', '공종', '규격', '단위', '가형', None, '나형', None, '계'], [None, None, None, None, 20, None, 50],
+                [1, '콘크리트', '무근', 'm3', 0.3, 6.0, 0.5, 25.0, 31.0], [2, '거푸집', '합판', 'm2', 1.2, 24.0, 2.0, 100.0, 124.0], [3, '터파기', '토사', 'm3', 0.8, 16.0, 1.1, 55.0, 71.0]]
+
+    def run_(self, rows):
+        p = self.path('q.xlsx')
+        make_xlsx(p, {'측구집계': rows})
+        return qm.analyze([('q.xlsx', ec.read_grid(p))])['findings']
+
+    def test_clean(self):
+        self.assertEqual(self.run_(self.sheet()), [])
+
+    def test_wrong_product_and_wrong_total(self):
+        rows = self.sheet()
+        rows[3][7], rows[3][8] = 35.0, 41.0                                        # 0.5 x 50 = 25
+        self.assertEqual([f['kind'] for f in self.run_(rows)], ['단위수량 계산 불일치'])
+        rows = self.sheet()
+        rows[4][8] = 142.0
+        self.assertEqual([f['kind'] for f in self.run_(rows)], ['칸 합계 불일치'])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

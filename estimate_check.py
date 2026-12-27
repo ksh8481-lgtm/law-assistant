@@ -235,14 +235,27 @@ def find_tables(rows):
                 for c in range(1, max_col + 1):
                     if filled.get(c):
                         labels[c] += filled[c]
-            cols = _classify_columns(labels)
-            if cols.get('name') and cols.get('qty'):
+            found = [(part, _classify_columns(part)) for part in _side_by_side(labels)]
+            found = [(part, cols) for part, cols in found if cols.get('name') and cols.get('qty')]
+            if found:
                 end = band[-1]
-                tables.append({'header_index': i, 'data_start': end + 1, 'columns': cols, 'labels': labels})
+                tables += [{'header_index': i, 'data_start': end + 1, 'columns': cols, 'labels': part} for part, cols in found]
                 i = end + 1
                 continue
         i += 1
     return tables
+
+
+def _side_by_side(labels):
+    """'번호|공종|규격|단위|수량|비고|번호|공종|규격|단위|수량|비고' 처럼 같은 머리글이 옆으로 되풀이되는 표를 칸 묶음으로 나눈다. 단가·금액이 있는 표는 나누지 않는다."""
+    names = [c for c, lab in sorted(labels.items()) if lab in NAME_WORDS]
+    if len(names) < 2 or len({labels[c] for c in names}) > 1 or any('단가' in lab or '금액' in lab for lab in labels.values()):
+        return [labels]
+    cuts = [0] + names[1:] + [max(labels) + 1]
+    parts = [{c: lab for c, lab in labels.items() if a <= c < b} for a, b in zip(cuts, cuts[1:])]
+    if not all('단위' in part.values() and any(lab in ('수량', '물량') for lab in part.values()) for part in parts):
+        return [labels]
+    return parts
 
 
 def _classify_columns(labels):
@@ -334,6 +347,8 @@ def parse_table(rows, table):
         if not row['is_total'] and name and not row['unit'] and qty in (None, 0.0) and any((v or 0) != 0 for v in row['amount'].values()):
             row['is_total'] = True
             row['is_heading'] = True
+        elif cols['price'] and not row['is_total'] and name and not row['unit'] and qty == 0.0 and not any(row['amount'].values()):
+            row['is_total'] = row['is_heading'] = True             # '3) 벤치 <관급자설치>' 처럼 단위 없이 수량·금액이 0 인 제목 줄
         out.append(row)
     return out
 
@@ -411,15 +426,27 @@ def _price_conflict(items):
     return [it for it in items if it[2] in bad]
 
 
+def _nonzero_costs(r):
+    return frozenset(g for g in ('재료비', '노무비', '경비') if (r.get('price') or {}).get(g))
+
+
+def _split_supply(items):
+    """자재값만 있는 줄과 설치비(노무비·경비)만 있는 줄은 같은 이름이어도 단가가 다른 것이 정상이다 -> 따로 비교할 묶음들."""
+    costs = [_nonzero_costs(it[0]) for it in items]
+    supply = [it for it, c in zip(items, costs) if c == {'재료비'}]
+    work = [it for it, c in zip(items, costs) if (c and '재료비' not in c) or (not c and it[3])]      # 단가 0원은 제목에 '관급'이 있을 때만 정상으로 본다
+    return [supply, work] if supply and work and len(supply) + len(work) == len(items) else [items]
+
+
 def check_estimate(tables):
     """내역서 안에서 코드로 확인 가능한 오류 목록(사실만)."""
     findings = []
     for t in tables:
         by_key = {}
-        kinds = frozenset()
+        kinds, owner = frozenset(), False
         for r in t['rows']:
             if r['name'] and (r.get('is_heading') or (not r['is_total'] and not r['unit'] and not r['qty'])):
-                kinds = _work_kinds(r['name'])
+                kinds, owner = _work_kinds(r['name']), '관급' in _norm_label(r['name'] + r['spec'])
             if r['is_total']:
                 continue
             q, pr, am = r['qty'], r['price'], r['amount']
@@ -455,9 +482,9 @@ def check_estimate(tables):
                 tprice = sum(pr[g] for g in comps)
             # 같은 이름이어도 '식'(일식)·'%'(요율) 줄은 줄마다 금액·기준 금액이 다른 것이 정상이라 단가 일치 검사에서 뺀다
             if r['name'] and tprice is not None and q and r['unit'].strip() not in ('식', '%', '％'):
-                by_key.setdefault(norm_key(r), []).append((r, tprice, kinds))
-        for key, items in by_key.items():
-            items = _price_conflict(items)
+                by_key.setdefault(norm_key(r), []).append((r, tprice, kinds, owner))
+        for items in (part for rows in by_key.values() for part in _split_supply(rows)):
+            items = _price_conflict([it[:3] for it in items])
             if items:
                 r0 = items[0][0]
                 rows_txt = ', '.join(f'{r["row"]}행 {fmt(p)}원' for r, p, _ in items[:6])
@@ -491,11 +518,15 @@ def estimate_coverage(tables):
 
 
 # ------------------------------------------------------------------ 물량산출서 <-> 내역서 대조
+ROMAN = str.maketrans('ⅰⅱⅲⅳⅴ', '12345')
+
+
 def norm_text(s):
     s = str(s or '').lower()
     s = (s.replace('㎥', 'm3').replace('㎡', 'm2').replace('m³', 'm3').replace('m²', 'm2')
           .replace('㎏', 'kg').replace('㎜', 'mm').replace('㎝', 'cm').replace('㎞', 'km'))
-    s = re.sub(r'(?<=\d)\s*[×*]\s*(?=\d)', 'x', s)                      # 300×300 = 300*300 = 300x300
+    s = s.translate(ROMAN)                                             # TYPE-Ⅱ = TYPE-2
+    s = re.sub(r'(?<=\d)\s*[×*ⅹ]\s*(?=\d)', 'x', s)                      # 300×300 = 300*300 = 300x300
     # 숫자 사이의 점은 소수점이라 남긴다. 지우면 t=1.5 와 t=15 가 같은 품목으로 합산돼 서로 상쇄된 차이가 '일치'로 나온다
     return re.sub(r'[\s()\[\]{}「」『』·ㆍ,\-_/*]|(?<!\d)\.|\.(?!\d)', '', s)
 
@@ -592,13 +623,24 @@ def aggregate(tables, skip_copies=False):
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
             a['qty'] += r['qty']
             a['lines'] += 1
-            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행'})
+            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행', 'costs': _nonzero_costs(r)})
     marked = set()
     for a in agg.values():
         for bk, sheets in ((k, v) for k, v in by_bare.get(_bare_key(a), ()) if k not in marked):
             marked.add(bk)
             a.setdefault('copied', []).extend(sorted(sheets))
     return agg
+
+
+def _count_supply_once(agg):
+    """내역서에서 설치비 줄과 자재비(관급자재) 줄로 나눠 적은 같은 품목은 수량을 한 번만 센다. -> 그렇게 센 품목 이름"""
+    names = []
+    for a in agg.values():
+        ps = a.get('parts') or []
+        if len(ps) == 2 and ps[0]['qty'] and ps[0]['qty'] == ps[1]['qty'] and {'재료비'} in (ps[0]['costs'], ps[1]['costs']) and not ps[0]['costs'] & ps[1]['costs']:
+            a['qty'], a['lines'] = ps[0]['qty'], 1
+            names.append(a['name'])
+    return names
 
 
 def _qty_equal(a, b):
@@ -742,6 +784,7 @@ def compare_quantities(est_tables, qty_tables):
     main_tables = [t for t in est_tables if not _is_unit_cost_sheet(t['sheet'])]
     skipped_sheets = sorted({t['sheet'].strip() for t in est_tables if _is_unit_cost_sheet(t['sheet'])}) if main_tables else []
     est = aggregate(main_tables or est_tables)
+    once = _count_supply_once(est)
     # 단위수량·산출근거 시트는 1개소·1m당 수량이나 계산 과정이라 총 물량과 비교하지 않는다(다른 시트가 있을 때만 뺀다)
     totals = [t for t in qty_tables if not re.search(r'단위수량|산출근거', _norm_label(t['sheet'])) and not re.search(r'산출근거|입적외', t.get('title', ''))]
     skipped_qty = sorted({t['sheet'].strip() for t in qty_tables if t not in totals}) if totals else []
@@ -764,7 +807,7 @@ def compare_quantities(est_tables, qty_tables):
         applied_info = {'sheets': sorted({f'{t.get("file", "")} / {t["sheet"]}' for t in applied}), 'items': len(qa), 'replaced': len(set(qa) & set(qo))}
     else:
         qty = aggregate(qty_tables, skip_copies=True)
-    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'copied': [q for q in qty.values() if q.get('copied')], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': []}
+    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'copied': [q for q in qty.values() if q.get('copied')], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': [], 'supply_once': once}
 
     def put(e, q):
         p = _pair(e, q)
@@ -1154,6 +1197,8 @@ def to_markdown(res, limit=LIST_LIMIT):
             lines.append(f'- 내역서 파일의 단가 시트({_md_cell(", ".join(c["skipped_sheets"][:6]))})는 공사 물량이 아니라서 이 대조에서 뺐습니다.')
         if c.get('skipped_qty_sheets'):
             lines.append(f'- 물량산출서의 단위수량·산출근거 시트({_md_cell(", ".join(c["skipped_qty_sheets"][:6]))})는 총 물량이 아니라서 이 대조에서 뺐습니다.')
+        if c.get('supply_once'):
+            lines.append(f'- 내역서에 설치비와 자재비 두 줄로 나뉘어 있고 수량이 같은 품목은 수량을 한 번만 셌습니다: {_md_cell(", ".join(re.sub(r"(?<=[가-힣]) (?=[가-힣])", "", n) for n in c["supply_once"][:6]))}')
         if c.get('lump'):
             lines.append(f'- 물량산출서에서 짝을 찾지 못한 "식" 단위 항목 {len(c["lump"])}개(공종 제목·보험료·이윤·검토비 등)는 아래 목록에 싣지 않았습니다.')
         multi = [p for p in c['equal'] + c['diff'] + c['rounding'] if p['lines_qty'] > 1]

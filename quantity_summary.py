@@ -300,6 +300,10 @@ def pair_summary_type(summaries, title='', structure='', label=''):
     cand = [t for t in types if _type_ids(t['name']) & ids]
     if len(cand) == 1:
         return sheet, cand[0], None
+    # 'TYPE-3(옹벽식)' 처럼 괄호 안의 이름이 표 제목에 있고 그런 유형이 하나뿐이면 그 유형(도면 제목이 아니라 그 표의 제목만 본다)
+    cand = [t for t in types if any(w in norm(head) for w in re.findall(r'\(([가-힣]{3,})\)', norm(t['name'])))]
+    if len(cand) == 1 and not ids:
+        return sheet, cand[0], None
     return None, None, f'{sheet["sheet"].strip()}에 유형이 {len(types)}개라 이 표가 어느 유형인지 정하지 못했습니다(도면에 TYPE-A 같은 구별 글자가 없음).'
 
 

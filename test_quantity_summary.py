@@ -478,5 +478,14 @@ class SpecDigitsTests(unittest.TestCase):
         self.assertEqual([r['판정'] for r in rows], ['집계에 없음', '일치'])
 
 
+class NamedTypeTests(unittest.TestCase):
+    def test_name_in_parentheses_decides_the_type(self):
+        t = lambda n: {'name': n, 'key': None, 'count': 1.0, 'col': 5}
+        e = [{'sheet': '측구집계', 'base': '측구', 'summary': {'types': [t('TYPE-1'), t('TYPE-2'), t('TYPE-3(옹벽식)')], 'items': []}}]
+        self.assertEqual(qs.pair_summary_type(e, '', '', '옹벽식측구 (1m당)')[1]['name'], 'TYPE-3(옹벽식)')
+        self.assertIsNone(qs.pair_summary_type(e, '', '', '측구 (1m당)')[1])
+        self.assertIsNone(qs.pair_summary_type(e, '옹벽식측구 상세도', '', '측구 (1m당)')[1])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

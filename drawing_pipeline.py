@@ -17,6 +17,7 @@ import drawing_counts
 import drawing_specs
 import drawing_units
 import station_areas
+import station_cards
 import estimate_check as ec
 import quantity_summary as qs
 
@@ -345,7 +346,11 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
             result['stations'] = station_areas.compare([{'file': p['file'], 'rows': p['specs'].get('stations') or [], 'slow': p['specs'].get('shapes_slow')} for p in spec_pages], quantity_inputs)
         except Exception as e:
             notes.append(f'횡단면도의 측점별 면적표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
-    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units')), drawing_counts.markdown(result.get('counts')), station_areas.markdown(result.get('stations'))) if x)
+        try:
+            result['cards'] = station_cards.compare([{'file': p['file'], 'cards': p['specs'].get('cards') or []} for p in spec_pages], quantity_inputs)
+        except Exception as e:
+            notes.append(f'횡단면도의 측점마다 적힌 수량표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
+    result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units')), drawing_counts.markdown(result.get('counts')), station_areas.markdown(result.get('stations')), station_cards.markdown(result.get('cards'))) if x)
     return result
 
 

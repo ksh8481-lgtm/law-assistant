@@ -845,6 +845,49 @@ class FalseAlarmTests(Base):
         self.assertIn('**한 번만 센** 항목: 고재대 7ton', ec.to_markdown(r))
 
 
+class SideBySideAndSupplyTests(Base):
+    """옆으로 두 벌인 적용수량 표, 설치비·자재비로 나눠 적은 품목(값은 지어낸 것)."""
+    HEAD = ['번호', '공종', '규격', '단위', '수량', '비고']
+    COST = [['품명', '규격', '단위', '수량', '재료비', None, '노무비', None, '합계', None], [None, None, None, None, '단가', '금액', '단가', '금액', '단가', '금액']]
+
+    def test_two_tables_side_by_side_are_both_read(self):
+        p = self.path('q.xlsx')
+        make_xlsx(p, {'적용수량': [self.HEAD + self.HEAD, [1, '터파기', '토사', 'm3', 11.5, None, 7, '되메우기', '다짐', 'm3', 7.25, None],
+                                  [2, '거푸집', '합판', 'm2', 3.0, None, None, None, None, None, None, None]]})
+        got = {(r['name'], r['spec'], r['qty']) for t in ec.load_tables(p)[0] for r in t['rows']}
+        self.assertEqual(got, {('터파기', '토사', 11.5), ('되메우기', '다짐', 7.25), ('거푸집', '합판', 3.0)})
+
+    def test_priced_table_with_repeated_name_header_is_not_split(self):
+        labels = {1: '공종', 2: '단위', 3: '수량', 4: '단가', 5: '공종', 6: '단위', 7: '수량'}
+        self.assertEqual(ec._side_by_side(labels), [labels])
+
+    def bill(self, *rows):
+        p = self.path('b.xlsx')
+        make_xlsx(p, {'내역서': self.COST + [list(r) for r in rows]})
+        return ec.load_tables(p)[0]
+
+    def test_supply_and_installation_prices_are_not_compared(self):
+        t = self.bill(('수문', 'D9', 'EA', 2, 0, 0, 70, 140, 70, 140), ('수문', 'D9', 'EA', 2, 300, 600, 0, 0, 300, 600))
+        self.assertEqual(ec.check_estimate(t), [])
+
+    def test_two_different_supply_prices_are_still_reported(self):
+        t = self.bill(('수문', 'D9', 'EA', 2, 200, 400, 0, 0, 200, 400), ('수문', 'D9', 'EA', 2, 300, 600, 0, 0, 300, 600),
+                      ('수문', 'D9', 'EA', 2, 0, 0, 70, 140, 70, 140))
+        self.assertEqual([f['kind'] for f in ec.check_estimate(t)], ['같은 품목 단가 다름'])
+
+    def test_split_item_quantity_is_counted_once(self):
+        a = ec.aggregate(self.bill(('수문', 'D9', 'EA', 2, 0, 0, 70, 140, 70, 140), ('수문', 'D9', 'EA', 2, 300, 600, 0, 0, 300, 600)))
+        self.assertEqual(ec._count_supply_once(a), ['수문'])
+        self.assertEqual(next(iter(a.values()))['qty'], 2)
+        b = ec.aggregate(self.bill(('수문', 'D9', 'EA', 2, 300, 600, 0, 0, 300, 600), ('수문', 'D9', 'EA', 2, 300, 600, 0, 0, 300, 600)))
+        self.assertEqual(ec._count_supply_once(b), [])
+        self.assertEqual(next(iter(b.values()))['qty'], 4)
+
+    def test_roman_numerals(self):
+        self.assertEqual(ec.norm_text('TYPE-Ⅱ'), ec.norm_text('TYPE-2'))
+        self.assertNotEqual(ec.norm_text('TYPE-Ⅱ'), ec.norm_text('TYPE-3'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
 
