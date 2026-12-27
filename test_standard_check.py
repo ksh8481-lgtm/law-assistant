@@ -396,6 +396,31 @@ class ImageTests(KcscCase):
         self.assertIn('그림으로 된 1곳은 읽지 못했습니다', s.analyze([dict(path=self.scan(), name='스캔.pdf')], NAMES, ask_image=ask))
 
 
+
+class ConflictTests(unittest.TestCase):
+    MD = '\n'.join('| ' + ' | '.join(r) + ' |' for r in (
+        ('안정계산에 쓴 조위', '약최고고조위 +2.5m (서류에 적힌 가장 높은 조위는 +3.9m) — a.pdf 1쪽', '원문', s.SEE, ''),
+        ('월파량 판정', "0.013 을(를) '이내'(으)로 적음 — a.pdf 2쪽", '같은 쪽에 적힌 허용값 0.01', s.SEE, ''),
+        ('활동 안전율', '1곳 가운데 가장 작은 값 1.1 — a.pdf 2쪽', '1.2 이상', s.SEE, ''),
+        ('보강토옹벽 활동 안전율', '1곳 가운데 가장 작은 값 1.62 — b.docx', '1.5 이상', s.OK, '')))
+    GOOD = '### 🟢 [적정 및 우수 반영 사항]\n\n'
+
+    def test_praise_against_table_is_found(self):
+        ai = self.GOOD + '1. **설계조위 분리 적용**\n   - 계산서 1쪽에서 약최고고조위 DL(+)2.500을 적용함. KDS 64 10 10 (4.4.1 설계조위)에 부합함.\n'
+        self.assertEqual(s.conflicts(self.MD, ai), ['안정계산에 쓴 조위'])
+        self.assertEqual(s.conflicts(self.MD, self.GOOD + '- 조위를 KDS 64 10 10에 맞게 적용함'), ['안정계산에 쓴 조위'])       # 값을 적지 않은 칭찬
+        self.assertEqual(s.conflicts(self.MD, '| 활동 안전율 | 1.10 | 🟢 적정 |'), ['활동 안전율'])
+
+    def test_other_values_and_other_sections_are_not(self):
+        ok = self.GOOD + '- 허용월파량을 0.01로 정함(표 4.3-9)\n- 보강토 옹벽 활동 안전율 1.62로 1.5 이상 확보\n'
+        self.assertEqual(s.conflicts(self.MD, ok), [])
+        self.assertEqual(s.conflicts(self.MD, self.GOOD + '- 해당 없음\n\n### 💡 [권고]\n- 약최고고조위 2.5m 재검토'), [])
+        self.assertEqual(s.conflicts(self.MD, '### 🟡 [불일치]\n- 활동 안전율 1.10 확인 필요'), [])
+        self.assertEqual(s.conflicts(self.MD, self.GOOD + '- 🟡 활동 안전율 1.10 확인 필요'), [])
+        self.assertEqual(s.conflicts('', self.GOOD + '- 조위 적정'), [])
+        self.assertEqual(s.conflicts(self.MD, ''), [])
+
+
 class WatchTests(unittest.TestCase):
     CSV = '문서구분,문서번호,문서명,제정날짜,건설기준,주요내용,제개정구분,제개정년월\n' + ''.join(f'설계기준,KDS 64 {i:02d} 10,이름,,,내용,개정,2024-12\n' for i in range(60))
 

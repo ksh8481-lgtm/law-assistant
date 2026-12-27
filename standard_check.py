@@ -619,6 +619,66 @@ def _cell(s):
     return re.sub(r'\s+', ' ', str(s)).replace('|', '/')
 
 
+
+# ------------------------------------------------------------------ AI 의견과 어긋난 곳
+_TOPICS = (('마찰계수', '마찰계수'), ('조위', '조위'), ('월파량', '월파'), ('피복두께', '피복'), ('소파블록', r'소파|T\.?T\.?P|테트라포드'), ('경사', '경사'))
+
+
+def _numbers(text):
+    """글에 적힌 값. 기준 번호·조항 번호(4.4.1)·쪽 번호는 뺀다."""
+    text = re.sub(r'(?:KDS|KCS|KPCS)[\s\d]+(?::\d{4})?|\d+(?:\.\d+){2,}|(?:표\s*)?\d+(?:\.\d+)?-\d+|\d+\s*쪽|\d+\.\s', ' ', text)
+    return {float(x) for x in re.findall(r'\d+(?:\.\d+)?', text)}
+
+
+def _praised(text):
+    """AI 의견에서 🟢로 적은 항목들. 제목에 🟢가 있으면 다음 제목까지, 아니면 그 줄만."""
+    out, on, level = [], False, 0
+    for line in text.split('\n'):
+        h = re.match(r'\s*(#+)\s', line)
+        if h or re.match(r'\s*\**\s*[🔴🟡🟢💡]\s*\**\s*\[', line):
+            depth = len(h[1]) if h else 9
+            if '🟢' in line:
+                on, level = True, depth
+                out.append('')
+            elif on and (depth <= level or re.search('[🔴🟡💡]', line)):
+                on = False
+            elif on:
+                out.append(line)
+            continue
+        if on:
+            if re.match(r'(?:[-*]|\d+[.)])\s', line) or line.lstrip().startswith('|'):
+                out.append(line)
+            elif out:
+                out[-1] += '\n' + line
+        elif '🟢' in line:
+            out.append(line)
+    return [x for x in out if x.strip() and ('🟢' in x or not re.search('[🔴🟡]', x))]             # 🟢 제목 아래라도 🟡로 적은 항목은 뺀다
+
+
+def conflicts(markdown, ai_text):
+    """대조표가 '확인 필요'라고 한 것을 AI 의견이 🟢(적정)로 적은 항목 이름들.
+    같은 주제이고, 같은 값이 적혀 있거나 값이 아예 없을 때만 어긋난 것으로 본다(값이 다르면 다른 구조물일 수 있다)."""
+    items, found = _praised(ai_text or ''), []
+    for line in (markdown or '').split('\n'):
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) != 5 or cells[3] != SEE:
+            continue
+        title, nums = cells[0], re.findall(r'\d+(?:\.\d+)?', cells[1].split(' — ')[0].split('(')[0])
+        topic = next((pat for key, pat in _TOPICS if key in title), None)
+        kind = re.search(r'(\S+)\s*안전율', title)
+        for item in items:
+            flat = _flat(item)
+            if topic:
+                hit = re.search(topic, flat, re.I)
+            else:
+                hit = kind and '안전율' in flat and _flat(kind[1]) in flat
+            got = _numbers(item)
+            if hit and nums and (not got or float(nums[-1]) in got):
+                found.append(title)
+                break
+    return list(dict.fromkeys(found))
+
+
 def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None):
     """docs: [{'path','name'}] 보고서·계산서·시방서. names: 국가건설기준 목록(없으면 번호 확인을 건너뛴다). -> 마크다운(볼 것이 없으면 '')"""
     end, pages, notes, pictures = time.time() + MAX_SECONDS, [], [], []
