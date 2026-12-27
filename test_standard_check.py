@@ -390,6 +390,19 @@ class ImageTests(KcscCase):
         self.assertEqual(f([['활동', '1.8', '1.5']], [['활 동', '1.8', '1.2']]), [['활동', '1.8', '?']])
         self.assertEqual(f(['FS = 1.8 > 1.5', '제목'], ['FS = 1.3 > 1.5']), ['제목'])
 
+    def test_pictures_already_read_are_reused_and_new_ones_still_have_room(self):
+        calls = []
+
+        def ask(png, second=False):
+            calls.append(second)
+            return self.ITEMS
+        md = s.analyze([dict(path=self.scan(), name='스캔.pdf')], NAMES, ask_image=ask, store={('스캔.pdf', '1쪽(그림)'): self.ITEMS})
+        self.assertIn('스캔.pdf 1쪽(그림)', md)
+        self.assertEqual(calls, [])
+        full = {('다른.pdf', f'{i}쪽(그림)'): [] for i in range(image_tables.MAX_IMAGES)}
+        self.assertIn('스캔.pdf 1쪽(그림)', s.analyze([dict(path=self.scan(), name='스캔.pdf')], NAMES, ask_image=ask, store=full))
+        self.assertEqual(calls, [False, True])
+
     def test_failure_is_told(self):
         def ask(png, second=False):
             raise RuntimeError('x')

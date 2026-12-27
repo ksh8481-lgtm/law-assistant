@@ -16,10 +16,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 
 import gemini_client as gc
+import image_tables
 
 CHUNK = 14_000                    # 한 번에 보내는 글자 수
 MAX_CHUNKS = 90                   # AI 읽기 호출 상한(약 126만 자)
 MAX_SECONDS = 600                 # 이 시간이 지나면 새 호출을 시작하지 않고 못 읽은 범위를 밝힌다
+IMAGE_SECONDS = 240               # 그림으로 된 쪽을 옮겨 적는 데 쓰는 시간
 GRACE = 60                        # 시간 한도 뒤 이미 보낸 호출의 답을 기다리는 시간
 WORKERS = 4
 EXCEL_CHARS = 8_000               # 엑셀은 다른 기능이 셀 단위로 대조하므로 앞부분(원가계산서·총괄표)만 본다
@@ -159,7 +161,10 @@ def verify(raw, chunk):
         except (KeyError, TypeError, ValueError, AttributeError):
             bad += 1
             continue
-        whole = re.search(r'(?<![\d.,])' + re.escape(v) + r'(?![\d]|[.,]\d)', q) if v else None        # 1.5 를 11.5 에서 찾지 않는다
+        # 빈칸을 남긴 글에서 찾는다. 빈칸을 없애면 표의 옆 칸이 붙어 "1.62 1.5"가 1.621.5, "150.0m 24MPa"가 m2 가 된다
+        raw_q = re.sub(r'\s+', ' ', str(f['q'])).lower().replace('～', '~').replace('∼', '~').replace('−', '-').replace('–', '-')
+        loose = ''.join(re.escape(ch) + ('' if ch.isdigit() and v[n + 1:n + 2].isdigit() else r'\s*') for n, ch in enumerate(v[:-1])) + re.escape(v[-1:])
+        whole = re.search(r'(?<![\d.,])' + loose + r'(?![\d]|[.,]\d)', raw_q) if v else None        # 1.5 를 11.5 에서 찾지 않는다
         if not re.search(r'\d', v) or not whole or len(q) < 3 or not (t or i):
             bad += 1
             continue
@@ -168,9 +173,10 @@ def verify(raw, chunk):
             if no is None:
                 bad += 1
                 continue
-        after = re.match(r'[a-z㎜㎝㎞㎡㎢㎥㎏㎫㎪㎧%°˚²³/0-9가-힣]+', q[whole.end():])                 # 값 바로 뒤에 적힌 단위가 있으면 AI 답보다 그것을 믿는다
+        after = re.match(r'[a-z㎜㎝㎞㎡㎢㎥㎏㎫㎪㎧%°˚²³/0-9가-힣]+', raw_q[whole.end():].lstrip())                 # 값 바로 뒤에 적힌 단위가 있으면 AI 답보다 그것을 믿는다
         near = next((after.group(0)[:n] for n in range(len(after.group(0)), 0, -1) if after.group(0)[:n] in _UNITS), None) if after else None
-        if near and _UNITS[near] != _UNITS.get(_flat(u)):
+        split = _flat(u) in _UNITS and len(_flat(u)) > len(near or '') and _flat(raw_q[whole.end():]).startswith(_flat(u))      # 'm 3'처럼 단위가 떨어져 적힌 것
+        if near and not split and _UNITS[near] != _UNITS.get(_flat(u)):
             u = near
         elif not near and u and _flat(u) not in flat[no]:                       # 그 쪽 어디에도 없는 단위는 지어낸 것이다
             u = ''
@@ -332,8 +338,33 @@ def suspicious(vs):
     return None
 
 
-def analyze(docs, excels=(), progress=None):
-    """docs: 설계보고서 칸의 파일, excels: 내역서·산출서. [{'path','name'}] -> {'markdown','diff','unsure',...}. 견줄 글이 없으면 markdown 이 빈 글."""
+def _add_pictures(secs, docs, say, ask, store):
+    """그림으로 된 쪽을 AI 가 옮겨 적은 글을 구역에 넣는다 -> (옮겨 적은 쪽 수, 읽지 못한 수, 이유)."""
+    tasks = []
+    for d in docs:
+        try:
+            tasks += image_tables.pictures(d['path'], d['name'])
+        except Exception as e:
+            print(f'[doc_consistency] 그림 찾기 실패: {type(e).__name__}')
+    if not tasks:
+        return 0, 0, ''
+    part = tasks[:image_tables.MAX_IMAGES]
+    done, lost, why = image_tables.read(part, time.time() + IMAGE_SECONDS, ask, lambda n, t: say(f'그림으로 된 쪽을 AI가 옮겨 적는 중입니다 ({n}/{t})'), image_tables.ANY_VALUE, store)
+    for name, loc, items in done:
+        text = '\n'.join(x if isinstance(x, str) else ' '.join(c for c in x if c) for x in items)
+        m = re.match(r'(\d+)쪽\(그림\)$', loc)
+        sec = next((s for s in secs if s['file'] == name and m and s['no'] == int(m[1])), None)
+        if sec:
+            sec.update(loc=loc, text=sec['text'].rstrip() + '\n' + text)
+        else:                                                              # 한글·워드 속 그림은 쪽을 알 수 없어 뒤에 붙인다
+            secs.append({'file': name, 'no': max((s['no'] for s in secs if s['file'] == name), default=0) + 1, 'loc': loc, 'text': text})
+    return len(done), lost + len(tasks) - len(part), why
+
+
+def analyze(docs, excels=(), progress=None, ask_image=None, store=None):
+    """docs: 설계보고서 칸의 파일, excels: 내역서·산출서. [{'path','name'}] -> {'markdown','diff','unsure',...}. 견줄 글이 없으면 markdown 이 빈 글.
+    store: 그림에서 옮겨 적은 글을 담아 뒤의 기준값 대조가 다시 쓰게 한다."""
+    store = {} if store is None else store
     say = progress or (lambda t: None)
     notes, secs, blank = [], [], {}
     for it, excel in [(d, False) for d in docs] + [(e, True) for e in excels]:
@@ -342,13 +373,20 @@ def analyze(docs, excels=(), progress=None):
         except Exception as e:
             notes.append(f'"{it["name"]}": 글을 뽑지 못했습니다({type(e).__name__}).')
             continue
-        if not excel:
-            empty = [s['no'] for s in got if len(re.sub(r'\s', '', s['text'])) < 10]
-            if empty and it['path'].lower().endswith('.pdf'):
-                blank[it['name']] = (len(empty), len(got), empty[:8])
-            elif not got:
-                notes.append(f'"{it["name"]}": 읽을 수 있는 글이 없습니다.')
         secs += got
+    drawn, lost, why = _add_pictures(secs, docs, say, ask_image, store)
+    for d in docs:
+        mine = [s for s in secs if s['file'] == d['name']]
+        # 그림으로 읽었지만 견줄 값이 없던 쪽은 '못 읽은 쪽'이 아니다
+        empty = [s['no'] for s in mine if len(re.sub(r'\s', '', s['text'])) < 10 and (d['name'], f'{s["no"]}쪽(그림)') not in store]
+        if empty and d['path'].lower().endswith('.pdf'):
+            blank[d['name']] = (len(empty), len(mine), empty[:8])
+        elif not mine and not any(n.startswith(f'"{d["name"]}"') for n in notes):
+            notes.append(f'"{d["name"]}": 읽을 수 있는 글이 없습니다.')
+    if drawn:
+        notes.append(f'위치에 "(그림)"이 붙은 {drawn}곳은 AI 가 그림에서 옮겨 적은 글입니다. 두 번 읽어 같은 숫자만 썼지만, 원본 그림과 맞춰 보십시오.')
+    if lost:
+        notes.append(f'그림으로 된 {lost}곳은 읽지 못했습니다{f"({why})" if why else "(한 번에 읽는 수·시간을 넘었거나 AI 오류)"}.')
     main = {d['name'] for d in docs}
     res = {'markdown': '', 'facts': 0, 'diff': [], 'unsure': [], 'calls': 0, 'tokens': (0, 0)}
     if sum(len(s['text']) for s in secs if s['file'] in main) < MIN_CHARS:

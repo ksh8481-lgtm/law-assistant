@@ -68,10 +68,7 @@ def read(path, name, deadline=None):
     low = path.lower()
     if low.endswith(('.hwp', '.hwpx', '.docx')):
         out = [_page(name, loc, rows, 45) for loc, rows in _segments(path)]
-        import os
-        # 파일은 검토가 끝날 때까지 남아 있다. 그림 바이트를 모두 들고 있지 않게 하나씩 다시 읽는다
-        names = [n for n, b in doc_tables.images(path) if len(b) > 8000] if os.path.getsize(path) < 60 * 1024 * 1024 else []
-        return out, True, [(name, f'{n} (그림)', lambda n=n: image_tables._png(next(b for _, b in doc_tables.images(path, n)))) for n in names]
+        return out, True, image_tables.pictures(path, name)
     if not low.endswith('.pdf'):
         import doc_consistency
         return [_page(name, x['loc'], _grid_rows([q for q in (re.sub(r'\s+', ' ', q).strip() for q in x['text'].split('\n')) if q])) for x in doc_consistency.sections(path, name)], True, []
@@ -85,7 +82,7 @@ def read(path, name, deadline=None):
             out.append(p)
             text = ''.join(p['lines'])
             if not p['facts'] and (len(_flat(text)) < 60 or re.search(r'안전율|마찰계수|허용월파|피복 ?두께|[Ff]\.?[Ss] ?=', text)):
-                area = sum(max(0, r.width) * max(0, r.height) for r in (pymupdf.Rect(x['bbox']) for x in page.get_image_info())) / max(1, page.rect.width * page.rect.height)
+                area = image_tables.scan_area(page)
                 task = (name, f'{i + 1}쪽(그림)', lambda i=i: image_tables.page_png(path, i))
                 if area > .5 and len(_flat(text)) < 60:
                     scans.append(task)
@@ -679,8 +676,8 @@ def conflicts(markdown, ai_text):
     return list(dict.fromkeys(found))
 
 
-def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None):
-    """docs: [{'path','name'}] 보고서·계산서·시방서. names: 국가건설기준 목록(없으면 번호 확인을 건너뛴다). -> 마크다운(볼 것이 없으면 '')"""
+def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None, store=None):
+    """docs: [{'path','name'}] 보고서·계산서·시방서. names: 국가건설기준 목록(없으면 번호 확인을 건너뛴다). store: 앞에서 이미 옮겨 적은 그림(image_tables.read). -> 마크다운(볼 것이 없으면 '')"""
     end, pages, notes, pictures = time.time() + MAX_SECONDS, [], [], []
     for i, d in enumerate(docs, 1):
         if progress:
@@ -695,10 +692,13 @@ def analyze(docs, names=None, project_name='', other_text='', progress=None, ask
             print(f'[standard_check] {type(e).__name__}')
             notes.append(f"{d['name']}: 읽지 못했습니다")
     if pictures:
-        done, lost, why = image_tables.read(pictures[:image_tables.MAX_IMAGES], time.time() + IMAGE_SECONDS, ask_image,
-                                            (lambda n, t: progress(f'그림으로 된 표를 AI가 옮겨 적는 중입니다 ({n}/{t})')) if progress else None)
+        store = {} if store is None else store
+        fresh = [t for t in pictures if (t[0], t[1]) not in store]
+        total, pictures = len(pictures), [t for t in pictures if (t[0], t[1]) in store] + fresh[:max(image_tables.RESERVE, image_tables.MAX_IMAGES - len(store))]
+        done, lost, why = image_tables.read(pictures, time.time() + IMAGE_SECONDS, ask_image,
+                                            (lambda n, t: progress(f'그림으로 된 표를 AI가 옮겨 적는 중입니다 ({n}/{t})')) if progress else None, store=store)
         pages += [_page(n, l, _grid_rows([x if isinstance(x, str) else [(i, 1, c) for i, c in enumerate(x)] for x in items]), 45) for n, l, items in done]
-        lost += max(0, len(pictures) - image_tables.MAX_IMAGES)
+        lost += total - len(pictures)
         if done:
             notes.append(f'위치에 "(그림)"이라고 적힌 값 {len(done)}곳은 AI가 그림에서 옮겨 적었습니다. 두 번 읽어 같은 숫자만 썼지만 원본과 맞춰 보십시오')
         if lost:
