@@ -3,8 +3,8 @@
 AI 를 쓰지 않는다. 도면에서는 'NO.3+12.50  40.00  25.00 …' 처럼 측점 이름 뒤에 숫자가 늘어선 줄을,
 산출서에서는 '측점 · 거리 · A(㎡) · V(㎥) …' 머리글이 있는 표를 읽는다.
 칸 수와 측점이 같은 줄끼리만 비교하고, 어느 쪽이 맞는지는 판정하지 않는다.
-[한계] 도면의 표와 산출서가 똑같이 틀린 값은 대조로는 찾지 못한다. 그래서 숫자 한 자리만 바꾸면 옆 측점과
-거의 같아지는 값을 따로 '오타 의심'으로 알린다(도형의 실제 면적을 재는 것은 아니다)."""
+[한계] 도면의 표와 산출서가 똑같이 틀린 값은 대조로는 찾지 못한다. 그래서 station_shapes 가 그림의 면적을 직접
+재서 견주고, 재지 못한 칸은 숫자 한 자리만 바꾸면 옆 측점과 거의 같아지는 값을 '오타 의심'으로 알린다."""
 import os
 import re
 
@@ -44,7 +44,11 @@ def _name(k):
 
 
 def extract(texts):
-    """도면 글자 -> [{'key','values'}]. 같은 높이의 글자를 왼쪽부터 읽어, 측점 이름 바로 뒤에 이어지는 숫자·줄표(-)를 모은다."""
+    return read(texts)[0]
+
+
+def read(texts):
+    """도면 글자 -> (면적표 줄 [{'key','x','values'}], 단면 제목 [{'key','x','y','h'}]). 같은 높이의 글자를 왼쪽부터 읽어, 측점 이름 바로 뒤에 이어지는 숫자·줄표(-)를 모은다."""
     labels = []
     cells = []
     for t in texts:
@@ -57,7 +61,7 @@ def extract(texts):
         elif _VALUE.match(s):
             cells.append((t, float(s.replace(',', ''))))
     if len(labels) < MIN_ROWS:
-        return []
+        return [], []
     items = sorted([(t['y'], t['x'], t.get('h') or 1.0, k, None) for t, k in labels] + [(t['y'], t['x'], t.get('h') or 1.0, None, v) for t, v in cells], key=lambda i: -i[0])
     lines = []
     for it in items:
@@ -72,15 +76,16 @@ def extract(texts):
         cur = None
         for it in sorted(line, key=lambda i: i[1]):
             if it[3] is not None:
-                cur = {'key': it[3], 'values': []}
+                cur = {'key': it[3], 'x': it[1], 'y': it[0], 'h': it[2], 'values': []}
                 out.append(cur)
             elif cur is not None:
                 cur['values'].append(it[4])
-    out = [r for r in out if len(r['values']) >= MIN_VALUES]
+    titles = [{k: r[k] for k in ('key', 'x', 'y', 'h')} for r in out if len(r['values']) < MIN_VALUES]
+    out = [{'key': r['key'], 'x': r['x'], 'values': r['values']} for r in out if len(r['values']) >= MIN_VALUES]
     sizes = {}
     for r in out:
         sizes[len(r['values'])] = sizes.get(len(r['values']), 0) + 1
-    return [r for r in out if sizes[len(r['values'])] >= MIN_ROWS][:MAX_DRAW_ROWS]
+    return [r for r in out if sizes[len(r['values'])] >= MIN_ROWS][:MAX_DRAW_ROWS], titles
 
 
 def _header(rows, i):
@@ -95,9 +100,10 @@ def _header(rows, i):
         sub = {c: _flat(v) for c, v in rows[j][1].items() if isinstance(v, str) and c > dist}
         cols = sorted(sub)
         pairs = [(a, b) for a, b in zip(cols, cols[1:]) if (_AREA.match(sub[a]) and _VOLUME.match(sub[b])) or (_LENGTH.match(sub[a]) and _AREA.match(sub[b]))]
+        kinds = [bool(_AREA.match(sub[a])) for a, _ in pairs]
         if pairs:
             names = {c: v for c, v in cells.items() if isinstance(v, str) and c > dist} if j > i else {}
-            return dist, [(a, b, re.sub(r'\s+', ' ', names.get(a) or '').strip()) for a, b in pairs], j + 1
+            return dist, [(a, b, re.sub(r'\s+', ' ', names.get(a) or '').strip()) for a, b in pairs], j + 1, kinds
     return None
 
 
@@ -123,8 +129,8 @@ def tables(rows):
         if not h:
             i += 1
             continue
-        dist, pairs, i = h
-        tb = {'names': [p[2] for p in pairs], 'rows': [], 'total': None, 'total_row': None, 'skipped': []}
+        dist, pairs, i, kinds = h
+        tb = {'names': [p[2] for p in pairs], 'is_area': kinds, 'rows': [], 'total': None, 'total_row': None, 'skipped': []}
         broken = False
         while i < len(rows) and not _header(rows, i):
             rn, cells = rows[i]
@@ -232,6 +238,57 @@ def _pair(tb, drawn, used):
     return got
 
 
+def _groups(tb):
+    """도형 하나로 그려지는 공종 묶음 후보. 수중·수상으로 나눠 적은 같은 이름의 공종은 그림에서는 한 덩어리다."""
+    base = [re.sub(r'^[\d.\s①-⑳]+', '', n) for n in tb['names']]
+    ks = [k for k, a in enumerate(tb['is_area']) if a]
+    out = [(k,) for k in ks] + [(a, b) for a, b in zip(ks, ks[1:]) if base[a] and base[a] == base[b]]
+    for n in sorted({base[k] for k in ks if base[k]}):
+        g = tuple(k for k in ks if base[k] == n)
+        if len(g) > 2:
+            out.append(g)
+    return out
+
+
+def shapes(tb, pairs, drawn):
+    """도면에 그려진 단면의 면적(faces) <-> 산출서 값. 같은 공종이 다른 측점 대부분에서 그림과 맞을 때만 안 맞는 한두 곳을 알린다."""
+    import station_shapes as ss
+    rows = [(r, drawn[i]['faces']) for r, i in pairs if drawn[i].get('faces')]
+    if len(rows) < ss.MIN_PAIRS:
+        return None
+    res = {'cells': 0, 'same': 0, 'groups': [], 'diff': [], 'unread': []}
+    tried = []
+    for g in _groups(tb):
+        val = [(r, f, sum(r['a'][k] for k in g)) for r, f in rows]
+        val = [(r, f, v, ss.combos(f, v)) for r, f, v in val if v >= 1 and (len(g) == 1 or sum(r['a'][k] > 0 for k in g) >= 1)]
+        good = [x for x in val if x[3]]
+        if len(val) >= ss.MIN_PAIRS and len(good) >= 0.8 * len(val) and ss.luck([(f, v) for _r, f, v, _h in val]) <= 0.2:
+            tried.append((len(good) / len(val), g, val, good))
+    taken = set()
+    for _rate, g, val, good in sorted(tried, key=lambda t: (-t[0], len(t[1]), t[1])):
+        if taken & set(g):
+            continue
+        taken |= set(g)
+        res['groups'].append(g)
+        res['cells'] += len(val)
+        res['same'] += len(good)
+        most = max(x[3][0] for x in good)
+        by_row = {r['row']: j for j, r in enumerate(tb['rows'])}
+        for r, f, v, hit in val:
+            if hit:
+                continue
+            j = by_row[r['row']]
+            near = [sum(tb['rows'][m]['a'][k] for k in g) for m in (j - 1, j + 1) if 0 <= m < len(tb['rows'])]
+            near = [x for x in near if x > 0]
+            got = ss.nearest(f, near, most) if near else None
+            if got is None or abs(got - v) <= max(0.3, 0.01 * v):
+                res['unread'].append({'row': r['row'], 'key': r['key'], 'cols': g})
+                continue
+            d = [r['dist']] + ([tb['rows'][j + 1]['dist']] if j + 1 < len(tb['rows']) else [])
+            res['diff'].append({'row': r['row'], 'key': r['key'], 'cols': g, 'value': v, 'measured': got, 'volume': (v - got) / 2 * sum(d)})
+    return res if res['groups'] else None
+
+
 def compare(drawings, quantity_inputs):
     """drawings: [{'file','rows': extract() 결과}] -> {'tables','notes','unmatched'} 또는 None(도면에 면적표가 없거나 산출서에 입적표가 없음)"""
     import estimate_check as ec
@@ -270,6 +327,16 @@ def compare(drawings, quantity_inputs):
             e['paired'] = {'files': sorted({drawn[i]['file'] for _, i in pairs}), 'rows': len(pairs), 'cells': len(pos),
                            'diff': [{'row': r['row'], 'key': r['key'], 'col': k, 'sheet': r['a'][k], 'drawing': drawn[i]['values'][k]} for r, i, k in diff],
                            'missing': [_name(r['key']) for r in tb['rows'] if id(r) not in hit and any(r['a'])]}
+            try:
+                e['shapes'] = shapes(tb, pairs, drawn)
+            except Exception as x:
+                e['shapes'] = None
+                notes.append(f'물량산출서 "{tb["file"]}": 도면 그림의 면적과 견주는 중 오류가 나 건너뛰었습니다({type(x).__name__}).')
+        z = e.get('shapes')
+        if z:                                                          # 그림으로 확인한 칸(같음 또는 다름)은 오타 의심을 따로 내지 않는다
+            unread = {(u['row'], k) for u in z['unread'] for k in u['cols']}
+            seen = {k for g in z['groups'] for k in g}
+            e['suspects'] = [s for s in e['suspects'] if s['col'] not in seen or (s['row'], s['col']) in unread]
         out.append(e)
     if not out and not notes:
         return None
@@ -290,7 +357,8 @@ def markdown(res):
     c = ds._cell
     L = ['**⑩ 횡단면도 측점별 면적표 ↔ 물량산출서 단면적** (DXF·엑셀의 숫자를 프로그램이 읽어 비교하고 다시 계산함. 어느 쪽이 맞는지는 판정하지 않음)']
     L += ['- ⚠️ ' + c(n) for n in res['notes']]
-    diff, calc, sus, alone = [], [], [], []
+    diff, calc, sus, alone, shp = [], [], [], [], []
+    group = lambda t, g: c(' + '.join(_col(t['names'], k) for k in g))
     for t in res['tables']:
         at = f'{c(t["file"])} / {c(t["sheet"])}'
         p = t['paired']
@@ -298,6 +366,13 @@ def markdown(res):
             miss = f', 도면에서 못 찾은 측점 {len(p["missing"])}곳({", ".join(p["missing"][:5])}{" 등" if len(p["missing"]) > 5 else ""})' if p['missing'] else ''
             L.append(f'- {at}: 도면 {c(", ".join(p["files"]))}와 측점 {p["rows"]}곳·{p["cells"]}칸 비교, ' + (f'**다름 {len(p["diff"])}칸(확인 필요)**' if p['diff'] else '모두 같음') + miss)
             diff += [f'| {at} {d["row"]}행 | {_name(d["key"])} | {c(_col(t["names"], d["col"]))} | {d["drawing"]:,.2f} | {d["sheet"]:,.2f} |' for d in p['diff']]
+            z = t.get('shapes')
+            if z:
+                un = f', 면이 닫혀 있지 않아 재지 못함 {len(z["unread"])}곳({", ".join(_name(u["key"]) for u in z["unread"][:4])}{" 등" if len(z["unread"]) > 4 else ""})' if z['unread'] else ''
+                L.append(f'  - 📐 도면에 그려진 그림의 면적을 직접 잼: {z["cells"]}곳 중 {z["same"]}곳이 산출서와 같음' + (f', **다름 {len(z["diff"])}곳(확인 필요)**' if z['diff'] else '') + un + f'. 잰 공종: {"; ".join(group(t, g) for g in sorted(z["groups"]))}')
+                shp += [f'| {at} {d["row"]}행 | {_name(d["key"])} | {group(t, d["cols"])} | {d["value"]:,.2f} | **{d["measured"]:,.2f}** | {d["volume"]:+,.1f} |' for d in z['diff']]
+            else:
+                L.append('  - 도면에 그려진 그림의 면적은 재지 못했습니다(선이 닫혀 있지 않거나 표와 맞는 도형을 찾지 못함). 표의 숫자만 비교했습니다.')
         else:
             alone.append(f'{at}({t["rows"]}곳)')
         if t['skipped']:
@@ -308,11 +383,13 @@ def markdown(res):
         sus += [f'| {at} {s["row"]}행 | {_name(s["key"])} {c(_col(t["names"], s["col"]))} | {s["value"]:,.2f} | {s["near"][0]:,.2f} / {s["near"][1]:,.2f} | {s["guess"]:,.2f} | {s["volume"]:,.1f} |' for s in t['suspects']]
     if alone:
         L.append(f'- 맞는 도면 면적표를 찾지 못해 검산만 한 표 {len(alone)}개: ' + ', '.join(alone[:10]) + (' 등' if len(alone) > 10 else ''))
-    if not (diff or calc or sus):
+    if not (diff or calc or sus or shp):
         L.append('- 다시 계산한 체적·거리·합계에서 다른 곳을 찾지 못했습니다.')
     for f, ks in res['unmatched'].items():
         L.append(f'- 도면 {c(f)}: 산출서에서 짝을 찾지 못한 측점 {len(ks)}곳({", ".join(ks[:5])}{" 등" if len(ks) > 5 else ""})')
-    for title, head, rows in (('도면과 산출서의 값이 다른 곳:', ('위치', '측점', '공종', '도면', '산출서'), diff),
+    for title, head, rows in (('**도면에 그려진 그림의 면적과 적힌 값이 다른 곳** (같은 공종이 다른 측점에서는 맞는데 여기만 다름. 도면에서 다시 재서 확인하세요):',
+                               ('위치', '측점', '공종', '적힌 값(㎡)', '그림을 잰 값(㎡)', '물량 차이(어림)'), shp),
+                              ('도면과 산출서의 값이 다른 곳:', ('위치', '측점', '공종', '도면', '산출서'), diff),
                               ('다시 계산하면 다른 곳:', ('위치', '항목', '적힌 값', '다시 계산'), calc),
                               ('숫자 한 자리 오타가 의심되는 곳(도면과 산출서가 똑같이 틀렸을 수 있으니 **도면에서 면적을 직접 재서 확인**하세요. 실제로 단면이 바뀐 곳일 수도 있습니다):',
                                ('위치', '측점·공종', '적힌 값', '앞 / 뒤 측점', '한 자리 바꾸면', '물량 차이(어림)'), sus)):

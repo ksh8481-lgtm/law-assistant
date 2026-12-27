@@ -5,6 +5,7 @@ google-genai
 python-dotenv==1.0.0
 gunicorn==21.2.0
 pymupdf
+shapely>=2.0,<3
 PyPDF2
 mcp
 fastmcp

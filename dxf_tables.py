@@ -10,6 +10,7 @@ import bisect
 import io
 import math
 import re
+import sys
 import threading
 import time
 
@@ -142,6 +143,8 @@ def parse(raw):
             elif code == 20:
                 blk['base'] = (blk['base'][0], _f(val))
             continue
+        if cur is not None and code == 8:
+            cur['layer'] = sys.intern(val.strip())                         # 층 이름은 종류가 적어 같은 글자를 나눠 쓴다
         if cur is not None and code in _KEEP_CODES:
             stored += 1
             if stored > MAX_STORED_PAIRS:
@@ -277,14 +280,22 @@ def _segments(e, m):
     return out
 
 
-def flatten(entities, blocks):
-    """ENTITIES 를 INSERT 까지 풀어 (선분 목록, 글자 목록)으로 만든다."""
+def flatten(entities, blocks, layers=None):
+    """ENTITIES 를 INSERT 까지 풀어 (선분 목록, 글자 목록)으로 만든다. layers 목록을 주면 선분마다의 층 이름을 같은 차례로 넣는다."""
     segs, texts = [], []
     budget = [MAX_EXPANDED]
 
-    def walk(ents, m, depth, stack):
+    def walk(ents, m, depth, stack, over=''):
         pl = None                                              # 옛 POLYLINE/VERTEX
+        done = ''
         for e in ents:
+            if layers is not None:
+                layers.extend([done] * (len(segs) - len(layers)))
+                done = e.get('layer', '')
+                if e['type'] in ('SEQEND', 'VERTEX') and pl is not None:
+                    done = pl['layer']
+                elif done == '0' and over:                     # 블록 안의 0 층은 블록을 놓은 층을 따른다
+                    done = over
             budget[0] -= 1
             if budget[0] & 0x3FFF == 0:
                 _tick()
@@ -292,7 +303,7 @@ def flatten(entities, blocks):
                 raise DxfError('도면 객체가 너무 많아(25만 개 초과) 읽지 못했습니다. 필요한 부분만 남겨 다시 저장해 올려 주세요.')
             typ = e['type']
             if typ == 'POLYLINE':
-                pl = {'pts': [], 'closed': int(_f(_first(e, 70))) & 1}
+                pl = {'pts': [], 'closed': int(_f(_first(e, 70))) & 1, 'layer': done}
                 continue
             if typ == 'VERTEX' and pl is not None:
                 pl['pts'].append(m.pt(_f(_first(e, 10)), _f(_first(e, 20))))
@@ -316,7 +327,10 @@ def flatten(entities, blocks):
                 b = blocks.get(name)
                 if b is None or name in stack:
                     continue
-                walk(b['ents'], _insert_matrix(e, b['base']).then(m), depth + 1, stack | {name})
+                walk(b['ents'], _insert_matrix(e, b['base']).then(m), depth + 1, stack | {name}, done)
+
+        if layers is not None:
+            layers.extend([done] * (len(segs) - len(layers)))
 
     walk(entities, _M(), 0, frozenset())
     return segs, texts
@@ -840,7 +854,8 @@ def _read_pages(path, fallback_title):
         raw = f.read()
     entities, blocks = parse(raw)
     del raw
-    segs, texts = flatten(entities, blocks)
+    layers = []
+    segs, texts = flatten(entities, blocks, layers)
     inserts = [((_first(e, 2, '') or '').strip(), _f(_first(e, 10)), _f(_first(e, 20)), max(1, int(_f(_first(e, 70), 1))) * max(1, int(_f(_first(e, 71), 1)))) for e in entities if e['type'] == 'INSERT']
     del entities, blocks
     import drawing_counts
@@ -852,9 +867,20 @@ def _read_pages(path, fallback_title):
         _SPECS[path]['counts'] = []
     import station_areas
     try:
-        _SPECS[path]['stations'] = station_areas.extract(texts)
+        _SPECS[path]['stations'], titles = station_areas.read(texts)
     except Exception:                                                # 측점별 면적표를 못 읽어도 다른 도면 대조는 계속한다
-        _SPECS[path]['stations'] = []
+        _SPECS[path]['stations'], titles = [], []
+    if _SPECS[path]['stations']:
+        import station_shapes
+        t0 = time.monotonic()
+        try:
+            scale = re.search(r'1\s*:\s*(\d+)', _title_and_scale(texts, '')[1] or '')
+            station_shapes.measure(segs, layers, titles, _SPECS[path]['stations'], float(scale.group(1)) if scale else None)
+        except Exception:                                            # 그림의 면적을 못 재도 표 대조는 계속한다
+            pass
+        if getattr(_LOCAL, 'deadline', None):
+            _LOCAL.deadline += time.monotonic() - t0                  # 면적을 재는 시간은 따로 한도를 둔다(station_shapes.MAX_SECONDS)
+    del layers
     found = []
     tindex = _TextIndex(texts)
     for g in _grid_tables(segs, texts):

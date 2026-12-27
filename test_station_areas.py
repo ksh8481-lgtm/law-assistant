@@ -5,7 +5,7 @@ import unittest
 
 import drawing_pipeline as dp
 import station_areas as sa
-from test_dxf_tables import dxf, text
+from test_dxf_tables import _g, dxf, text
 from test_estimate_check import make_xlsx
 
 HEAD = [['측 점', None, None, None, '거 리', '1. 시험돌', None, '2. 시험고르기', None],
@@ -169,6 +169,112 @@ class PipelineTests(Base):
         self.assertIn('⑩ 횡단면도', r['markdown'])
         self.assertIn('측점 5곳·10칸 비교, 모두 같음', r['markdown'])
         self.assertNotIn('표를 찾지 못했습니다', r['markdown'])
+
+
+def trapezoid(i, area):
+    """밑변·윗변이 있는 단면 두 층. 아래층 넓이 area, 위층 넓이는 2 고정. 측점마다 40m 씩 떨어뜨린다."""
+    x, y, h = 60.0 * (i % 3), -40.0 * (i // 3), 2.0
+    w = area / h
+    low = [(x - w / 2 - 1, y + 5), (x + w / 2 + 1, y + 5), (x + w / 2 - 1, y + 5 + h), (x - w / 2 + 1, y + 5 + h)]
+    top = [low[3], low[2], (low[2][0], low[2][1] + 2 / (w - 2)), (low[3][0], low[3][1] + 2 / (w - 2))]
+    return low, top
+
+
+class ShapeTests(Base):
+    """도면에 그린 사다리꼴의 넓이 <-> 표·산출서에 적힌 값."""
+    N = 9
+    HEADS = [['측 점', None, None, None, '거 리', '1. 시험돌', None, '2. 시험덮개', None], [None] * 5 + ['A (㎡)', 'V (㎥)', 'A (㎡)', 'V (㎥)']]
+
+    def report(self, drawn, written, gap=0.0, grid=True, label='NO. {}'):
+        body = ''
+        for i, a in enumerate(drawn):
+            low, top = trapezoid(i, a)
+            for ps, lay in ((low, '아무층A'), (top, '아무층B')):
+                for p, q in zip(ps, ps[1:] + ps[:1]):
+                    if lay == '아무층B' and p[1] == q[1] == low[2][1]:
+                        continue
+                    q = (q[0] - (q[0] - p[0]) * gap, q[1] - (q[1] - p[1]) * gap)
+                    body += _g((0, 'LINE'), (8, lay), (10, p[0]), (20, p[1]), (11, q[0]), (21, q[1]))
+            x, y = 60.0 * (i % 3), -40.0 * (i // 3)
+            if grid:                                                      # 단면을 잘게 쪼개는 모눈 층은 스스로 걸러야 한다
+                for k in range(-9, 10):
+                    body += _g((0, 'LINE'), (8, '모눈'), (10, x + k * 1.5), (20, y + 3), (11, x + k * 1.5), (21, y + 14))
+                for k in range(8):
+                    body += _g((0, 'LINE'), (8, '모눈'), (10, x - 14), (20, y + 3 + k * 1.5), (11, x + 14), (21, y + 3 + k * 1.5))
+            body += text(x, y, label.format(i), h=1.0)
+            for k, s in enumerate([label.format(i), f'{written[i]:.2f}', '2.00']):
+                body += text(400 + 15 * k, -5.0 * i, s, h=1.0)
+        d, q = os.path.join(self.tmp.name, 'x.dxf'), os.path.join(self.tmp.name, 'q.xlsx')
+        with open(d, 'wb') as f:
+            f.write(dxf(body).encode('utf-8'))
+        rows, prev = [list(r) for r in self.HEADS], None
+        for i, a in enumerate(written):
+            rows.append([i, None, None, None, 20 if i else 0, a, (a + prev) * 10 if i else 0, 2, 40 if i else 0])
+            prev = a
+        make_xlsx(q, {'입적표': rows})
+        r = dp.analyze_project([{'path': d, 'name': '횡단면도.dxf'}], [{'path': q, 'name': 'q.xlsx'}], [])
+        return r['stations']['tables'][0], r['markdown']
+
+    AREAS = [20.0, 21.5, 23.0, 24.2, 22.7, 21.1, 26.0, 27.3, 25.4]
+
+    def test_all_shapes_match_without_knowing_layer_names(self):
+        t, md = self.report(self.AREAS, self.AREAS)
+        self.assertEqual((t['shapes']['cells'], t['shapes']['same'], t['shapes']['diff']), (18, 18, []))
+        self.assertIn('18곳 중 18곳이 산출서와 같음', md)
+
+    def test_same_mistake_in_table_and_takeoff_is_found(self):
+        w = list(self.AREAS)
+        w[4] = 32.7
+        t, md = self.report(self.AREAS, w)
+        self.assertEqual(t['paired']['diff'], [])                              # 표와 산출서는 똑같이 틀려 표 대조로는 못 찾는다
+        d, = t['shapes']['diff']
+        self.assertEqual((d['value'], round(d['measured'], 1), round(d['volume'])), (32.7, 22.7, 200))
+        self.assertIn('| NO.4 | 1. 시험돌 | 32.70 | **22.70** | +200.0 |', md)
+
+    def test_small_gaps_are_closed(self):
+        t, _ = self.report(self.AREAS, self.AREAS, gap=0.004)
+        self.assertEqual(t['shapes']['diff'], [])
+        self.assertGreaterEqual(t['shapes']['same'], 9)
+
+    def test_unrelated_drawing_makes_no_claim(self):
+        t, md = self.report([a + 7.77 + i for i, a in enumerate(self.AREAS)], self.AREAS)
+        self.assertNotIn(0, [k for g in (t['shapes'] or {'groups': []})['groups'] for k in g])
+        self.assertNotIn('그림을 잰 값', md)
+
+    def test_open_shape_is_unread_not_wrong(self):
+        a = list(self.AREAS)
+        a[4] = 60.0                                                            # 옆 측점과 동떨어진 도형: 틀렸다고 하지 않는다
+        t, _ = self.report(a, self.AREAS)
+        self.assertEqual((t['shapes']['diff'], [u['key'][0] for u in t['shapes']['unread']]), ([], [4]))
+
+    def test_lucky_combinations_are_not_trusted(self):
+        import station_shapes as ss
+        many = [round(0.5 + 0.37 * i, 3) for i in range(24)]
+        self.assertGreater(ss.luck([(many, v) for v in (5.0, 6.1, 7.3, 8.2, 9.4)]), 0.2)
+        self.assertEqual(ss.luck([([20.0, 2.0], 20.0), ([31.0, 2.0], 31.0)]), 0)
+
+    def test_time_limit_keeps_the_table_comparison(self):
+        import station_shapes as ss
+        old, ss.MAX_SECONDS = ss.MAX_SECONDS, -1
+        try:
+            t, md = self.report(self.AREAS, self.AREAS)
+        finally:
+            ss.MAX_SECONDS = old
+        self.assertIsNone(t['shapes'])
+        self.assertEqual(t['paired']['diff'], [])
+        self.assertIn('그림의 면적은 재지 못했습니다', md)
+
+
+class LayerTests(unittest.TestCase):
+    def test_layers_follow_segments(self):
+        import dxf_tables as dt
+        poly = _g((0, 'POLYLINE'), (8, 'P'), (70, 1)) + ''.join(_g((0, 'VERTEX'), (8, 'V'), (10, x), (20, y)) for x, y in ((0, 0), (1, 0), (1, 1))) + _g((0, 'SEQEND'), (8, 'S'))
+        one = lambda lay: _g((0, 'LINE'), (8, lay), (10, 0), (20, 0), (11, 5), (21, 5))
+        block = _g((0, 'BLOCK'), (2, 'B'), (10, 0), (20, 0)) + one('0') + one('안') + _g((0, 'ENDBLK'))
+        ents = one('가') + poly + _g((0, 'INSERT'), (8, '놓은층'), (2, 'B'), (10, 0), (20, 0)) + one('나')
+        layers = []
+        segs, _ = dt.flatten(*dt.parse(dxf(ents, blocks=block).encode('utf-8')), layers)
+        self.assertEqual((len(segs), layers), (7, ['가', 'P', 'P', 'P', '놓은층', '안', '나']))
 
 
 if __name__ == '__main__':
