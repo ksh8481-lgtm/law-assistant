@@ -16,11 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+import port_standards
+
 BASE = 'https://kcsc.re.kr/OpenApi'
 MAX_DOCS = 8
 COMMON = ('콘크리트', '철근', '거푸집', '터파기', '되메우기')     # 어느 공사에나 많이 나오는 말. 그대로 세면 공사의 주된 공종이 밀려난다
 DOC_CHARS = 2200                # 기준 하나에서 AI 에 주는 글자 수
 CLAUSE_CHARS = 500
+PORT_DOC_CHARS = 3000           # 항만 기준은 조각 하나가 커서 조금 더 준다
 CACHE_DOCS = 16
 CACHE_SEC = 24 * 3600
 TIMEOUT = (5, 12)
@@ -72,6 +75,31 @@ TOPICS = [
     (('말뚝',), ('KCS115015', 'KDS115015')),
     (('연약지반',), ('KCS113005', 'KDS113005')),
 ]
+# 항만·어항 공사일 때만 쓴다. 이 기준(64번대)은 KCSC API 에 없어 앱에 넣어 둔 원문을 쓴다(port_standards.py).
+PORT_SIGNS = ('방파제', '이안제', '소파블록', '소파블럭', 't.t.p', '테트라포드', '피복석', '물양장', '계류시설', '안벽', '어항', '항만', '선착장', '케이슨')
+PORT_TOPICS = [
+    (('방파제',), ('KDS644520', 'KDS641010', 'KCS643560')),
+    (('소파블록', '소파블럭', 't.t.p', '테트라포드'), ('KDS641020', 'KCS643520', 'KDS641010')),
+    (('기초사석', '제체사석', '피복석', '사석'), ('KCS643010', 'KDS641010')),
+    (('고르기',), ('KCS643020',)),
+    (('이안제', '잠제', '수중방파제', '양빈', '돌제'), ('KDS645000',)),
+    (('호안',), ('KDS644540',)),
+    (('상치콘크리트',), ('KCS643560', 'KDS641020')),
+    (('케이슨',), ('KCS643530', 'KDS644520')),
+    (('물양장', '안벽', '선착장', '계류시설'), ('KDS645510', 'KDS645520')),
+    (('부잔교', '함선', '폰툰'), ('KDS645530', 'KCS644560')),
+    (('준설',), ('KCS642510', 'KDS644020')),
+    (('오탁방지막',), ('KCS644540',)),
+    (('등부표',), ('KCS646040',)),
+    (('방충재',), ('KCS644510',)),
+    (('필터매트',), ('KCS644550',)),
+    (('액상화',), ('KDS641700',)),
+]
+PORT_FOCUS = {                                                # 자주 문제가 되는 조항. 이 말이 든 조각은 먼저 넣는다
+    'KDS641010': ('마찰증대용매트와사석', '구조물이가장불안정하게되는조위', '배후지의중요도를고려한허용월파량['),
+    'KDS641020': ('철근이배근된소파블록', '특수환경에노출된콘크리트의최소피복두께'),
+    'KDS644520': ('활동에대한안전율은설계파압', '전도에대한안전율은파압', '구조물이가장불안정하게되는조위'),
+}
 _CLAUSE_WORDS = ('천공', '그라우트', '주입', '피복', '이음', '정착', '간격', '두께', '강도', '다짐', '양생', '배수', '기울기', '경사', '소단', '구멍',
                  '시험', '인발', '긴장', '덮개', '여유', '슬럼프', '공기량', '배합', '철근', '깊이', '지름')
 _CITE = re.compile(r'(?<![A-Za-z])(KDS|KCS)[\s\-*_`]*(\d{2})[\s\-.*_`]{0,3}(\d{2})(?:[\s\-.*_`]{0,3}(\d{2}))?(?!\d)', re.I)
@@ -120,6 +148,16 @@ def catalog():
     return data
 
 
+def known_names():
+    """국가건설기준 목록 + 앱에 넣어 둔 항만 기준. 목록을 받지 못하면 None."""
+    try:
+        if not _key():
+            return None
+        return {**{c: tuple(v) for c, v in port_standards.index().items()}, **catalog()}
+    except KcscError:
+        return None
+
+
 def _plain(s):
     s = re.sub(r'(?i)</t[dh]>', ' | ', str(s or ''))
     s = re.sub(r'(?i)</(p|tr|div|caption)>|<br\s*/?>', ' ', s)
@@ -128,6 +166,8 @@ def _plain(s):
 
 def _document(code):
     """기준 하나 -> {'name','version','clauses': [(제목, 내용)]}"""
+    if code in port_standards.index():
+        return port_standards.document(code)
     with _lock:
         hit = _docs.get(code)
         if hit and time.time() - hit['at'] < CACHE_SEC:
@@ -153,14 +193,26 @@ def _document(code):
 
 
 def label(code):
-    return f'{code[:3]} {code[3:5]} {code[5:7]} {code[7:9]}'
+    n = len(code) - 6                                         # KPCS 는 글자가 넷
+    return f'{code[:n]} {code[n:n + 2]} {code[n + 2:n + 4]} {code[n + 4:]}'
+
+
+def edition(v):
+    y, _, m = str(v).partition('-')
+    return f'{y}년 {int(m)}월 판' if m.isdigit() else f'{y}년 판'
+
+
+def is_port(text, project_name=''):
+    flat, title = (re.sub(r'\s+', '', t or '').lower() for t in (text, project_name))
+    return any(w in title for w in PORT_SIGNS) or sum(flat.count(w) for w in PORT_SIGNS) >= 3 and sum(w in flat for w in PORT_SIGNS) >= 2
 
 
 def choose(text, project_name=''):
     """문서에 나온 공종 낱말로 기준을 고른다. 많이 나온 공종부터 하나씩 번갈아 넣어 한 공종이 자리를 다 차지하지 않게 한다."""
     flat, title = (re.sub(r'\s+', '', t or '').lower().replace('맹암거', '유공관') for t in (text, project_name))      # 맹암거는 암거가 아니다
     hits = []
-    for words, codes in TOPICS:
+    port = is_port(text, project_name)
+    for words, codes in ([t for t in TOPICS if t[0][0] not in ('호안', '제방')] + PORT_TOPICS if port else TOPICS):       # 항만 공사의 호안은 하천 기준을 쓰지 않는다('방파제 방파제'를 붙이면 '제방'이 생긴다)
         n = sum(flat.count(w) for w in words) + 20 * sum(w in title for w in words)
         if n:
             hits.append((n / 5 if words[0] in COMMON else n, words, codes, n))
@@ -172,17 +224,18 @@ def choose(text, project_name=''):
             if rank < len(codes):
                 if codes[rank] in out:
                     out[codes[rank]] |= set(words)
-                elif len(out) < MAX_DOCS:
+                elif len(out) < MAX_DOCS + (2 if port else 0):
                     out[codes[rank]] = set(words)
     return out
 
 
-def _pick(clauses, words):
+def _pick(clauses, words, focus=(), limit=DOC_CHARS):
     """관련 낱말과 수치가 있는 조항을 고르고 원문 순서대로 돌려준다."""
     scored = []
     for i, (title, body) in enumerate(clauses):
         flat = re.sub(r'\s+', '', title + body).lower()
         s = sum(2 for w in words if w in flat) + sum(1 for w in _CLAUSE_WORDS if w in flat)
+        s += sum(30 for w in focus if w in flat)
         if s and re.search(r'\d\s*(mm|cm|m|%|MPa|kN|배|일|℃|°)', body):
             s += 2
         if s:
@@ -190,7 +243,7 @@ def _pick(clauses, words):
     used, keep = 0, []
     for _, i in sorted(scored):
         size = len(clauses[i][0]) + len(clauses[i][1]) + 6
-        if used + size <= DOC_CHARS:
+        if used + size <= limit:
             keep.append(i)
             used += size
     return [clauses[i] for i in sorted(keep)]
@@ -200,34 +253,35 @@ def build(text, project_name=''):
     """-> {'context': AI 에 줄 글, 'used': [(코드, 이름, 판)], 'names': 목록 또는 None, 'note': 사용자에게 알릴 사유}"""
     res = {'context': '', 'used': [], 'names': None, 'note': ''}
     parts = []
-    if not _key():
-        res['note'] = '국가건설기준센터 인증키(KCSC_API_KEY)가 설정되어 있지 않아 기준 원문을 받지 못했습니다'
-    else:
-        try:
-            res['names'] = names = catalog()
-            chosen = [(c, w) for c, w in choose(text, project_name).items() if c in names]
-            if not chosen:
-                res['note'] = '문서에서 관련 공종을 찾지 못해 기준 원문을 넣지 않았습니다'
+    port, names, whys = {c: tuple(v) for c, v in port_standards.index().items() if not c.startswith('KPCS')}, None, []
+    try:
+        if not _key():
+            raise KcscError('국가건설기준센터 인증키(KCSC_API_KEY)가 설정되어 있지 않아 기준 원문을 받지 못했습니다')
+        names = catalog()
+        res['names'] = {**port, **names} if port else names
+    except KcscError as e:                                    # 접속이 안 돼도 앱에 넣어 둔 항만 기준은 쓴다
+        whys.append(str(e))
+    wanted = choose(text, project_name)
+    chosen = [(c, w) for c, w in wanted.items() if c in port or names and c in names]
+    if not wanted:
+        whys.append('문서에서 관련 공종을 찾지 못해 기준 원문을 넣지 않았습니다')
 
-            def load(item):
-                try:
-                    return item, _document(item[0]), ''
-                except KcscError as e:
-                    return item, None, str(e)
-            with ThreadPoolExecutor(3) as ex:
-                loaded = list(ex.map(load, chosen))
-            whys = []
-            for (code, words), doc, why in loaded:
-                if not doc:
-                    whys.append(why)
-                    continue
-                res['used'].append((code, doc['name'], doc['version']))
-                parts.append(f"[{label(code)} {doc['name']} ({doc['version']}년 판)]\n" + '\n'.join(f'- <{t}> {b}' for t, b in _pick(doc['clauses'], words)))
-            if whys:
-                res['note'] = ' / '.join(dict.fromkeys(whys))
+    def load(item):
+        try:
+            return item, _document(item[0]), ''
         except KcscError as e:
-            res['note'] = str(e)
-    head = '=== [국가건설기준(KDS/KCS) 원문 발췌 - 국가건설기준센터에서 받음] ===\n'
+            return item, None, str(e)
+    with ThreadPoolExecutor(3) as ex:
+        loaded = list(ex.map(load, chosen))
+    for (code, words), doc, why in loaded:
+        if not doc:
+            whys.append(why)
+            continue
+        res['used'].append((code, doc['name'], doc['version']))
+        parts.append(f"[{label(code)} {doc['name']} ({edition(doc['version'])})]\n" + '\n'.join(f'- <{t}> {b}' for t, b in _pick(doc['clauses'], words, PORT_FOCUS.get(code, ()), PORT_DOC_CHARS if code in port else DOC_CHARS)))
+    if whys:
+        res['note'] = ' / '.join(dict.fromkeys(whys))
+    head = '=== [국가건설기준(KDS/KCS) 원문 발췌] ===\n'
     rule = ('위 발췌에 있는 기준만 번호를 적어 인용하고, 발췌에 없는 기준의 번호나 내용·수치는 기억으로 쓰지 마십시오. '
             '필요하면 "관련 국가건설기준 확인 필요"라고만 쓰십시오. '
             '"통상 ○○당 1회", "일반적으로 ○○mm"처럼 근거를 댈 수 없는 시험 빈도·횟수·간격·치수도 쓰지 말고, 발췌에 빈도가 비어 있으면 "시험 빈도는 원문·공사시방서 확인 필요"라고 쓰십시오. 발췌는 일부 조항이므로, 발췌에 없다는 이유로 기준에 규정이 없다고 쓰지 말고, "(이하 줄임)"으로 끝난 조항은 뒤에 단서가 더 있을 수 있다고 보십시오.')
@@ -306,8 +360,10 @@ def annotate(text, res, documents=''):
     out = _CITE.sub(mark, mark_numbers(text, '\n'.join(res.get('parts') or []), documents))
     L = ['### 📚 이번 검토에 쓴 국가건설기준 원문']
     if res['used']:
-        L += ['', '| 기준 | 이름 | 판 |', '|---|---|---|'] + [f"| {label(c)} | {n.replace('|', '/')} | {v} |" for c, n, v in res['used']]
-        L += ['', '국가건설기준센터(kcsc.re.kr)에서 받은 원문의 **일부 조항**을 AI에 주었습니다. AI가 옮긴 내용과 수치는 공문에 쓰기 전에 원문과 대조하십시오.']
+        L += ['', '| 기준 | 이름 | 판 |', '|---|---|---|'] + [f"| {label(c)} | {n.replace('|', '/')} | {edition(v)} |" for c, n, v in res['used']]
+        if any(c[3:5] == '64' for c, _, _ in res['used']):
+            L += ['', '항만·어항 기준(KDS 64, KCS 64)은 해양수산부 항만기술기준 정보시스템(kpcs.portcals.go.kr)의 파일을 앱에 넣어 둔 것입니다. **그 뒤에 개정되었는지는 그 사이트에서 확인**하십시오. 그림과 일부 수식은 빠져 있습니다.']
+        L += ['', '국가건설기준센터(kcsc.re.kr) 등의 원문에서 **일부 조항**을 AI에 주었습니다. AI가 옮긴 내용과 수치는 공문에 쓰기 전에 원문과 대조하십시오.']
     if res['note']:
         L += ['', f"- ⚠️ {res['note']}."]
     if '⚠️ 원문 미확인' in out or '목록에 없는 번호' in out:

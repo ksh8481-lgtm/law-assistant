@@ -55,6 +55,16 @@ def _hwp_paragraph(q):
     return raw.decode('utf-16-le', errors='ignore')
 
 
+def hangul_text(path):
+    """한글 파일의 글자. 이름은 .hwp 인데 속은 새 형식(.hwpx, zip)인 파일이 있어 이름이 아니라 내용으로 가른다."""
+    with open(path, 'rb') as f:
+        new = f.read(4) == b'PK\x03\x04'
+    if new:
+        import project_docs
+        return project_docs.hwpx_text(path)
+    return hwp_text(path)
+
+
 def extract_text_from_file(path: str) -> str:
     text = ""
     try:
@@ -72,11 +82,11 @@ def extract_text_from_file(path: str) -> str:
             for page in doc:
                 text += page.get_text() + "\n"
             doc.close()
-        elif path.lower().endswith('.hwp'):
-            text = hwp_text(path) + "\n"
-        elif path.lower().endswith(('.hwpx', '.docx')):
+        elif path.lower().endswith(('.hwp', '.hwpx')):
+            text = hangul_text(path) + "\n"
+        elif path.lower().endswith('.docx'):
             import project_docs
-            text = (project_docs.docx_text if path.lower().endswith('.docx') else project_docs.hwpx_text)(path) + "\n"
+            text = project_docs.docx_text(path) + "\n"
         elif path.lower().endswith('.doc'):
             text = "[옛 워드(.doc)는 읽지 못했습니다. .docx 나 PDF 로 저장해 올려 주세요]\n"
         else:
