@@ -133,7 +133,7 @@ class AnnotateTests(unittest.TestCase):
         self.assertIn('KCS 11 70 10에 따라', t)
         self.assertIn('KCS 14 20 00 (⚠️ 원문 미확인)', t)
         self.assertIn('kds 99-99-99 (⚠️ 국가건설기준 목록에 없는 번호)', t)
-        self.assertIn('| KCS 11 70 10 | 록볼트 | 2025 |', t)
+        self.assertIn('| KCS 11 70 10 | 록볼트 | 2025년 판 |', t)
 
     def test_korean_particle_and_no_catalog(self):
         t = k.annotate('본 공사는KDS112030은', {'used': [], 'names': None, 'note': '이유'})
@@ -178,6 +178,46 @@ class NumberTests(unittest.TestCase):
         t = k.annotate('통상 50공당 1회', dict(AnnotateTests.R, parts=[self.STD]))
         self.assertIn('**"원문에서 확인 안 됨"** 은', t)
         self.assertNotIn('확인 안 됨', k.annotate('이상 없음', dict(AnnotateTests.R, parts=[self.STD])))
+
+
+class PortTests(unittest.TestCase):
+    """항만 기준(64번대)은 KCSC 에 없어 앱에 넣어 둔 원문을 쓴다."""
+    TEXT = '방파제 소파블록 피복석 상치콘크리트 방파제 방파제 호안 T.T.P'
+
+    def setUp(self):
+        self._o = (k._key, k.catalog, k._get)
+
+        def offline(*a, **kw):
+            raise k.KcscError('시험 중에는 접속하지 않음')
+        k._get = offline
+
+    def tearDown(self):
+        k._key, k.catalog, k._get = self._o
+
+    def test_works_without_key(self):
+        k._key = lambda: ''
+        r = k.build(self.TEXT, '')
+        self.assertIn('KDS644520', [c for c, _, _ in r['used']])
+        self.assertIn('마찰증대용 매트와 사석', r['context'])
+        self.assertIn('구조물이 가장 불안정하게 되는 조위', r['context'])
+        self.assertIn('KCSC_API_KEY', r['note'])
+        self.assertIsNone(r['names'])                               # 목록을 못 받았으면 '목록에 없는 번호'라고 하지 않는다
+        self.assertIn('항만기술기준 정보시스템', k.annotate('KDS 64 45 20', r))
+
+    def test_river_standards_not_used_for_port(self):
+        chosen = k.choose(self.TEXT)
+        self.assertIn('KDS644540', chosen)
+        self.assertFalse([c for c in chosen if c[3:5] == '51'], chosen)
+
+    def test_ordinary_work_is_not_port(self):
+        self.assertFalse(k.is_port('하천 호안 정비 사석 부설. 어항 인근', '소하천 정비공사'))
+        self.assertFalse([c for c in k.choose('하천 호안 정비 호안 사석', '소하천 정비공사') if c[3:5] == '64'])
+
+    def test_port_numbers_are_known(self):
+        k._key, k.catalog = (lambda: 'x'), (lambda: {'KCS142010': ('일반콘크리트', '2024')})
+        r = k.build(self.TEXT)
+        self.assertNotIn('목록에 없는', k.annotate('KDS 64 45 20', r))
+        self.assertIn('KDS641010', k.known_names())
 
 
 if __name__ == '__main__':

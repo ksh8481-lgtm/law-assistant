@@ -28,6 +28,7 @@ import award_reverse
 from doc_extract import extract_text_from_file
 import estimate_check
 import doc_consistency
+import standard_check
 import drawing_pipeline
 
 app = Flask(__name__)
@@ -2464,6 +2465,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         drawing_check = {'markdown': '', 'notes': []}
         earthwork_md, xsection_md, earthwork_results = '', '', []
         consistency_md = ''
+        standard_md = ''
         overhead = {'markdown': '', 'ai': ''}
         try:
             if estimate_inputs or quantity_inputs:
@@ -2505,6 +2507,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 서류 값 견주기 실패: {type(e).__name__}: {e}")
                     consistency_md = '- ⚠️ 서류끼리 값을 견주는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
+                try:
+                    _dr_stage(job_id, "기준값과 설계값을 맞춰 보는 중입니다")
+                    standard_md = standard_check.analyze(report_inputs, kcsc_live.known_names(), project_name, extracted_text_combined, progress=lambda text: _dr_stage(job_id, text))
+                except Exception as e:
+                    print(f"[Design Review] 기준값 대조 실패: {type(e).__name__}")
+                    standard_md = '- ⚠️ 기준값과 설계값을 맞춰 보는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
         finally:
             for it in report_inputs + estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
                 try:
@@ -2705,6 +2713,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             front.append("## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조 (대조·계산은 프로그램, PDF 도면의 표만 AI가 옮겨 적음)\n\n" + drawing_check['markdown'])
         if consistency_md:
             front.append("## 📖 서류끼리 다르게 적힌 값 (옮겨 적기는 AI, 원문 확인·비교는 프로그램)\n\n" + consistency_md)
+        if standard_md:
+            front.append("## 📏 기준값 ↔ 설계값, 옛 기준 찾기 (AI 없이 프로그램이 원문에서 대조)\n\n" + standard_md)
         if front:
             final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + final_text
 

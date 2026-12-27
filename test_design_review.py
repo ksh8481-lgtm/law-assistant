@@ -53,6 +53,8 @@ class FlowBase(unittest.TestCase):
             self.kcsc_args.append(text)
             return {'context': '[KCS 11 70 10 록볼트 (2025년 판)] 시험 원문', 'used': [('KCS117010', '록볼트', '2025')], 'names': None, 'note': ''}
         appmod.kcsc_live.build = fake_kcsc
+        self._names = appmod.kcsc_live.known_names
+        appmod.kcsc_live.known_names = lambda: {'KDS644520': ('방파제', '2024-12')}
         self.ai_error = None
 
         def fake_generate(contents, **k):
@@ -67,6 +69,7 @@ class FlowBase(unittest.TestCase):
             setattr(appmod, k, v)
         gc.generate_with_fallback = self._gen
         appmod.kcsc_live.build = self._kcsc
+        appmod.kcsc_live.known_names = self._names
         tempfile.mkstemp = self._mkstemp
         for f in os.listdir(self.dir):
             os.remove(os.path.join(self.dir, f))
@@ -131,7 +134,7 @@ class DesignReviewFlowTests(FlowBase):
         self.assertIn('터파기', self.kcsc_args[0])
         self.assertIn('.xlsx', self.kcsc_args[0])                              # 파일 이름도 공종을 고르는 데 쓴다
         self.assertIn('KCS 11 70 10과 KCS 14 20 10 (⚠️ 원문 미확인)에', res)
-        self.assertIn('| KCS 11 70 10 | 록볼트 | 2025 |', res)
+        self.assertIn('| KCS 11 70 10 | 록볼트 | 2025년 판 |', res)
 
     def test_overhead_rates_are_checked_only_when_asked(self):
         orig, calls = appmod.overhead_rates.analyze, []
@@ -197,6 +200,24 @@ class DesignReviewFlowTests(FlowBase):
         d = self.run_review([('file_report', txt, '보고서.txt')])
         self.assertEqual(d['result'].split('\n\n### 📚')[0], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('프로그램이 직접 계산', self.prompts[0])
+
+    def test_standard_check_runs_with_report_only(self):
+        txt = os.path.join(self.dir, 's.txt')
+        with open(txt, 'w', encoding='utf-8') as f:
+            f.write('가상 방파제 설계\n콘크리트와 사석 0.55\n자료: KDS 64 45 20:2017\n방파제 소파블록 방파제 피복석')
+        d = self.run_review([('file_report', txt, '보고서.txt')])
+        self.assertIn('## 📏 기준값 ↔ 설계값', d['result'])
+        self.assertIn('0.55 — 보고서.txt', d['result'])
+        self.assertIn('2017년 판', d['result'])
+        orig, appmod.standard_check.analyze = appmod.standard_check.analyze, None                   # 고장 나도 검토는 계속한다
+        try:
+            with open(txt, 'w', encoding='utf-8') as f:
+                f.write('방파제')
+            d = self.run_review([('file_report', txt, '보고서.txt')])
+        finally:
+            appmod.standard_check.analyze = orig
+        self.assertEqual(d['status'], 'completed')
+        self.assertIn('맞춰 보는 중 오류', d['result'])
 
     def test_old_xls_is_explained_not_ignored(self):
         old = os.path.join(self.dir, 'o.xls')
