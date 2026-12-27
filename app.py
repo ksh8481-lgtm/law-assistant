@@ -2714,7 +2714,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if consistency_md:
             front.append("## 📖 서류끼리 다르게 적힌 값 (옮겨 적기는 AI, 원문 확인·비교는 프로그램)\n\n" + consistency_md)
         if standard_md:
-            front.append("## 📏 기준값 ↔ 설계값, 옛 기준 찾기 (AI 없이 프로그램이 원문에서 대조)\n\n" + standard_md)
+            front.append("## 📏 기준값 ↔ 설계값, 옛 기준 찾기 (대조는 프로그램, 그림으로 된 표만 AI가 옮겨 적음)\n\n" + standard_md)
         if front:
             final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + final_text
 

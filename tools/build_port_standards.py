@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from doc_extract import hangul_text       # noqa: E402
 
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data', 'port_standards.zip')
-HEAD = re.compile(r'^(\d{1,2}(?:\.\d{1,2}){1,4})\.?\s+(\S.{0,60})$')
+HEAD = re.compile(r'^([1-9]\d?(?:\.\d{1,2}){1,4})\.?\s+(\S.{0,60})$')
 PART = 650                                # 조각 하나의 글자 수(표와 문단이 중간에서 잘리지 않게 줄 단위로 나눈다)
 
 

@@ -1,19 +1,24 @@
-"""기준값 ↔ 설계값 나란히 보기, 옛 기준·옛 기관 이름 찾기. AI 를 쓰지 않는다.
+"""기준값 ↔ 설계값 나란히 보기, 옛 기준·옛 기관 이름 찾기.
 
+- 대조와 계산에는 AI 를 쓰지 않는다. 그림으로 된 표만 AI 가 글자를 옮겨 적고(image_tables.py) 위치에 '(그림)'이라고 밝힌다.
 - 기준값은 코드에 적어 두지 않고 기준 원문에서 그때 읽는다. 원문에서 못 읽으면 그 항목은 대조하지 않고 밝힌다.
 - 기준마다 적용 조건이 있어 '위반'이라고 하지 않는다. 값과 위치를 나란히 보이고, 다르면 '확인 필요'라고만 한다.
-- 표는 글자 순서가 뒤섞여 나오므로 PDF 는 글자 위치로 줄과 칸을 맞춘다. 짝이 분명하지 않으면 버린다.
+- 표는 글자 순서가 뒤섞여 나오므로 PDF 는 글자 위치로, 한글·워드는 표의 칸 번호로 줄과 칸을 맞춘다. 짝이 분명하지 않으면 버린다.
 """
 import re
 import time
 
+import doc_tables
+import image_tables
 import kcsc_live
 import port_standards
 
 MAX_SECONDS = 90
+IMAGE_SECONDS = 240
 MAX_LOCS = 6
 _N = r'\d+(?:\.\d+)?'
 _NUMBER = re.compile(rf'^{_N}$')
+_flat = lambda s: re.sub(r'\s+', '', s or '')
 
 
 # ------------------------------------------------------------------ 서류를 줄로 읽기
@@ -31,26 +36,65 @@ def page_rows(words, gap=4):
     return out
 
 
+def _page(name, loc, rows, tol=25):
+    """줄(글자 위치 포함) -> 대조에 쓸 쪽 하나. 글자 위치는 표를 읽고 바로 버린다(메모리)."""
+    p = dict(file=name, loc=loc, rows=rows, tol=tol, lines=[' '.join(t for _, _, t in r) for r in rows])
+    p['facts'], p['rows'] = _facts(p), []
+    return p
+
+
+def _grid_rows(items):
+    """[글 또는 [(열, 너비, 칸 글자)]] -> 위치가 붙은 줄. 칸 하나를 폭 100 으로 본다."""
+    return [[(0, 1000, x)] if isinstance(x, str) else [(c * 100, (c + w) * 100, t) for c, w, t in x if t] for x in items]
+
+
+def _segments(path):
+    """한글·워드 -> [(위치, 줄들)]. 쪽 번호를 알 수 없어 전체에서 몇 % 지점인지 적는다. 표는 중간에서 자르지 않는다."""
+    parts, cur, size = [], [], 0
+    for kind, v in doc_tables.blocks(path):
+        n = len(v) if kind == 'p' else sum(len(c[2]) for r in v for c in r)
+        if cur and size + n > 1500:
+            parts.append(cur)
+            cur, size = [], 0
+        cur += [v] if kind == 'p' else [r for r in v if any(c[2] for c in r)]
+        size += n
+    if cur:
+        parts.append(cur)
+    return [(f'전체의 {round(100 * i / len(parts))}% 지점', _grid_rows(x)) for i, x in enumerate(parts)]
+
+
 def read(path, name, deadline=None):
-    """-> ([{'file','loc','rows','lines'}], 다 읽었는지). PDF 가 아니면 rows 는 비어 있다."""
-    if not path.lower().endswith('.pdf'):
+    """-> (쪽들, 다 읽었는지, 그림으로 된 쪽 [(이름, 위치, PNG 를 만드는 함수)])."""
+    low = path.lower()
+    if low.endswith(('.hwp', '.hwpx', '.docx')):
+        out = [_page(name, loc, rows, 45) for loc, rows in _segments(path)]
+        import os
+        # 파일은 검토가 끝날 때까지 남아 있다. 그림 바이트를 모두 들고 있지 않게 하나씩 다시 읽는다
+        names = [n for n, b in doc_tables.images(path) if len(b) > 8000] if os.path.getsize(path) < 60 * 1024 * 1024 else []
+        return out, True, [(name, f'{n} (그림)', lambda n=n: image_tables._png(next(b for _, b in doc_tables.images(path, n)))) for n in names]
+    if not low.endswith('.pdf'):
         import doc_consistency
-        return [dict(file=name, loc=s['loc'], rows=[], lines=[x for x in (re.sub(r'\s+', ' ', q).strip() for q in s['text'].split('\n')) if x])
-                for s in doc_consistency.sections(path, name)], True
+        return [_page(name, x['loc'], _grid_rows([q for q in (re.sub(r'\s+', ' ', q).strip() for q in x['text'].split('\n')) if q])) for x in doc_consistency.sections(path, name)], True, []
     import pymupdf
-    out = []
+    out, scans, mixed = [], [], []
     with pymupdf.open(path) as doc:
         for i, page in enumerate(doc):
             if deadline and time.time() > deadline:
-                return out, False
-            rows = page_rows(page.get_text('words', flags=pymupdf.TEXTFLAGS_WORDS & ~pymupdf.TEXT_PRESERVE_IMAGES))
-            p = dict(file=name, loc=f'{i + 1}쪽', rows=rows, lines=[' '.join(t for _, _, t in r) for r in rows])
-            p['rows'], p['columns'] = [], _columns(p)               # 글자 위치는 표를 읽고 바로 버린다(메모리)
+                return out, False, mixed + scans
+            p = _page(name, f'{i + 1}쪽', page_rows(page.get_text('words', flags=pymupdf.TEXTFLAGS_WORDS & ~pymupdf.TEXT_PRESERVE_IMAGES)))
             out.append(p)
+            text = ''.join(p['lines'])
+            if not p['facts'] and (len(_flat(text)) < 60 or re.search(r'안전율|마찰계수|허용월파|피복 ?두께|[Ff]\.?[Ss] ?=', text)):
+                area = sum(max(0, r.width) * max(0, r.height) for r in (pymupdf.Rect(x['bbox']) for x in page.get_image_info())) / max(1, page.rect.width * page.rect.height)
+                task = (name, f'{i + 1}쪽(그림)', lambda i=i: image_tables.page_png(path, i))
+                if area > .5 and len(_flat(text)) < 60:
+                    scans.append(task)
+                elif area > .15 and len(_flat(text)) >= 60:
+                    mixed.append(task)
             page = None
             if i % 10 == 9:
                 pymupdf.TOOLS.store_shrink(100)                    # PDF 가 쥐고 있는 그림·글꼴을 놓는다
-    return out, True
+    return out, True, mixed + scans
 
 
 # ------------------------------------------------------------------ 기준값(원문에서 읽는다)
@@ -95,40 +139,91 @@ def frictions(pages):
                             for (a, b), v in zip(found, vals):
                                 add(a, b, v, p)
                         break
-        for v, fs, _, _ in _columns(p):
-            if v is not None and 0.05 <= v <= 1.5:
-                used.append((v, fs, _loc(p)))
+        for f in _facts(p):
+            if f['mu'] is not None and 0.05 <= f['mu'] <= 1.5:
+                used.append((f['mu'], f['fs'], _loc(p)))
     return pairs, used
 
 
-def _columns(p):
-    """머리글에 μ·Fs 칸이 있는 표에서 바로 아래 값 -> [(μ, Fs, 검토 이름, 서류가 적은 허용값)]"""
-    if 'columns' in p:
-        return p['columns']
-    out, kind = [], ''
+_KIND = re.compile(r'(직선|원호|평면|쐐기|내적|블록간)?(활동|전도|지지력|인발|인장|전단|파단)|(전체)(?:및복합)?안정|(비탈면|사면)(?:의)?안정')
+_STATES = (('지진', '지진'), ('건기', '건기'), ('우기', '우기'), ('강우', '우기'), ('단기', '단기'), ('시공중', '단기'), ('상시', '평상시'), ('파압', '평상시'), ('장기', '평상시'))
+
+
+def _kind(flat):
+    """줄에서 무엇을 검토하는지. 둘 이상이 섞인 줄이면 ''."""
+    ks = {('사면' if m[4] or m[1] == '원호' and m[2] == '활동' else '전체안정' if m[3] else (m[1] or '') + m[2]) for m in _KIND.finditer(flat)}
+    return ks.pop() if len(ks) == 1 else ''
+
+
+def _state(flat):
+    hit = [v for w, v in _STATES if w in flat and not (w == '상시' and '비상시' in flat)]
+    return hit[0] if len(set(hit)) == 1 else ''
+
+
+def _facts(p):
+    """쪽에 적힌 계산 안전율 -> [{'kind','state','mu','fs','allow'}]. 표(머리글 아래 숫자)와 'F.S = 2.31 > 1.5' 꼴을 읽는다."""
+    if 'facts' in p:
+        return p['facts']
+    out, kind, state, heads, left, order = [], '', '', None, 0, []
     for i, row in enumerate(p['rows']):
-        line = re.sub(r'\s+', '', p['lines'][i])
-        m = re.search(r'(직선|원호|사면|평면)?(활동|전도|지지력|침하)(?:에대한)?(?:안정)?(?:검토|계산)', line)
-        if m:                                                      # 직선활동·원호활동은 기준값이 다른 검토다
-            kind = m[2] if not m[1] and m[2] in ('활동', '전도') else ''
-        heads = {}
-        for j, (a, b, t) in enumerate(row):
-            if re.fullmatch(r'[μµ]', t):
-                heads.setdefault('μ', (a + b) / 2)
-            elif re.fullmatch(r'허용안전율|기준안전율', t) or t == '안전율' and j and row[j - 1][2] in ('허용', '기준'):
-                heads.setdefault('허용', (a + b) / 2)              # 계산한 안전율이 아니라 서류가 정한 기준
-            elif re.fullmatch(r'F\.?[sS]\.?|S\.?F\.?|안전율', t):
-                heads.setdefault('Fs', (a + b) / 2)
-        if 'Fs' not in heads or len(row) < 4 or i + 1 >= len(p['rows']):
+        line = _flat(p['lines'][i])
+        states = [w for w in re.findall(r'지진시?|(?<!비)상시|건기|우기', line)]
+        if len(states) >= 2 and not _NUMBER.search(line):            # '상시  지진시' 처럼 옆으로 나란한 머리글
+            order, state = [_state(w) for w in states], ''
+        cells = [((a + b) / 2, _flat(t)) for a, b, t in row]
+        new = {}
+        for j, (x, t) in enumerate(cells):
+            if re.fullmatch(r'[μµ]|마찰계수', t):
+                new.setdefault('mu', x)
+            elif re.fullmatch(r'(?:허용|기준)(?:안전율|값|치)?(?:\(.*\))?', t) and (t not in ('허용', '기준') or heads and left and not out_row(cells)) or t == '안전율' and j and cells[j - 1][1] in ('허용', '기준'):
+                new.setdefault('allow', x)                         # 계산한 안전율이 아니라 서류가 정한 기준
+            elif re.fullmatch(r'F\.?[sS]\.?|S\.?F\.?|(?:계산|산정|최소|적용)?안전율(?:\(.*\))?|F\.?S\.?\(?안전율\)?', t):
+                new.setdefault('fs', x)
+            elif heads and left and re.fullmatch(r'(?:계산|산정|검토)(?:값|치|결과)?', t):
+                new.setdefault('fs', x)                            # 두 줄 머리글: '안전율' 아래의 '계산값·허용값'
+        if 'fs' in new and (len(cells) >= 3 or heads and left) and not out_row(cells):
+            heads, left = {**({'mu': heads['mu']} if heads and 'mu' in heads and left else {}), **new}, 14
             continue
-        got = {}
-        for h, x in heads.items():
-            near = [(abs((a + b) / 2 - x), t) for a, b, t in p['rows'][i + 1] if _NUMBER.match(t)]
-            if near and min(near)[0] < 25:
-                got[h] = float(min(near)[1])
-        if 'Fs' in got:
-            out.append((got.get('μ'), got['Fs'], '활동' if 'μ' in got else kind, got.get('허용')))
+        numbers = [(x, float(t)) for x, t in cells if _NUMBER.match(t)]
+        if heads and left:
+            left -= 1
+            got = {}
+            for h, x in heads.items():
+                near = min(((abs(a - x), v) for a, v in numbers), default=(999, 0))
+                if near[0] < p.get('tol', 25):
+                    got[h] = near[1]
+            if 'fs' in got and not _bare_criteria(line):
+                words = ' '.join(t for _, t in cells if not _NUMBER.match(t))
+                out.append(dict(kind=_kind(_flat(words)) or ('활동' if 'mu' in got and kind in ('', '활동') else kind), state=_state(_flat(words)) or state, mu=got.get('mu'), fs=got['fs'], allow=got.get('allow')))
+                continue
+        many = list(re.finditer(rf'(?<![가-힣])(?:F\.?[Ss]\.?|S\.?F\.?|안전율)(?:\([^)]{{0,12}}\))?[:=].{{0,120}}?({_N})(?:≥|≧|>|＞|<|＜|≤)(?:F\.?[sSaA]\.?a?|허용안전율|기준안전율)?=?({_N})', line))
+        if re.search(r'필요|N\.?G|보강(?:후|전)', line) and many and float(many[0][1]) < float(many[0][2]):
+            continue                                                 # 서류가 스스로 모자란다고 적고 대책을 정한 중간 계산
+        if len(many) > 1:
+            for n, m in enumerate(many):
+                out.append(dict(kind=_kind(line) or kind, state=order[n] if len(order) == len(many) else '', mu=None, fs=float(m[1]), allow=float(m[2])))
+            continue
+        m = many[0] if many else re.search(rf'(?<![가-힣])(?:F\.?[Ss]\.?|S\.?F\.?|안전율)(?:\([^)]{{0,12}}\))?[:=](?:[^가-힣]{{0,80}}=)?({_N})()(?:\(?O\.?K\.?\)?|\(?N\.?G\.?\)?)?$', line)
+        k, st = _kind(line), _state(line)
+        if m:
+            out.append(dict(kind=k or kind, state=st or state, mu=None, fs=float(m[1]), allow=float(m[2]) if m[2] else None))
+            continue
+        if k and len(line) < 45 and re.search(r'검토|계산|안정|에대한', line):
+            kind, state, heads, left = k, st, None, 0
+        elif re.search(r'(?:지지력|침하|응력|부등침하|편심)[^.]{0,8}(?:검토|계산)', line) and len(line) < 45:
+            kind, heads, left = '', None, 0
+        elif st and len(line) < 40:
+            state = st
     return out
+
+
+def out_row(cells):
+    """숫자만 든 칸이 있으면 머리글이 아니라 값이 적힌 줄."""
+    return any(_NUMBER.match(t) for _, t in cells)
+
+
+def _bare_criteria(line):
+    return bool(re.search(r'기준안전율|허용안전율|이상$', line))
 
 
 def _loc(p):
@@ -145,6 +240,267 @@ def _locs(ls):
 
 # ------------------------------------------------------------------ 대조 항목
 OK, SEE, INFO = '🟢 기준과 맞음', '🟡 확인 필요', '⚪ 참고'
+
+
+def safety_rows(facts, title, need, std, eased=None, eased_std=''):
+    """facts: [(fact, 위치)]. need: 평상시 기준. eased: 지진 시(또는 조건에 따라 낮아지는) 기준.
+    - 지진 시라고 적힌 값은 eased 와 견준다. 때를 알 수 없는 값이 두 기준 사이에 있으면 '참고'."""
+    if not facts:
+        return []
+    bad, unsure = [], []
+    for f, l in facts:
+        limit = eased if f['state'] == '지진' and eased is not None else need
+        if f['fs'] < limit:
+            (unsure if eased is not None and f['fs'] >= eased and f['state'] != '평상시' else bad).append((f, l))
+    low = min(f['fs'] for f, _ in facts)
+    note = ''
+    if bad:
+        note = f'기준보다 작은 곳: {_locs([l for _, l in bad])}. 어떤 경우의 계산인지와 적용한 기준을 확인하십시오.'
+        if all(f['allow'] is not None and f['allow'] <= f['fs'] for f, _ in bad):
+            note += ' 서류에는 더 낮은 허용값이 적혀 있습니다. 그 허용값이 맞는 경우인지 확인하십시오.'
+    elif unsure:
+        note = f'{_locs([l for _, l in unsure])}: 평상시 기준보다 작고 {eased_std or "지진 시"} 기준보다는 큽니다. 어떤 경우의 계산인지 확인하십시오.'
+    return [(title, f"{len(facts)}곳 가운데 가장 작은 값 {low:g} — {_locs([l for f, l in facts if f['fs'] == low])}", std, SEE if bad else INFO if unsure else OK, note)]
+
+
+# 구조물별 기준안전율 표: 검토 항목 이름 뒤의 두 숫자가 평상시·지진 시
+WALLS = [('콘크리트옹벽', r'(?:콘크리트|역T형|L형|L자형|중력식|반중력식|캔틸레버식?|부벽식)옹벽', 'KDS118005'), ('돌망태옹벽', r'(?:돌망태|개비온)옹벽', 'KDS118015'),
+         ('보강토옹벽', r'보강토옹벽', 'KDS118010'), ('돌(블록)쌓기옹벽', r'(?:돌|블록|\(블록\)|석축)쌓기옹벽', 'KDS118025')]
+_WALL_KINDS = {'활동': r'(?:저면 ?)?활 ?동(?:\(sliding\))?', '전도': r'전 ?도(?:\(overturning\))?', '지지력': r'지 ?지 ?력(?:\([^)]*\))?', '전체안정': r'전체 ?(?:및 복합 ?)?안정성(?:\([^)]*\))?'}
+
+
+def _walls(flat):
+    return {n for n, pat, _ in WALLS if re.search(pat, flat, re.I)}
+
+
+def wall_context(pages):
+    """쪽마다 어느 옹벽의 계산인지. 옹벽 이름이 하나만 나온 쪽이 있으면 그 뒤 15쪽까지 같은 옹벽으로 본다. -> [이름 또는 '']"""
+    out, now, left, name = [], '', 0, None
+    for p in pages:
+        if p['file'] != name:
+            now, name = '', p['file']
+        found = _walls(_flat(' '.join(p['lines'])))
+        if len(found) == 1:
+            now, left = next(iter(found)), 15
+        elif found:
+            now = ''
+        elif any(len(_flat(x)) < 30 and re.match(r'(?:제?\d+[장절]?|[가-하])?[.)\d\s]*\S{0,12}(?:방파제|이안제|비탈면|사면|앵커|네일|교량|암거|맨홀|안벽|물양장|가시설|흙막이|파라펫)\S{0,6}\s*(?:안정|설계|검토|계산|구조)', x) for x in p['lines']):
+            now, left = '', 0                                       # 다른 구조물의 제목이 나오면 옹벽 계산은 끝난 것으로 본다
+        elif left:
+            left -= 1
+        out.append(now if left else '')
+    return out
+
+
+def wall_rows(pages, port=False):
+    ctx, rows, missed, lost = wall_context(pages), [], [], []
+    names = _walls(_flat(' '.join(x for p in pages for x in p['lines'])))
+    for name, _, code in WALLS:
+        mine = [(f, _loc(p)) for p, c in zip(pages, ctx) if c == name for f in _facts(p) if f['kind'] in _WALL_KINDS]
+        for kind, pat in _WALL_KINDS.items():
+            fs = [x for x in mine if x[0]['kind'] == kind]
+            if not fs:
+                continue
+            q = _quote(code, rf'(?:^|\| ?|율 )(?:외적 ?안정 \| )?{pat} \| ({_N})(?: ?/ ?{_N}\*?)? \| ({_N})')
+            if q:
+                got = safety_rows(fs, f"{name} {'전체 안정' if kind == '전체안정' else kind} 안전율", float(q[1][1]), f'평상시 {float(q[1][1]):g} 이상, 지진 시 {float(q[1][2]):g} 이상 ({_cite(code, q[0])})', float(q[1][2]))
+                if port and got[0][3] == SEE and all(f['allow'] is not None and f['allow'] <= f['fs'] for f, _ in fs):
+                    got = [got[0][:3] + (INFO, got[0][4] + ' 항만 구조물로 보고 항만 기준의 안전율을 쓴 것일 수 있습니다.')]
+                rows += got
+            else:
+                missed.append(f'{name} {kind} 안전율')
+    if len(names) > 1:
+        lost = [p for p, c in zip(pages, ctx) if not c and any(f['kind'] in ('활동', '전도') for f in _facts(p))]
+        if lost:
+            missed.append(f'어느 옹벽의 계산인지 정하지 못한 안전율({_locs([_loc(p) for p in lost])})')
+    return rows, missed
+
+
+def slope_rows(pages):
+    """비탈면(사면) 안정해석 안전율과 비탈면 경사."""
+    rows, missed = [], []
+    groups = {}
+    for p in pages:
+        flat = _flat(' '.join(p['lines']))
+        cut, fill = bool(re.search(r'깎기|절토|절취', flat)), bool(re.search(r'쌓기(?!옹벽)|성토', flat))
+        for f in _facts(p):
+            if f['kind'] in ('사면', '전체안정') and not _walls(flat) and re.search('비탈면|사면(?!석)|깎기|쌓기|절토|성토', flat) and not re.search('방파제|이안제|안벽|물양장', flat):
+                groups.setdefault('깎기' if cut and not fill else '쌓기' if fill and not cut else '', []).append((f, _loc(p)))
+    table = {'깎기': ('4\\.3-3', '깎기'), '쌓기': ('4\\.3-1', '쌓기')}
+    std = {}
+    for k, (no, _) in table.items() if groups else ():
+        q = _quote('KDS117005', rf'표 {no}.{{0,60}}?건기 \| ({_N}).{{0,40}}?우기 \| ({_N})')
+        if q:
+            std[k] = (float(q[1][1]), float(q[1][2]), _cite('KDS117005', q[0]))
+    if groups and len(std) < 2:
+        missed.append('비탈면 안전율')
+    elif groups:
+        for g, fs in groups.items():
+            use = [std[g]] if g else list(std.values())
+            dry, wet = max(x[0] for x in use), min(x[1] for x in use)
+            text = f"건기 {dry:g} 이상, 우기 {' 또는 '.join(sorted({f'{x[1]:g}' for x in use}))} 이상 ({', '.join(x[2] for x in use)})"
+            quake = [x for x in fs if x[0]['state'] in ('지진', '단기')]
+            fs = [x for x in fs if x not in quake]
+            fs = [(dict(f, state='평상시' if f['state'] == '건기' else '지진' if f['state'] == '우기' else ''), l) for f, l in fs]        # 우기 값은 낮은 기준과 견준다
+            rows += safety_rows(fs, f"비탈면 안전율{f'({g})' if g else ''}", dry, text, wet, '우기')
+            if quake:
+                missed.append(f'비탈면의 지진 시·단기 안전율({_locs([l for _, l in quake])})은 조건이 따로 있어 원문을 직접 확인')
+    # 경사
+    grades = {}
+    for p in pages:
+        for line in p['lines']:
+            f = _flat(line)
+            soils = {'풍화암' if w in ('풍화암', '리핑암') else '토사' if w == '토사' else '쌓기' for w in re.findall(r'풍화암|리핑암|토사|쌓기|성토', f)}
+            found = re.findall(rf'1:({_N})(?!\d|:)', f)
+            found = [x for x in found if float(x) <= 3]            # 그보다 완만한 것은 층따기·배수 물매 같은 다른 경사
+            if len(soils) == 1 and found and re.search(r'경사|비탈|깎기|절토|쌓기|성토|기울기|구배', f) and not re.search(r'이상|이하|표준|기준|옹벽|배합|모르[타터]|시멘트|준설|축척', f):
+                grades.setdefault(soils.pop(), []).append((min(map(float, found)), _loc(p)))
+    pats = {'풍화암': (rf'표 4\.1-3.*?풍화암 \| - \| 1:({_N})', '깎기 풍화암'), '토사': (rf'표 4\.1-3.*?밀실한 것 \| 5 이하 \| 1:({_N})', '깎기 토사(가장 급한 값)'), '쌓기': (rf'표 4\.1-1.*?0～5 \| 1:({_N})', '쌓기(가장 급한 값)')}
+    for soil, vs in grades.items():
+        q = _quote('KDS117005', pats[soil][0])
+        if not q:
+            missed.append('비탈면 경사')
+            continue
+        need, steep = float(q[1][1]), min(v for v, _ in vs)
+        rows.append((f'비탈면 경사({pats[soil][1].split("(")[0]})', f'가장 급한 값 1:{steep:g} — {_locs([l for v, l in vs if v == steep])}', f"표준경사 1:{need:g} ({_cite('KDS117005', q[0])}, {pats[soil][1]})", SEE if steep < need else OK,
+                     '표준경사보다 급합니다. 안정해석으로 정한 경사이면 써도 됩니다. 안정해석 결과가 있는지 확인하십시오.' if steep < need else '표준경사는 흙의 종류와 높이에 따라 더 완만해질 수 있습니다.'))
+    return rows, missed
+
+
+def anchor_rows(pages):
+    """앵커·네일·록볼트의 인발·인장·전단 안전율."""
+    rows, missed, got = [], [], {}
+    for p in pages:
+        flat = _flat(' '.join(p['lines']))
+        kinds = {n for n, pat in (('네일', '네일'), ('록볼트', '록볼트|락볼트|rockbolt'), ('앵커', '앵커|앙카|anchor')) if re.search(pat, flat, re.I)}
+        for f in _facts(p):
+            if len(kinds) == 1 and f['kind'] in ('인발', '인장', '전단'):
+                k = next(iter(kinds))
+                use = '' if k != '앵커' else '가설' if re.search('가설앵커|임시앵커|제거식', flat) and '영구앵커' not in flat else '영구' if '영구앵커' in flat and '가설앵커' not in flat else '?'
+                got.setdefault((k, '인발' if f['kind'] == '인발' else '인장·전단', use), []).append((f, _loc(p)))
+    pats = {('네일', '인발'): ('KDS117015', rf'네일의 극한인발력 \| 평상 ?시 \| ({_N}) \| 지진 ?시 \| ({_N})'), ('네일', '인장·전단'): ('KDS117015', rf'네일의 인장 및 전단 \| 평상 ?시 \| ({_N}) \| 지진 ?시 \| ({_N})'),
+            ('록볼트', '인장·전단'): ('KDS117015', rf'보강재의 인장강도 \| 평상 ?시 \| ({_N}) \| 지진 ?시 \| ({_N})'),
+            ('앵커', '인발'): ('KDS116000', rf'가설앵커 \| 2년 미만 \| ({_N}) \| 영구앵커 \| 평상시 \| 2년 이상 \| ({_N}) \| 지진시 \| 2년 이상 \| ({_N})')}
+    for (k, kind, use), fs in got.items():
+        if (k, kind) not in pats:
+            missed.append(f'{k} {kind} 안전율(기준 표에 같은 항목이 없음)')
+            continue
+        code, pat = pats[(k, kind)]
+        q = _quote(code, pat)
+        if not q:
+            missed.append(f'{k} {kind} 안전율')
+        elif k == '앵커':
+            temp, perm, quake = (float(q[1][i]) for i in (1, 2, 3))
+            std = f'영구 {perm:g} 이상(지진 시 {quake:g}~), 가설 {temp:g} 이상 ({_cite(code, q[0])})'
+            rows += safety_rows(fs, f"{'가설 ' if use == '가설' else '영구 ' if use == '영구' else ''}앵커 인발 안전율", temp if use == '가설' else perm, std, None if use == '가설' else quake if use == '영구' else temp, '' if use == '영구' else '가설앵커')
+        else:
+            rows += safety_rows(fs, f'{k} {kind} 안전율', float(q[1][1]), f'평상시 {float(q[1][1]):g} 이상, 지진 시 {float(q[1][2]):g} 이상 ({_cite(code, q[0])})', float(q[1][2]))
+    return rows, missed
+
+
+def covers(pages):
+    """-> [(mm, 수중에서 치는지, 줄, 위치)] 피복두께로 적힌 값. 허용오차·간격재 줄은 뺀다."""
+    out = []
+    for p in pages:
+        near = 0                                                  # '피복두께 (mm)' 머리글 아래 몇 줄
+        for line in p['lines']:
+            f = _flat(line)
+            if re.search(r'오차|간격재|스페이서|규정하는|아스팔트|토피', f):
+                near = 0
+                continue
+            m = re.search(rf'피복(?:두께)?[^\d]{{0,20}}?({_N})(mm|㎜|cm|㎝)', f, re.I) if '피복' in f and '피복석' not in f else None
+            v = None
+            if m:
+                v = float(m[1]) * (10 if m[2].lower() in ('cm', '㎝') else 1)
+            elif re.search(r'피복두께\((?:mm|㎜)\)', f, re.I):
+                near = 5
+                continue
+            elif near:
+                near -= 1
+                m = re.search(r'(?:콘크리트|치기|부재|벽|슬래브|기초|기둥|보)\D{0,12}(\d{2,3})(?:\D|$)', f)
+                v = float(m[1]) if m else None
+            if v and 10 <= v <= 200:
+                out.append((v, bool(re.search('수중', f)), f, _loc(p)))
+    return out
+
+
+def cover_rows(pages, port):
+    got = covers(pages)
+    if not got:
+        return [], []
+    rows = []
+    if port:
+        q = _quote('KDS641020', rf'ES1, ES2 \| ({_N})mm.*?ES3 \| ({_N})mm.*?ES4 \| ({_N})mm')
+        q2 = _quote('KDS641020', rf'프리캐스트 콘크리트 그 외 부재 \| ({_N})mm')
+        if not q or not q2:
+            return [], ['피복두께']
+        lo, mid, hi, pre = float(q[1][1]), float(q[1][2]), float(q[1][3]), float(q2[1][1])
+        std = f"현장치기: 바닷바람 {lo:g}, 늘 잠김 {mid:g}, 물이 드나드는 곳 {hi:g}mm 이상, 공장제작 {pre:g}mm 이상 ({_cite('KDS641020', q[0])} 해설 표)"
+    else:
+        q = _quote('KDS142050', rf'D19 이상의 철근 ({_N})mm')
+        q2, q3 = _quote('KDS142050', rf'D16 이하의 철근, 지름 16mm 이하의 철선 ({_N})mm'), _quote('KDS142050', rf'영구히 흙에 묻혀 있는 콘크리트 ({_N})mm')
+        if not (q and q2 and q3):
+            return [], ['피복두께']
+        lo, mid, hi, pre = float(q2[1][1]), float(q[1][1]), float(q3[1][1]), None
+        std = f"흙에 접하거나 옥외: D16 이하 {lo:g}, D19 이상 {mid:g}mm 이상, 흙에 묻힘 {hi:g}mm 이상 ({_cite('KDS142050', q[0])})"
+    by = {}
+    for v, _, f, l in got:
+        by.setdefault((v, bool(pre and re.search('프리캐스트|공장제작|PC', f))), []).append(l)
+    for (v, factory), ls in sorted(by.items()):
+        floor, top = (pre, pre) if factory else (lo, hi)
+        r = SEE if v < floor else OK if v >= top else INFO
+        rows.append((f"철근 피복두께{'(공장제작)' if factory else ''}", f'{v:g}mm — {_locs(ls)}', std, r,
+                     '' if r == OK else '표의 가장 작은 값보다도 작습니다. 건물 안쪽 부재처럼 더 작은 값이 허용되는 경우인지 확인하십시오.' if r == SEE and not port else
+                     '표의 가장 작은 값보다도 작습니다. 바닷물이나 바닷바람을 받는 부재인지 확인하십시오.' if r == SEE else '놓이는 환경과 철근 지름에 따라 맞을 수도, 모자랄 수도 있습니다. 부재의 위치를 확인하십시오.'))
+    return rows, []
+
+
+_Q = r'(\d*\.\d+)(?:㎥|m3|m³)?(?:/(?:sec|s|m|㎧)(?:[/·ㆍ․.]?(?:sec|s|m))?)?'
+
+
+def overtopping_rows(pages):
+    """월파량: 검토에 쓴 허용값이 기준 표에 있는 값인지, '이내·만족'이라고 적은 값이 같은 쪽의 허용값보다 큰지."""
+    allow, wrong = {}, []
+    for p in pages:
+        here, judged = set(), []
+        for line in p['lines']:
+            f = _flat(line)
+            for m in re.finditer(rf'허용월파량(?:설계)?(?:기준)?(?:은|:)?\(?{_Q}', f):
+                here.add(float(m[1]))
+            m = re.search(rf'허용월파량[^\d]*(?:\([^)]*\))?[^\d.]*(?:KDS[\d]+\))?[^\d]*{_Q}(?:\(?(?:m3|㎥|m³)|$)', f)
+            if m and '이내)' not in f and '초과)' not in f:
+                here.add(float(m[1]))
+            for m in re.finditer(r'(?<![\d.])(\d*\.\d+)\s*\(\s*(?:허용\s*월파량)?\s*(이내|만족|초과)\s*\)', line):
+                judged.append((float(m[1]), m[2]))
+            m = re.search(rf'허용월파(만족|초과)\((\d*\.\d+)\)[<>＜＞](\d*\.\d+)', f)
+            if m:
+                here.add(float(m[2]))
+                judged.append((float(m[3]), m[1]))
+        here = {v for v in here if 0 < v <= 0.2}
+        for v in here:
+            allow.setdefault(v, []).append(_loc(p))
+        if len(here) == 1:
+            a = next(iter(here))
+            wrong += [(v, w, a, _loc(p)) for v, w in judged if (v > a if w != '초과' else v <= a)]
+    if not allow:
+        return [], []
+    q1 = _quote('KDS641010', r'배후지의 중요도를 고려한 허용월파량')
+    vals = None
+    try:
+        text = ' '.join(t + ' ' + b for t, b in kcsc_live._document('KDS641010')['clauses'])
+        vals = re.search(rf'배후지의 중요도를 고려한 허용월파량.{{0,260}}?({_N}) 정도.{{0,120}}?({_N}) 정도.{{0,60}}?기타 지역 \| ({_N})[〜~～∼]({_N})', text)
+    except Exception as e:
+        print(f'[standard_check] 월파량 표: {type(e).__name__}')
+    rows = []
+    if vals and q1:
+        a, b, c, d = map(float, vals.groups())
+        std = f"민가·공공시설 밀집 {a:g} 정도, 그 밖의 중요한 지역 {b:g} 정도, 기타 {c:g}~{d:g}㎥/m·s ({_cite('KDS641010', q1[0])} 참고 표)"
+        for v, ls in sorted(allow.items()):
+            known = v in (a, b) or c <= v <= d
+            rows.append(('검토에 쓴 허용월파량', f'{v:g} — {_locs(ls)}', std, INFO if known else SEE, '표에 있는 값입니다. 뒤쪽 땅의 쓰임새에 맞는 값을 골랐는지 확인하십시오.' if known else '표에 없는 값입니다. 근거를 확인하십시오.'))
+    for v, w, a, l in wrong:
+        rows.append(('월파량 판정', f"{v:g} 을(를) '{w}'(으)로 적음 — {_locs([l])}", f'같은 쪽에 적힌 허용값 {a:g}', SEE, f"{v:g} 은(는) {a:g} 보다 {'큽니다' if v > a else '크지 않습니다'}. 판정이나 숫자 가운데 하나가 틀렸는지 확인하십시오."))
+    return rows, [] if vals and q1 else ['허용월파량']
 
 
 def port_rows(pages, other_text=''):
@@ -175,15 +531,26 @@ def port_rows(pages, other_text=''):
                     rows.append(('활동 계산에 쓴 마찰계수', f'{v:g} — {_locs(ls)}', std, SEE, '접촉하는 재료가 무엇인지 확인하십시오.'))
         else:
             missed.append('마찰계수')
-    # 2) 방파제 활동·전도 안전율
+    # 2) 방파제 활동·전도 안전율(옹벽 계산은 wall_rows 에서 본다)
     if '방파제' in flat:
+        ctx = wall_context(pages)
         for kind, pat in (('활동', rf'활동에 대한 안전율은 설계파압 작용시를 기준으로 ({_N}) 이상'), ('전도', rf'전도에 대한 안전율은 파압에 대하여 ({_N}) 이상')):
-            if any(k == kind for p in pages for _, _, k, _ in _columns(p)):
+            facts = [(f, _loc(p)) for p, c in zip(pages, ctx) if not c for f in _facts(p) if f['kind'] == kind]
+            if facts:
                 q = _quote('KDS644520', pat)
+                quake = _quote('KDS644520', rf'전도에 대한 안전율은 파압에 대하여 {_N} 이상, 지진에 대하여 ({_N}) 이상') if kind == '전도' else None
                 if q:
-                    rows += safety_rows(pages, kind, float(q[1][1]), f"파압 작용 시 {float(q[1][1]):g} 이상 ({_cite('KDS644520', q[0])}, 방파제 직립부)")
+                    need = float(q[1][1])
+                    rows += safety_rows(facts, f'{kind} 안전율', need, f"파압 작용 시 {need:g} 이상{f', 지진 시 {float(quake[1][1]):g} 이상' if quake else ''} ({_cite('KDS644520', q[0])}, 방파제 직립부)", float(quake[1][1]) if quake else None)
                 else:
                     missed.append(f'{kind} 안전율')
+        facts = [(f, _loc(p)) for p, c in zip(pages, ctx) if not c and re.search('방파제|이안제|호안|제체|원호활동', _flat(' '.join(p['lines']))) for f in _facts(p) if f['kind'] == '사면' and f['state'] != '지진']
+        if facts:
+            q = _quote('KDS644520', rf'설계파압 작용 시 원호활동 ({_N})')
+            if q:
+                rows += safety_rows(facts, '원호활동 안전율', float(q[1][1]), f"파압 작용 시 {float(q[1][1]):g} 이상 ({_cite('KDS644520', q[0])}, 방파제)")
+            else:
+                missed.append('원호활동 안전율')
     # 3) 안정계산에 쓴 조위
     levels = []
     for p in pages:
@@ -216,44 +583,6 @@ def port_rows(pages, other_text=''):
         else:
             missed.append('소파블록 콘크리트 강도')
     return rows, missed
-
-
-def safety_rows(pages, kind, need, std):
-    """계산한 안전율 가운데 기준보다 작은 것. 서류가 더 낮은 허용값(지진 시 등)을 함께 적은 칸은 따로 센다."""
-    mine = [(f, allow, _loc(p)) for p in pages for _, f, k, allow in _columns(p) if k == kind]
-    if not mine:
-        return []
-    low = min(f for f, _, _ in mine)
-    bad = [m for m in mine if m[0] < need]
-    eased = [m for m in bad if m[1] is not None and m[1] <= m[0]]
-    note = ''
-    if bad:
-        note = f'기준보다 작은 곳: {_locs([l for _, _, l in bad])}. 지진 시이거나 다른 구조물이면 기준값이 다를 수 있습니다.'
-        if len(eased) == len(bad):
-            note += ' 서류에는 더 낮은 허용값이 적혀 있습니다. 그 허용값이 맞는 경우인지 확인하십시오.'
-    return [(f'{kind} 안전율', f'{len(mine)}곳 가운데 가장 작은 값 {low:g} — {_locs([l for f, _, l in mine if f == low])}', std, SEE if bad else OK, note)]
-
-
-WALLS = [('콘크리트옹벽', r'(?:콘크리트|역\s*T\s*형|L\s*형|중력식|반중력식)\s*옹벽', 'KDS118005', rf'활동\(sliding\) \| ({_N}).{{0,40}}?전도\(overturning\) \| ({_N})'),
-         ('돌망태옹벽', r'(?:돌망태|개비온)\s*옹벽', 'KDS118015', rf'활 ?동 \| ({_N}).{{0,30}}?전 ?도 \| ({_N})')]
-
-
-def wall_rows(pages):
-    """옹벽 종류가 하나로 분명할 때만 평상시 활동·전도 안전율을 견준다."""
-    text = ' '.join(x for p in pages for x in p['lines'])
-    kinds = [w for w in WALLS if re.search(w[1], text, re.I)]
-    if len(kinds) != 1 or re.search(r'보강토\s*옹벽|(?:돌|블록)\s*쌓기\s*옹벽', text):
-        return [], []
-    name, _, code, pat = kinds[0]
-    if not any(k for p in pages for _, _, k, _ in _columns(p)):
-        return [], []
-    q = _quote(code, pat)
-    if not q:
-        return [], [f'{name} 안전율']
-    rows = []
-    for kind, need in (('활동', float(q[1][1])), ('전도', float(q[1][2]))):
-        rows += safety_rows(pages, kind, need, f'평상시 {need:g} 이상 ({_cite(code, q[0])}, {name})')
-    return rows, []
 
 
 # ------------------------------------------------------------------ 옛 기준·옛 이름
@@ -290,28 +619,41 @@ def _cell(s):
     return re.sub(r'\s+', ' ', str(s)).replace('|', '/')
 
 
-def analyze(docs, names=None, project_name='', other_text='', progress=None):
+def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None):
     """docs: [{'path','name'}] 보고서·계산서·시방서. names: 국가건설기준 목록(없으면 번호 확인을 건너뛴다). -> 마크다운(볼 것이 없으면 '')"""
-    end, pages, notes = time.time() + MAX_SECONDS, [], []
+    end, pages, notes, pictures = time.time() + MAX_SECONDS, [], [], []
     for i, d in enumerate(docs, 1):
         if progress:
             progress(f"기준값과 설계값을 맞춰 보는 중입니다 ({i}/{len(docs)}) - {d['name']}")
         try:
-            got, whole = read(d['path'], d['name'], end)
+            got, whole, pics = read(d['path'], d['name'], end)
             pages += got
+            pictures += pics
             if not whole:
                 notes.append(f"{d['name']}: 시간이 모자라 {len(got)}쪽까지만 보았습니다")
         except Exception as e:
             print(f'[standard_check] {type(e).__name__}')
             notes.append(f"{d['name']}: 읽지 못했습니다")
+    if pictures:
+        done, lost, why = image_tables.read(pictures[:image_tables.MAX_IMAGES], time.time() + IMAGE_SECONDS, ask_image,
+                                            (lambda n, t: progress(f'그림으로 된 표를 AI가 옮겨 적는 중입니다 ({n}/{t})')) if progress else None)
+        pages += [_page(n, l, _grid_rows([x if isinstance(x, str) else [(i, 1, c) for i, c in enumerate(x)] for x in items]), 45) for n, l, items in done]
+        lost += max(0, len(pictures) - image_tables.MAX_IMAGES)
+        if done:
+            notes.append(f'위치에 "(그림)"이라고 적힌 값 {len(done)}곳은 AI가 그림에서 옮겨 적었습니다. 두 번 읽어 같은 숫자만 썼지만 원본과 맞춰 보십시오')
+        if lost:
+            notes.append(f'그림으로 된 {lost}곳은 읽지 못했습니다' + (f'({why})' if why else '(한 번에 읽는 수나 시간을 넘었습니다)'))
     if not any(p['lines'] for p in pages):
-        return ''
+        return '\n'.join(f'- ⚠️ {n}.' for n in notes)
     text = ' '.join(x for p in pages for x in p['lines'])
     port = bool(port_standards.index()) and kcsc_live.is_port(text, project_name)
-    rows, missed = port_rows(pages, other_text) if port else wall_rows(pages)
+    rows, missed = port_rows(pages, other_text) if port else ([], [])
+    for r, m in (overtopping_rows(pages) if port else ([], []), cover_rows(pages, port), wall_rows(pages, port), slope_rows(pages), anchor_rows(pages)):
+        rows += r
+        missed += m
     old = old_items(pages, names)
     if missed:
-        notes.append('기준 원문에서 값을 읽지 못해 대조하지 않은 항목: ' + ', '.join(missed))
+        notes.append('대조하지 못한 항목: ' + ', '.join(dict.fromkeys(missed)))
     if not names:
         notes.append('국가건설기준 목록을 받지 못해 기준 번호와 판은 확인하지 않았습니다')
     L = []
