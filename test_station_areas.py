@@ -262,7 +262,8 @@ class ShapeTests(Base):
             ss.MAX_SECONDS = old
         self.assertIsNone(t['shapes'])
         self.assertEqual(t['paired']['diff'], [])
-        self.assertIn('그림의 면적은 재지 못했습니다', md)
+        self.assertIn('시간 안에 그림의 면적을 재지 못했습니다', md)
+        self.assertNotIn('선이 닫혀 있지 않거나', md)
 
 
 class LayerTests(unittest.TestCase):

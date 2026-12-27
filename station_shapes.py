@@ -15,7 +15,8 @@ SAMPLE = 14                       # 층을 고를 때 볼 측점 수
 KEEP_FACES = 24
 MIN_PAIRS = 5                     # 단면이 몇 개뿐이면 우연히 맞는 층을 가려낼 수 없다
 TOL = 0.035                       # ㎡. 표는 소수 둘째 자리, 선 끝 틈을 메우며 생기는 차이까지
-MAX_SECONDS = 20.0                # 도면 하나를 재는 데 쓸 시간. 넘으면 재지 않은 것으로 둔다(표 대조는 그대로 한다)
+STRONG = 12                       # 이만큼 꾸준히 맞으면(예: 공종 하나가 표본 12곳에서 모두) 다른 시작점을 더 찾지 않는다
+MAX_SECONDS = 60.0                # 도면 하나를 재는 데 쓸 시간. 넘으면 재지 않은 것으로 둔다(표 대조는 그대로 한다)
 
 _ONE = threading.Lock()          # 여러 사람이 동시에 올려도 한 번에 도면 하나만 잰다(서버 메모리 512MB)
 
@@ -215,9 +216,21 @@ def _measure(segs, layers, titles, rows, scale=None):
     def score(sign, unit, use, some):
         return _score(run(sign, unit, use, [i for i, _ in some]), [(i, r['values']) for i, r in some])
     few = sample[:: max(1, len(sample) // 6)][:6]
-    starts = []
+    best = (0, 1, 1.0, set())
+
+    def climb(sign, unit, use, cand):
+        nonlocal best
+        sc = score(sign, unit, use, few)
+        while True:
+            sc2, _n, n = max((score(sign, unit, use ^ {n}, few), n in use, n) for n in cand)
+            if sc2 <= sc + 1e-9:
+                break
+            use, sc = use ^ {n}, sc2
+        full = score(sign, unit, use, sample)                             # 고를 때 쓰지 않은 측점까지 넣어 다시 견준다
+        if full > best[0]:
+            best = (full, sign, unit, use)
     for sign in (1, -1):
-        if starts and max(t[0] for t in starts) >= 8:                     # 제목이 단면 아래에 있는 도면으로 이미 꾸준히 맞음
+        if best[0] >= STRONG:                     # 제목이 단면 아래에 있는 도면으로 이미 꾸준히 맞음
             break
         own[sign] = assign(sign)                                         # 1: 제목이 단면 아래, -1: 위
         seen = {}
@@ -241,25 +254,13 @@ def _measure(segs, layers, titles, rows, scale=None):
         for unit in {1.0, 1000.0} | ({1000.0 / scale} if scale else set()):
             if not 3 <= statistics.median(wide) / unit <= 1000:           # 단면 폭이 3m~1km 가 되는 축척만
                 continue
-            for use in [{n} for n in cand] + [set(c) for c in itertools.combinations(cand, 2)] + [set(cand), body, plain]:
-                if not use:
-                    continue
-                starts.append((score(sign, unit, use, few), sign, unit, sorted(use), cand))
-    if not starts:
-        return None
-    starts.sort(key=lambda t: (-t[0], len(t[3]), t[3]))
-    best = None
-    whole = [t for t in starts if len(t[3]) > 2]                          # 세 층 이상이 있어야 면이 닫히는 도면도 있어, 여러 층에서 하나씩 빼 보는 출발점도 늘 넣는다
-    for _s, sign, unit, use, cand in starts[:3] + whole[:3]:
-        use = set(use)
-        sc = score(sign, unit, use, sample)
-        while True:
-            sc2, _n, n = max((score(sign, unit, use ^ {n}, sample), n in use, n) for n in cand)
-            if sc2 <= sc + 1e-9:
-                break
-            use, sc = use ^ {n}, sc2
-        if best is None or sc > best[0]:
-            best = (sc, sign, unit, use)
+            for use in (body, plain, set(cand)):                          # 먼저 비스듬한 선이 있는 층 모두에서 시작해 하나씩 빼고 더한다
+                if use:
+                    climb(sign, unit, use, cand)
+            if best[0] < STRONG:                                         # 그래도 꾸준히 맞지 않으면 한두 층씩 모두 시도한다
+                firsts = [(score(sign, unit, set(c), few), c) for k in (1, 2) for c in itertools.combinations(cand, k)]
+                for _s, c in sorted(firsts, key=lambda t: (-t[0], len(t[1]), t[1]))[:3]:
+                    climb(sign, unit, set(c), cand)
     if best[0] < 3:
         return {'layers': [], 'score': best[0]}
     faces = run(best[1], best[2], best[3], [i for i, _ in pairs])

@@ -342,7 +342,7 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
         except Exception as e:
             notes.append(f'평면도의 기호 개수를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
         try:
-            result['stations'] = station_areas.compare([{'file': p['file'], 'rows': p['specs'].get('stations') or []} for p in spec_pages], quantity_inputs)
+            result['stations'] = station_areas.compare([{'file': p['file'], 'rows': p['specs'].get('stations') or [], 'slow': p['specs'].get('shapes_slow')} for p in spec_pages], quantity_inputs)
         except Exception as e:
             notes.append(f'횡단면도의 측점별 면적표를 대조하는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     result['markdown'] = '\n\n'.join(x for x in (to_markdown(result), drawing_specs.markdown(result.get('specs')), drawing_units.markdown(result.get('units')), drawing_counts.markdown(result.get('counts')), station_areas.markdown(result.get('stations'))) if x)
