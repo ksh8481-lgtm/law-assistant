@@ -354,6 +354,8 @@ def analyze(docs, excels=(), progress=None):
     if sum(len(s['text']) for s in secs if s['file'] in main) < MIN_CHARS:
         if blank or notes:
             res['markdown'] = '- ⚠️ 설계보고서 칸의 파일에서 읽을 수 있는 글을 찾지 못해 서류끼리 값을 견주지 못했습니다(그림으로만 된 PDF 일 수 있습니다).\n' + '\n'.join(f'- {n}' for n in notes)
+        elif len(docs) > 1:
+            res['markdown'] = f'- 설계보고서 칸의 글이 너무 짧아({MIN_CHARS}자 미만) 서류끼리 값을 견주지 않았습니다.'
         return res
     todo = chunks(secs)
     over = todo[MAX_CHUNKS:]

@@ -214,7 +214,8 @@ def find_tables(rows):
     while i < min(len(rows), HEADER_SEARCH_ROWS + 200):
         rn, cells = rows[i]
         # 머리글이 한 줄에 다 있는 경우 + '품명'과 '수량'이 서로 붙어 있는 두 줄에 나뉘어 있는 경우(병합하지 않은 서식)
-        split = (i < HEADER_SEARCH_ROWS and not _is_header_row(cells) and _is_label_row(cells) and i + 1 < len(rows)
+        # 바로 아래 줄만으로 머리글이 되면 이 줄은 표 제목('수량집계표')이다. 합치면 '번호' 칸이 수량 칸으로 읽힌다
+        split = (i < HEADER_SEARCH_ROWS and not _is_header_row(cells) and _is_label_row(cells) and not _is_title_row(cells) and i + 1 < len(rows)
                  and rows[i + 1][0] == rn + 1 and _is_label_row(rows[i + 1][1])
                  and _is_header_row({(k, c): v for k, row_cells in enumerate((cells, rows[i + 1][1])) for c, v in row_cells.items()}))
         if i < HEADER_SEARCH_ROWS and (_is_header_row(cells) or split):

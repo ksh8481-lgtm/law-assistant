@@ -260,5 +260,18 @@ class FlowTests(FlowBase):
         self.assertFalse([x for x in self.temp_paths if os.path.exists(x)])
 
 
+class ShortTextTests(unittest.TestCase):
+    def test_two_short_documents_are_explained_and_one_is_silent(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            docs = []
+            for n in ('a.txt', 'b.txt'):
+                with open(os.path.join(d, n), 'w', encoding='utf-8') as f:
+                    f.write('가상천 옹벽 총연장은 240m 로 계획하였다.')
+                docs.append({'path': os.path.join(d, n), 'name': n})
+            self.assertIn('너무 짧아', dc.analyze(docs)['markdown'])
+            self.assertEqual(dc.analyze(docs[:1])['markdown'], '')
+
+
 if __name__ == '__main__':
     unittest.main()
