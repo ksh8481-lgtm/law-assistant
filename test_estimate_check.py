@@ -857,6 +857,12 @@ class SideBySideAndSupplyTests(Base):
         got = {(r['name'], r['spec'], r['qty']) for t in ec.load_tables(p)[0] for r in t['rows']}
         self.assertEqual(got, {('터파기', '토사', 11.5), ('되메우기', '다짐', 7.25), ('거푸집', '합판', 3.0)})
 
+    def test_title_above_a_header_that_starts_with_a_number_column(self):
+        p = self.path('q.xlsx')
+        make_xlsx(p, {'적용수량': [['수량집계표'], self.HEAD, [1, '터파기', '토사', 'm3', 71.5, None]],
+                      '두 줄 머리글': [['품명', '규격', '단위', None], [None, None, None, '수량'], ['거푸집', '합판', 'm2', 3.5]]})
+        self.assertEqual([r['qty'] for t in ec.load_tables(p)[0] for r in t['rows']], [71.5, 3.5])
+
     def test_priced_table_with_repeated_name_header_is_not_split(self):
         labels = {1: '공종', 2: '단위', 3: '수량', 4: '단가', 5: '공종', 6: '단위', 7: '수량'}
         self.assertEqual(ec._side_by_side(labels), [labels])

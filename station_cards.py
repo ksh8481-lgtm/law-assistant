@@ -27,7 +27,7 @@ def read(texts):
         if m:
             titles.append((t['x'], t['y'], t.get('h') or 1.0, (int(m.group(1)), float(m.group(2)))))
         elif s in sa._DASH:
-            nums.append((t['x'], t['y'], t.get('w') or 0.0, 0.0))
+            nums.append((t['x'], t['y'], t.get('w') or 0.0, None))              # '-' = 값 없음(0)
         elif sa._VALUE.match(s):
             nums.append((t['x'], t['y'], t.get('w') or 0.0, float(s.replace(',', ''))))
     if not MIN_CARDS <= len(titles) <= MAX_CARDS or len(nums) > MAX_CELLS:
@@ -42,12 +42,17 @@ def read(texts):
         if best:
             raw[best[1]].append((best[2], best[3], v))
     rows = _bands([c[1] for r in raw for c in r], 0.6)
-    cols = _bands([c[0] for r in raw for c in r], 1.0)
+    cols = _bands([c[0] for r in raw for c in r if c[2] is not None], 1.0)      # '-' 는 폭이 좁아 가운데가 어긋나므로 숫자로 칸을 정한 뒤 가장 가까운 칸에 넣는다
+    if not cols:
+        return []
     cards = []
     for (_x, _y, _h, key), r in zip(titles, raw):
         cells = {}
         for dx, dy, v in r:
-            k = (_band(cols, dx), _band(rows, dy))
+            k = (_nearest(cols, dx) if v is None else _band(cols, dx), _band(rows, dy))
+            if k[0] is None:
+                continue
+            v = v or 0.0
             if k in cells and cells[k] != v:
                 cells[k] = None                                       # 한 자리에 다른 값이 둘이면 표의 칸이 아니다
             else:
@@ -83,6 +88,13 @@ def _band(bands, v):
         else:
             hi = mid
     return lo
+
+
+def _nearest(bands, v, limit=2.0):
+    near = sorted((max(a - v, v - b, 0), i) for i, (a, b) in enumerate(bands))[:2]
+    if near[0][0] > limit or (len(near) > 1 and near[1][0] - near[0][0] < 0.3):       # 두 칸의 가운데쯤이면 어느 칸인지 정하지 않는다
+        return None
+    return near[0][1]
 
 
 def _match_table(tb, cards):

@@ -72,6 +72,19 @@ class CardTests(unittest.TestCase):
         r, _ = self.run_(draw() + side, sheet())
         self.assertEqual(r['tables'][0]['diff'], [])
 
+    def test_dash_centred_in_its_cell(self):
+        """'-' 는 숫자보다 폭이 좁아 가운데가 어긋난다. 그래도 같은 칸의 0 으로 읽어야 한다."""
+        for shift in (-0.6, 0.0, 1.4):
+            t = [dict(a, w=0.3, x=a['x'] + shift) if a['text'] == '-' else a for a in draw()]
+            v = [list(x) for x in VALS]
+            v[3][1] = 0
+            r, _ = self.run_(t, sheet(v))
+            self.assertEqual((len(r['tables'][0]['cols']), r['tables'][0]['cells'], len(r['tables'][0]['diff'])), (2, 12, 1), shift)
+
+    def test_dash_between_two_columns_is_not_assigned(self):
+        self.assertIsNone(sc._nearest([[0, 0], [3, 3]], 1.5))
+        self.assertEqual([sc._nearest([[0, 0], [3, 3]], v) for v in (0.5, 2.5, 9)], [0, 1, None])
+
     def test_too_few_cards(self):
         self.assertEqual(sc.read(draw()[:12]), [])
         self.assertEqual(sc.read([]), [])
