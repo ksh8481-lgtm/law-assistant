@@ -876,6 +876,8 @@ def _read_pages(path, fallback_title):
         try:
             scale = re.search(r'1\s*:\s*(\d+)', _title_and_scale(texts, '')[1] or '')
             station_shapes.measure(segs, layers, titles, _SPECS[path]['stations'], float(scale.group(1)) if scale else None)
+        except station_shapes.TooSlow:
+            _SPECS[path]['shapes_slow'] = True
         except Exception:                                            # 그림의 면적을 못 재도 표 대조는 계속한다
             pass
         if getattr(_LOCAL, 'deadline', None):

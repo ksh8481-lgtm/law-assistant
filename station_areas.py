@@ -324,7 +324,9 @@ def compare(drawings, quantity_inputs):
         if ok:
             used |= {i for _, i in pairs}
             hit = {id(r) for r, _ in pairs}
-            e['paired'] = {'files': sorted({drawn[i]['file'] for _, i in pairs}), 'rows': len(pairs), 'cells': len(pos),
+            files = sorted({drawn[i]['file'] for _, i in pairs})
+            e['slow'] = any(d.get('slow') for d in drawings if d['file'] in files)
+            e['paired'] = {'files': files, 'rows': len(pairs), 'cells': len(pos),
                            'diff': [{'row': r['row'], 'key': r['key'], 'col': k, 'sheet': r['a'][k], 'drawing': drawn[i]['values'][k]} for r, i, k in diff],
                            'missing': [_name(r['key']) for r in tb['rows'] if id(r) not in hit and any(r['a'])]}
             try:
@@ -371,6 +373,8 @@ def markdown(res):
                 un = f', 면이 닫혀 있지 않아 재지 못함 {len(z["unread"])}곳({", ".join(_name(u["key"]) for u in z["unread"][:4])}{" 등" if len(z["unread"]) > 4 else ""})' if z['unread'] else ''
                 L.append(f'  - 📐 도면에 그려진 그림의 면적을 직접 잼: {z["cells"]}곳 중 {z["same"]}곳이 산출서와 같음' + (f', **다름 {len(z["diff"])}곳(확인 필요)**' if z['diff'] else '') + un + f'. 잰 공종: {"; ".join(group(t, g) for g in sorted(z["groups"]))}')
                 shp += [f'| {at} {d["row"]}행 | {_name(d["key"])} | {group(t, d["cols"])} | {d["value"]:,.2f} | **{d["measured"]:,.2f}** | {d["volume"]:+,.1f} |' for d in z['diff']]
+            elif t.get('slow'):
+                L.append('  - ⚠️ 도면이 복잡해 정해 둔 시간 안에 그림의 면적을 재지 못했습니다(도면이 틀렸다는 뜻이 아닙니다). 표의 숫자만 비교했습니다. 횡단면도를 나눠 저장해 올리면 잴 수 있습니다.')
             else:
                 L.append('  - 도면에 그려진 그림의 면적은 재지 못했습니다(선이 닫혀 있지 않거나 표와 맞는 도형을 찾지 못함). 표의 숫자만 비교했습니다.')
         else:
