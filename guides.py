@@ -59,6 +59,16 @@ LAW_TOPICS = [
     (('안전난간', '추락방지', '안전방망'), '추락재해방지표준안전작업지침'),
     (('엔지니어링사업대가', '설계용역비', '공사비요율'), '엔지니어링사업대가의 기준'),
 ]
+# 지침의 근거가 되는 법령. 지침이 나온 뒤 바뀐 조문을 찾는 데 쓴다(법·시행령·시행규칙을 함께 본다)
+BASE_LAWS = {
+    'design_docs': ['건설기술 진흥법'], 'road_rule': ['도로의 구조ㆍ시설 기준에 관한 규칙', '도로법'], 'roundabout': ['도로의 구조ㆍ시설 기준에 관한 규칙', '도로법'],
+    'road_work': ['도로법'], 'road_drain': ['도로법', '도로의 구조ㆍ시설 기준에 관한 규칙'], 'flood': ['하천법'], 'stream_plan': ['소하천정비법'],
+    'small_facility': ['소규모 공공시설 안전관리 등에 관한 법률'], 'dam_eap': ['저수지ㆍ댐의 안전관리 및 재해예방에 관한 법률', '농어촌정비법', '하천법'],
+    'sewer_plan': ['하수도법'], 'sewer_ops': ['하수도법'], 'water_plan': ['수도법'], 'safety_': ['시설물의 안전 및 유지관리에 관한 특별법'],
+}
+RENAMED = {'수도정비기본계획': '수도정비계획'}     # 법에서 이름이 바뀐 말(지침에는 옛 이름)
+WRITTEN = {'small_facility': (2020, 6)}   # 게시한 달보다 먼저 만든 문서
+CHANGED_MAX, CHANGED_CHARS = 4, 900       # 지침 하나에 붙이는 바뀐 조문 수, 조문 하나의 글자 수
 COMMON = ('암거', '배수관', '측구', '집수정', '굴착', '터파기', '성과품')     # 어느 공사에나 나오는 말
 _STOP = set('공사 시설 기준 사업 계획 설치 관리 경우 다음 사항 관한 따른 대한 의한 있는 하는 한다 또는 이상 이하 및의 위하여 따라 대하여 수량 단위 규격 합계 금액 비고 단가 재료비 노무비 경비 소계'.split())
 _TAIL = re.compile(r'(?:으로써|으로서|에서는|으로|에서|에게|까지|부터|이나|하는|하여|되는|인지|은|는|이|가|을|를|의|에|와|과|로|도|만)$')
@@ -187,6 +197,58 @@ def pick(parts, words, terms, limit=DOC_CHARS):
     return [parts[i] for i in sorted(keep)]
 
 
+def _written(key, edition):
+    """지침이 나온 (해, 달). 달을 모르면 그해 1월로 보아 바뀐 조문을 놓치지 않게 한다."""
+    m = re.match(r'(20\d\d)년(?: (\d{1,2})월)?', edition)
+    return WRITTEN.get(key) or (m and (int(m.group(1)), int(m.group(2) or 1)))
+
+
+def _articles(text):
+    """법령 파일 -> [(조 제목, 글)]. 별표는 뺀다."""
+    body = text.split('\n## 별표')[0]
+    return [(m.group(1), m.group(0).strip()) for m in re.finditer(r'(?ms)^(제\d+조(?:의\d+)?\([^)\n]{1,80}\)).*?(?=^제\d+조(?:의\d+)?\(|\Z)', body)]
+
+
+def _new_parts(article, since):
+    """조문에서 since(해, 달) 무렵이나 그 뒤에 바뀐 항만 -> (글, 가장 늦은 날짜) 또는 None"""
+    keep, last = [], None
+    for i, part in enumerate(re.split(r'\n(?=\s*[①-⑳])', article)):
+        days = [tuple(int(x) for x in d) for mark in re.findall(r'[<\[](?:[가-힣]*(?:개정|신설))[^>\]]*[>\]]', part) for d in re.findall(r'(20\d\d)\.\s?(\d{1,2})\.\s?(\d{1,2})', mark)]
+        new = [d for d in days if d[:2] >= since]
+        if new:
+            last = max([last] + new) if last else max(new)
+        if new or i == 0:
+            keep.append(part.strip() if new or len(part) < 200 else part.strip().split('\n')[0][:200])
+    return ('\n'.join(keep), last) if last else None
+
+
+def changed_articles(key, edition, words, terms):
+    """지침이 나온 뒤 바뀐 근거 법령의 조문 가운데 질문과 관계있는 것 -> [{'law','article','day','text'}]"""
+    since = _written(key, edition)
+    names = BASE_LAWS.get('safety_' if key.startswith('safety_') else key, [])
+    if not since:
+        return []
+    words = list(words) + [RENAMED[w] for w in words if w in RENAMED]
+    asked = [w for w, _ in terms.most_common(40) if len(w) >= 3]
+    found = []
+    for base in names:
+        for name in [base] if base.endswith('규칙') else [base, base + ' 시행령', base + ' 시행규칙']:
+            try:
+                with open(_law_path(name), encoding='utf-8') as f:
+                    text = f.read()
+            except OSError:
+                continue
+            for title, article in _articles(text):
+                got = _new_parts(article, since)
+                if not got:
+                    continue
+                head, flat = _flat(title), _flat(got[0])
+                topic = sum((3 if _count(w, head) else 1) for w in words if _count(w, head + flat))
+                if topic:                                      # 지침의 주제 낱말이 있는 조문만
+                    found.append((-topic - sum(w in head + flat for w in asked) / 10, len(found), {'law': name, 'article': title, 'day': '%d-%02d-%02d' % got[1], 'text': got[0][:CHANGED_CHARS] + ('…(뒤 줄임)' if len(got[0]) > CHANGED_CHARS else '')}))
+    return [x for _, _, x in sorted(found, key=lambda f: f[:2])[:CHANGED_MAX]]
+
+
 def build(text, title='', laws=True):
     """-> {'context': AI 에 줄 글(없으면 ''), 'used': [{'name','edition','issuer','url','where','ocr'}]}"""
     terms, blocks, used = _terms(title * 5 + ' ' + (text or '')), [], []
@@ -195,11 +257,17 @@ def build(text, title='', laws=True):
         got = pick(doc['parts'], words, terms) if doc else []
         if not got:
             continue
-        blocks.append(f"[{doc['name']} ({doc['issuer']}, {doc['edition']})]\n" + '\n'.join(f'- <{w or "발췌"}> {x}' for w, x in got))
-        used.append({**{k: doc.get(k) for k in ('name', 'edition', 'issuer', 'url', 'ocr')}, 'where': list(dict.fromkeys(w for w, _ in got if w))})
+        block = f"[{doc['name']} ({doc['issuer']}, {doc['edition']})]\n" + '\n'.join(f'- <{w or "발췌"}> {x}' for w, x in got)
+        changed = [] if key.startswith('law:') else changed_articles(key, doc['edition'], words, terms)
+        if changed:
+            block += '\n\n🚨 [위 지침이 나온 뒤 바뀐 현행 법령 원문. 위 지침과 다르면 이것이 맞습니다]\n' + '\n'.join(f"- <{c['law']} (이 조문 개정 {c['day']})> {c['text']}" for c in changed)
+        blocks.append(block)
+        used.append({**{k: doc.get(k) for k in ('name', 'edition', 'issuer', 'url', 'ocr')}, 'where': list(dict.fromkeys(w for w, _ in got if w)), 'changed': [{k: c[k] for k in ('law', 'article', 'day')} for c in changed]})
     if not blocks:
         return {'context': '', 'used': []}
-    rule = ('위 글은 지침의 일부만 뽑은 것입니다. 인용할 때는 지침 이름과 < > 안의 위치(조문 또는 PDF 쪽)를 적으십시오. 발췌에 없는 내용이나 수치는 기억으로 쓰지 말고 "지침 원문 확인 필요"라고 쓰십시오. '
+    rule = ('지침보다 현행 법령(법·시행령·시행규칙)이 앞섭니다. 대상·수치·절차를 쓰기 전에 지침의 내용을 함께 제공된 법령 원문과 견주고, 다르면 결론은 법령대로 쓰고 차이를 밝히십시오. 이때 지침 내용과 법령 내용은 한 문장에 섞지 말고 문장을 나누어 쓰십시오(예: "지침(판)에는 …로 적혀 있습니다. 현행 ○○법 시행령 제○조는 …입니다."). '
+            '지침이 법령 조문을 근거로 적어 놓았더라도 그 조문의 지금 내용은 법령 원문으로 확인하고, 관리 주체·시설 종류별로 기준이 다르면 나누어 쓰십시오. 법령 원문이 함께 제공되어 있으면 "원문이 제공되지 않았다"고 쓰지 마십시오. '
+            '위 글은 지침의 일부만 뽑은 것입니다. 인용할 때는 지침 이름과 < > 안의 위치(조문 또는 PDF 쪽)를 적으십시오. 발췌에 없는 내용이나 수치는 기억으로 쓰지 말고 "지침 원문 확인 필요"라고 쓰십시오. '
             '발췌에 없다는 이유로 "지침에 규정이 없다"고 쓰지 마십시오. 이 지침들에는 법제처 링크를 만들어 붙이지 마십시오. 질문이나 서류와 관계없는 발췌는 무시하십시오.')
     return {'context': '=== [부처 지침 원문 발췌] ===\n' + '\n\n'.join(blocks) + '\n\n' + rule, 'used': used}
 
@@ -218,6 +286,10 @@ def footer(used):
         where = ', '.join(x.replace('|', '/')[:50] for x in u['where'][:8]) + (f" 외 {len(u['where']) - 8}곳" if len(u['where']) > 8 else '')
         L.append(f"| [{u['name']}]({u['url']}) | {u['issuer']}, {u['edition']} | {where or '쪽 표시 없음'} |")
     L += ['', '지침의 **일부분**만 AI에 주었습니다. 법제처 고시가 아닌 것은 표에 적힌 판을 앱에 넣어 둔 것이라 그 뒤에 개정되었을 수 있습니다. 공문에 쓰기 전에 원문과 대조하십시오.']
+    changed = {(c['law'], c['article']): c['day'] for u in used for c in u.get('changed', [])}
+    if changed:
+        L += ['', '⚠️ **위 지침이 나온 무렵이나 그 뒤에 바뀐 법령 조문**이 있습니다. 지침의 숫자와 다르면 아래 현행 조문이 맞습니다.', '']
+        L += [f'- {law} {article}: {day} 개정' for (law, article), day in changed.items()]
     if any(u.get('ocr') for u in used):
         L += ['', '⚠️ 수도정비기본계획 수립지침은 스캔본을 AI가 글자로 옮긴 것입니다. 숫자는 반드시 원문에서 확인하십시오.']
     return '\n'.join(L)
