@@ -542,6 +542,55 @@ class QuoteMarkdownTests(unittest.TestCase):
         near = '제1항은 "시험종목은 발주청이 협의하여 임의로 정한다고 되어 있고 별도의 빈도 기준은 없다"고 명시합니다.'
         self.assertIn("인용문 불일치", cc._check_quotes(self._cite(near), self.BODY) or "")
 
+    LAW = "https://www.law.go.kr/법령/가나법/제20조"
+    ART = "제20조(계획) ① 총저수용량이 20만세제곱미터 이상인 저수지는 계획을 세워야 한다."
+
+    def _notes(self, text):
+        return [(cc._check_quotes(c, self.ART), cc._check_single_quoted_terms([(c, self.ART)])) for c in cc._find_citations(text)]
+
+    def test_same_amount_in_another_unit_name_is_not_a_mismatch(self):
+        for shown in ("20만㎥ 이상", "20만 m³ 이상", "20만 세제곱미터 이상"):
+            self.assertEqual(self._notes(f"[가나법 제20조]({self.LAW})는 '{shown}'으로 정합니다."), [(None, None)], shown)
+
+    def test_addenda_article_is_not_the_main_article(self):
+        import law_linkify
+        for label in ("가나법 부칙 제20조", "가나법 부칙(제200호, 2025.3.4) 제20조"):
+            out = law_linkify.linkify_law_citations(f"[{label}]({self.LAW})에 따릅니다.")
+            self.assertNotIn("/제20조", cc.urllib.parse.unquote(out))
+            self.assertIn(f"[{label}](https://www.law.go.kr/법령/가나법)", cc.urllib.parse.unquote(out))
+            self.assertEqual(cc._find_citations(f"[{label}]({self.LAW})"), [])
+        self.assertEqual(cc._find_citations(f"가나법 부칙 [제20조]({self.LAW})"), [])
+        self.assertEqual(len(cc._find_citations(f"부칙과 달리 [가나법 제20조]({self.LAW})")), 1)
+
+    def test_amounts_are_compared_by_value(self):
+        for a, b in (("1만5천제곱미터", "15,000㎡"), ("20만세제곱미터", "200,000 m3"), ("5천 제곱미터", "5000㎡"), ("4.5미터", "4.5m"), ("1억세제곱미터", "100,000,000㎥"), ("30밀리미터", "30mm"), ("3백미터", "300 m"), ("2제곱킬로미터", "2㎢")):
+            self.assertEqual(cc._amounts(a), cc._amounts(b), a)
+            self.assertEqual(len(cc._amounts(a)), 1, a)
+        self.assertNotEqual(cc._amounts("20만㎥"), cc._amounts("2만㎥"))
+        self.assertEqual(cc._amounts("제20조 3명 100분의 10"), set())
+
+    def test_wrong_amount_in_double_quotes_is_flagged(self):
+        text = f'[가나법 제20조]({self.LAW})는 "총저수용량이 %s㎥ 이상인 저수지는 계획을 세워야 한다"고 정합니다.'
+        self.assertIn("인용문 불일치", self._notes(text % "30만")[0][0] or "")
+        self.assertIsNone(self._notes(text % "200,000")[0][0])
+
+    def test_wrong_amount_is_still_flagged(self):
+        note = self._notes(f"[가나법 제20조]({self.LAW})는 '총저수용량 30만㎥ 이상'으로 정합니다.")[0][1]
+        self.assertIn("30만㎥", note or "")
+
+    def test_quote_from_a_guide_is_not_compared_with_the_article(self):
+        guide = "「가나 수립 지침 (어느부, 2022년)」 <PDF 6쪽>에는 "
+        quote = "관할 구역의 모든 시설물 관리대장을 매년 빠짐없이 정리하여 제출한다"
+        self.assertEqual(self._notes(f'{guide}"{quote}([가나법 제20조]({self.LAW}))" 및 "{quote}"로 적혀 있습니다.'), [(None, None)])
+        self.assertEqual(self._notes(f'{guide}"{quote}"라고 적혀 있고 [가나법 제20조]({self.LAW})가 근거입니다.'), [(None, None)])
+
+    def test_wrong_quote_of_the_article_next_to_a_guide_is_still_flagged(self):
+        quote = "관할 구역의 모든 시설물 관리대장을 매년 빠짐없이 정리하여 제출한다"
+        for text in (f'「가나 지침」 <PDF 6쪽>과 달리 [가나법 제20조]({self.LAW})는 "{quote}"라고 정합니다.',
+                     f'「가나 지침」 <PDF 6쪽>에 있습니다. [가나법 제20조]({self.LAW})는 "{quote}"라고 정합니다.',
+                     f'「가나 지침」 <PDF 6쪽>에 있습니다. "{quote}"([가나법 제20조]({self.LAW}))'):
+            self.assertIn("인용문 불일치", self._notes(text)[0][0] or "", text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

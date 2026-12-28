@@ -54,6 +54,31 @@ class GuideTests(unittest.TestCase):
         self.assertEqual(self.changed('회전교차로 내접원 지름'), set())
         self.assertNotIn('바뀐 법령 조문', guides.footer(guides.build('회전교차로 내접원 지름', laws=False)['used']))
 
+    ADDENDA = [('20190101', '부칙 <제100호,2019.1.1>\n제2조(경과조치) 제22조의2의 개정규정은 옛 것이다.'),
+               ('20250304', '부칙 <제200호,2025.3.4>\n\n제1조(시행일) 이 영은 공포한 날부터 시행한다.\n\n제2조(경과조치) 제22조의2제1항의 개정규정에도 불구하고 2028년 12월 31일까지 수립해야 한다.\n'
+                '제3조(적용례) 제22조의 개정규정은 새로 짓는 것부터 적용한다.\n제4조(특례) 「하천법」 제22조의2와 도로법 제22조의2, 농지법 시행령 제22조의2에 따른 것은 그대로 둔다.\n제5조(다른 법령의 개정) 다른 영 일부를 다음과 같이 개정한다. 제3조 중 "제22조의2"를 "제23조"로 한다.'),
+               ('20250401', '부칙(다른 법 시행령) <제300호,2025.4.1>\n제2조(경과조치) 제22조의2에 따른 것은 종전대로 한다.')]
+
+    def test_only_addenda_about_the_changed_article(self):
+        got = guides.addenda_for(self.ADDENDA, '제22조의2(대상)', (2022, 12))
+        self.assertEqual([n for n, _ in got], ['부칙(제200호, 2025-03-04) 제2조'])
+        self.assertIn('2028년 12월 31일까지', got[0][1])
+        self.assertEqual([n for n, _ in guides.addenda_for(self.ADDENDA, '제22조(대상)', (2022, 12))], ['부칙(제200호, 2025-03-04) 제3조'])
+
+    def test_deadline_reaches_the_ai_and_the_footer(self):
+        with mock.patch('citation_check._load_law', side_effect=lambda n: {'buchik': self.ADDENDA} if n.endswith('시행령') else None):
+            g = guides.build('저수지 비상대처계획 수립 대상', laws=False, live=True)
+        self.assertIn('2028년 12월 31일까지', g['context'])
+        foot = guides.footer(g['used'])
+        self.assertIn('2028년 12월 31일까지', foot)
+        self.assertIn('받지 못해 확인하지 못했습니다', foot)                 # 못 받은 법령은 밝힌다
+
+    def test_law_site_failure_does_not_stop_the_answer(self):
+        with mock.patch('citation_check._load_law', side_effect=RuntimeError):
+            g = guides.build('저수지 비상대처계획 수립 대상', laws=False, live=True)
+        self.assertTrue(g['context'])
+        self.assertIn('받지 못해 확인하지 못했습니다', guides.footer(g['used']))
+
     def test_only_paragraphs_changed_after_the_guide(self):
         a = '제3조(대상)\n  ① 옛 내용 <개정 2020.1.2>\n    1. 가\n  ② 새 내용 <신설 2019.3.4, 2023.5.6>\n    1. 나'
         text, day = guides._new_parts(a, (2022, 12))

@@ -10,6 +10,7 @@ import os
 import re
 import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import lru_cache
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -68,6 +69,7 @@ BASE_LAWS = {
 }
 RENAMED = {'수도정비기본계획': '수도정비계획'}     # 법에서 이름이 바뀐 말(지침에는 옛 이름)
 WRITTEN = {'small_facility': (2020, 6)}   # 게시한 달보다 먼저 만든 문서
+ADDENDA_WAIT, ADDENDA_MAX = 20, 4           # 부칙을 기다리는 시간(초), 한 번에 주는 부칙 조문 수
 CHANGED_MAX, CHANGED_CHARS = 4, 900       # 지침 하나에 붙이는 바뀐 조문 수, 조문 하나의 글자 수
 COMMON = ('암거', '배수관', '측구', '집수정', '굴착', '터파기', '성과품')     # 어느 공사에나 나오는 말
 _STOP = set('공사 시설 기준 사업 계획 설치 관리 경우 다음 사항 관한 따른 대한 의한 있는 하는 한다 또는 이상 이하 및의 위하여 따라 대하여 수량 단위 규격 합계 금액 비고 단가 재료비 노무비 경비 소계'.split())
@@ -245,13 +247,57 @@ def changed_articles(key, edition, words, terms):
                 head, flat = _flat(title), _flat(got[0])
                 topic = sum((3 if _count(w, head) else 1) for w in words if _count(w, head + flat))
                 if topic:                                      # 지침의 주제 낱말이 있는 조문만
-                    found.append((-topic - sum(w in head + flat for w in asked) / 10, len(found), {'law': name, 'article': title, 'day': '%d-%02d-%02d' % got[1], 'text': got[0][:CHANGED_CHARS] + ('…(뒤 줄임)' if len(got[0]) > CHANGED_CHARS else '')}))
+                    found.append((-topic - sum(w in head + flat for w in asked) / 10, len(found), {'law': name, 'article': title, 'since': since, 'day': '%d-%02d-%02d' % got[1], 'text': got[0][:CHANGED_CHARS] + ('…(뒤 줄임)' if len(got[0]) > CHANGED_CHARS else '')}))
     return [x for _, _, x in sorted(found, key=lambda f: f[:2])[:CHANGED_MAX]]
 
 
-def build(text, title='', laws=True):
-    """-> {'context': AI 에 줄 글(없으면 ''), 'used': [{'name','edition','issuer','url','where','ocr'}]}"""
-    terms, blocks, used = _terms(title * 5 + ' ' + (text or '')), [], []
+def addenda_for(blocks, article, since):
+    """부칙들 [(공포일 'YYYYMMDD', 글)]에서 since(해, 달) 뒤에 나왔고 이 조문을 가리키는 것(경과조치·적용례·따로 정한 시행일)
+    -> [(부칙 이름, 글)]. 다른 법령을 고치면서 붙은 부칙은 조문 번호가 다른 법의 것일 수 있어 뺀다."""
+    label = re.match(r'제\d+조(?:의\d+)?', article).group(0)
+    own = re.compile(r'(」|같은 (?:법|영|규칙|조례)|[가-힣]+법(?:률)?(?:\s*시행(?:령|규칙))?|[가-힣]+(?:시행령|규칙))?\s*' + label + r'(?!의\s?\d)')      # 앞에 다른 법 이름이 있으면 그 법의 조문
+    out = []
+    for day, text in blocks:
+        if (int(day[:4]), int(day[4:6])) < since:
+            continue
+        head, _, body = text.partition('>')
+        if not re.match(r'부칙\s*<', head):
+            continue
+        number = re.search(r'제\d+호', head)
+        for part in re.split(r'(?m)^(?=\s*제\d+조(?:의\d+)?\s*\()', body):
+            part = re.sub(r'\s+', ' ', part).strip()
+            m = re.match(r'(제\d+조(?:의\d+)?)\s*\([^)]*\)', part)
+            if m and re.search(r'다른 (?:법률|법령|대통령령|총리령|부령)[^)]*개정', m.group(0)):
+                continue
+            if any(not x.group(1) for x in own.finditer(part[m.end():] if m else part)):
+                name = f"부칙({number.group(0) + ', ' if number else ''}{day[:4]}-{day[4:6]}-{day[6:]})" + (' ' + m.group(1) if m else '')
+                out.append((name, part[:CHANGED_CHARS] + ('…(뒤 줄임)' if len(part) > CHANGED_CHARS else '')))
+    return out
+
+
+def _addenda(changed):
+    """바뀐 조문들에 딸린 부칙을 법제처에서 받는다. data/laws 에는 부칙이 없다. 받지 못하면 그 법령은 뺀다.
+    -> ([{'law','article','name','text'}], 받지 못한 법령 이름들)"""
+    from citation_check import _load_law                  # 뒤에서 인용을 대조할 때 같은 자료를 다시 쓴다(한 번만 받음)
+    names = list(dict.fromkeys(c['law'] for c in changed))
+    if not names:
+        return [], []
+    pool = ThreadPoolExecutor(max_workers=4)
+    jobs = {n: pool.submit(_load_law, n.replace(' ', '')) for n in names}
+    wait(jobs.values(), timeout=ADDENDA_WAIT)
+    pool.shutdown(wait=False, cancel_futures=True)
+    got = {n: j.result() for n, j in jobs.items() if j.done() and not j.cancelled() and not j.exception()}
+    out = {}
+    for c in changed:
+        for name, text in addenda_for((got.get(c['law']) or {}).get('buchik', []), c['article'], c['since']):
+            out.setdefault((c['law'], name), {'law': c['law'], 'article': c['article'], 'name': name, 'text': text})
+    return list(out.values())[:ADDENDA_MAX], [n for n in names if not got.get(n)]
+
+
+def build(text, title='', laws=True, live=False):
+    """-> {'context': AI 에 줄 글(없으면 ''), 'used': [{'name','edition','issuer','url','where','ocr'}]}
+    live: 바뀐 조문의 부칙(경과조치)을 법제처에서 받아 함께 준다(인터넷을 쓴다)."""
+    terms, blocks, used, all_changed = _terms(title * 5 + ' ' + (text or '')), [], [], []
     for key, words in choose(text, title, laws):
         doc = document(key)
         got = pick(doc['parts'], words, terms) if doc else []
@@ -262,9 +308,15 @@ def build(text, title='', laws=True):
         if changed:
             block += '\n\n🚨 [위 지침이 나온 뒤 바뀐 현행 법령 원문. 위 지침과 다르면 이것이 맞습니다]\n' + '\n'.join(f"- <{c['law']} (이 조문 개정 {c['day']})> {c['text']}" for c in changed)
         blocks.append(block)
+        all_changed += changed
         used.append({**{k: doc.get(k) for k in ('name', 'edition', 'issuer', 'url', 'ocr')}, 'where': list(dict.fromkeys(w for w, _ in got if w)), 'changed': [{k: c[k] for k in ('law', 'article', 'day')} for c in changed]})
     if not blocks:
         return {'context': '', 'used': []}
+    extra, missed = _addenda(all_changed) if live else ([], [])
+    if extra:
+        blocks.append('🚨 [위 바뀐 조문에 딸린 부칙 원문. 언제까지·누구에게 적용하는지는 이것을 따르며, 대상이나 수치를 답할 때 이 기한도 함께 적으십시오]\n'
+                      + '\n'.join(f"- <{a['law']} {a['name']}> {a['text']}" for a in extra))
+    used[0].update(addenda=extra, missed=missed)
     rule = ('지침보다 현행 법령(법·시행령·시행규칙)이 앞섭니다. 대상·수치·절차를 쓰기 전에 지침의 내용을 함께 제공된 법령 원문과 견주고, 다르면 결론은 법령대로 쓰고 차이를 밝히십시오. 이때 지침 내용과 법령 내용은 한 문장에 섞지 말고 문장을 나누어 쓰십시오(예: "지침(판)에는 …로 적혀 있습니다. 현행 ○○법 시행령 제○조는 …입니다."). '
             '지침이 법령 조문을 근거로 적어 놓았더라도 그 조문의 지금 내용은 법령 원문으로 확인하고, 관리 주체·시설 종류별로 기준이 다르면 나누어 쓰십시오. 법령 원문이 함께 제공되어 있으면 "원문이 제공되지 않았다"고 쓰지 마십시오. '
             '위 글은 지침의 일부만 뽑은 것입니다. 인용할 때는 지침 이름과 < > 안의 위치(조문 또는 PDF 쪽)를 적으십시오. 발췌에 없는 내용이나 수치는 기억으로 쓰지 말고 "지침 원문 확인 필요"라고 쓰십시오. '
@@ -290,6 +342,13 @@ def footer(used):
     if changed:
         L += ['', '⚠️ **위 지침이 나온 무렵이나 그 뒤에 바뀐 법령 조문**이 있습니다. 지침의 숫자와 다르면 아래 현행 조문이 맞습니다.', '']
         L += [f'- {law} {article}: {day} 개정' for (law, article), day in changed.items()]
+    extra = [a for u in used for a in u.get('addenda', [])]
+    if extra:
+        L += ['', '📅 **위 조문에 딸린 부칙**(경과조치·적용 시기, 법제처 원문)', '']
+        L += [f"- {a['law']} {a['name']}: {a['text']}" for a in extra]
+    missed = [n for u in used for n in u.get('missed', [])]
+    if missed:
+        L += ['', f"부칙(경과조치)은 법제처에서 받지 못해 확인하지 못했습니다: {', '.join(missed)}. 적용 시기는 원문에서 확인하십시오."]
     if any(u.get('ocr') for u in used):
         L += ['', '⚠️ 수도정비기본계획 수립지침은 스캔본을 AI가 글자로 옮긴 것입니다. 숫자는 반드시 원문에서 확인하십시오.']
     return '\n'.join(L)
