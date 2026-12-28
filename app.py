@@ -2006,7 +2006,7 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
         local_law_context = fetch_local_law_data(full_query_for_rag, moleg_context)
         guide = {'context': '', 'used': []}
         try:
-            guide = guides.build(full_query_for_rag, laws=False)
+            guide = guides.build(full_query_for_rag, laws=False, live=True)
         except Exception as e:                                        # 지침을 못 읽어도 답변은 한다
             print(f"부처 지침 고르기 실패: {type(e).__name__}")
         _t = _mark("로컬 법령 DB·지침", _t)
@@ -2574,7 +2574,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         guide = {'context': '', 'used': []}
         try:
-            guide = guides.build(' '.join([extracted_text_combined, additional_notes] + [n for v in filenames_by_category.values() for n in v]), project_name)
+            guide = guides.build(' '.join([extracted_text_combined, additional_notes] + [n for v in filenames_by_category.values() for n in v]), project_name, live=True)
             guideline_context += '\n\n' + guide['context'] if guide['context'] else ''
         except Exception as e:                                        # 지침을 못 읽어도 검토는 계속한다
             print(f"[Design Review] 부처 지침 고르기 실패: {type(e).__name__}")

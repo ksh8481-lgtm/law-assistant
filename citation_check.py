@@ -53,6 +53,16 @@ _GENERIC_BUSINESS = {'사업', '영업', '관광사업', '공사업', '건설업
 _DQUOTE = re.compile(r'["\u201c]([^"\u201c\u201d\n]{10,220})["\u201d]')
 # (* 는 마크다운 굵게 표시. 인용문 안에 **빈도**처럼 강조가 들어가면 글자 조각이 끊겨 원문과 같은 문장도 "불일치"로 잘못 판정됐다.)
 _NORM_STRIP = re.compile(r"[\s*.,;:·ㆍ()\[\]「」『』'\"\u201c\u201d\u2018\u2019<>\u2026~\-]")
+# 법령은 "20만세제곱미터", 답변은 "20만㎥"로 쓴다. 같은 단위를 한 글자로 맞춘 뒤 견준다(긴 이름부터).
+_UNITS = [(re.compile(p), u) for p, u in (
+    (r'세제곱미터|입방미터|(?<=[\d만천백억])\s*[mM](?:3|³|\^3)', '㎥'), (r'제곱미터|평방미터|(?<=[\d만천백억])\s*[mM](?:2|²|\^2)', '㎡'),
+    (r'제곱킬로미터|(?<=[\d만천백억])\s*km(?:2|²|\^2)', '㎢'), (r'킬로미터|(?<=[\d만천백억])\s*km(?![A-Za-z\d²³^])', '㎞'),
+    (r'센티미터|(?<=[\d만천백억])\s*cm(?![A-Za-z\d²³^])', '㎝'), (r'밀리미터|(?<=[\d만천백억])\s*mm(?![A-Za-z\d²³^])', '㎜'),
+    (r'(?<=[\d만천백억])\s*미터', 'm'), (r'퍼센트', '%'))]
+# 단위를 맞춘 글의 "20만㎥", "1만5천㎡", "10,000㎡" (비율은 법령이 "100분의 10"으로도 써서 뺀다)
+_AMOUNT = re.compile(r'(?<![\d.,])(\d[\d,]*(?:\.\d+)?(?:\s*[억만천백]\s*(?:\d[\d,]*)?)*)\s*(㎥|㎡|㎢|㎞|㎝|㎜|m)(?![A-Za-z])')
+# 부처 지침을 옮긴 자리: 「…지침 …」 <PDF 6쪽>
+_GUIDE_MARK = re.compile(r'<\s*(?:PDF\s*)?\d+(?:\s*[~\-–]\s*\d+)?\s*쪽[^>\n]{0,40}>|「[^」\n]{0,60}(?:지침|편람|안내서|매뉴얼|요령)[^」\n]{0,60}」(?!\s*\]?\()')
 QUOTE_MIN_OVERLAP = 0.55    # 인용문의 4글자 조각 중 원문에 실제로 있는 비율이 이보다 낮으면 "원문과 다름"
 
 # 법 개정으로 이름이 바뀐 용어(옛 이름 -> 현행 이름, 해당 법령). AI는 학습 당시의 옛 이름을 즐겨 쓴다.
@@ -80,13 +90,15 @@ def _moleg():
 
 
 def _load_law(name_nospace: str):
-    """법령명(공백 제거) -> {'art': {(조,가지): (제목, 본문)}, 'bp': {(별표,가지): (제목, 내용)}}.
+    """법령명(공백 제거) -> {'art': {(조,가지): (제목, 본문)}, 'bp': {(별표,가지): (제목, 내용)},
+    'buchik': [(공포일 'YYYYMMDD', 글)]}.
     조회 실패/없는 법령이면 None."""
     with _CACHE_LOCK:
         if name_nospace in _LAW_CACHE:
             return _LAW_CACHE[name_nospace]
     articles = None
     byeolpyo = {}
+    buchik = []
     try:
         m = _moleg()
         url = (f"https://www.law.go.kr/DRF/lawService.do?OC={m.MOLEG_API_KEY}"
@@ -115,11 +127,15 @@ def _load_law(name_nospace: str):
                     continue
                 byeolpyo[(int(bno), int(bbr) if bbr.isdigit() else 0)] = (
                     (b.findtext('별표제목', '') or '').strip(), (b.findtext('별표내용', '') or ''))
+            for b in root.findall('.//부칙단위'):
+                day = (b.findtext('부칙공포일자', '') or '').strip()
+                if re.fullmatch(r'\d{8}', day):
+                    buchik.append((day, (b.findtext('부칙내용', '') or '').strip()))
     except Exception as e:
         print(f"[citation_check] 법령 조회 실패({name_nospace}): {type(e).__name__}: {e}")
         articles = None
     # 일시적인 조회 실패(None)는 캐시하지 않는다 - 다음 요청에서 다시 시도할 수 있게.
-    law = {'art': articles, 'bp': byeolpyo} if articles is not None else None
+    law = {'art': articles, 'bp': byeolpyo, 'buchik': buchik} if articles is not None else None
     if law is not None:
         with _CACHE_LOCK:
             if len(_LAW_CACHE) >= _CACHE_MAX:
@@ -183,20 +199,34 @@ def _find_citations(text: str):
         line_start = text.rfind('\n', 0, m.start()) + 1
         line_end = text.find('\n', m.end())
         line_end = len(text) if line_end == -1 else line_end
+        # 지침을 옮긴 인용문은 이 조문의 글이 아니므로 대조할 글에서 뺀다(자리는 그대로 두고 빈칸으로).
+        guide_quotes = [(line_start + a, line_start + b) for a, b in _guide_quotes(text[line_start:line_end])]
+        in_guide = any(a <= m.start() < b for a, b in guide_quotes)
+
+        def cut(a, b):
+            part = text[a:b]
+            for x, y in guide_quotes:
+                x, y = max(x, a), min(y, b)
+                if x < y:
+                    part = part[:x - a] + ' ' * (y - x) + part[y - a:]
+            return part
         prev_end = matches[i - 1].end() if i > 0 else 0
         next_start = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        before = text[max(prev_end, line_start, m.start() - 220):m.start()]
+        before = cut(max(prev_end, line_start, m.start() - 220), m.start())
         # 한 줄에 인용이 여러 개면 문장 속 수치가 어느 인용의 것인지 알 수 없어 수치 대조를 건너뛴다.
         line_cites = sum(1 for x in matches if line_start <= x.start() < line_end)
         adm = bool(_ADM_ART_PATH.match(url) or _ADM_ONLY_PATH.match(url))
         art = _ADM_ART_PATH.match(url) if adm else _ART_PATH.match(url)
+        if art and re.search(r'부칙\s*(?:[(<〈][^)>〉\n]{0,60}[)>〉])?\s*$', text[line_start:m.start()] + re.split(r'제\s?\d+조', label)[0]):
+            continue                 # 부칙의 제N조는 본문의 제N조가 아니다
         if art:
-            after = text[m.end():min(next_start, line_end, m.end() + 220)]
+            after = '' if in_guide else cut(m.end(), min(next_start, line_end, m.end() + 220))
+            before = '' if in_guide else before
             cites.append({
                 'kind': 'art', 'adm': adm, 'law': re.sub(r'\s+', '', art.group(1)),
                 'no': int(art.group(2)), 'br': int(art.group(3)) if art.group(3) else 0,
                 'label': label, 'end': m.end(), 'claim': _claim_for(text, m.start()),
-                'near': before + ' ' + after, 'after': after, 'line_cites': line_cites,
+                'near': before + ' ' + after, 'after': after, 'line_cites': line_cites, 'in_guide': in_guide,
             })
             continue
         base = _ADM_ONLY_PATH.match(url) if adm else _LAW_ONLY_PATH.match(url)
@@ -234,8 +264,68 @@ def _find_citations(text: str):
     return cites
 
 
+def _digits(m) -> str:
+    """'1만5천㎡' -> '15000㎡'"""
+    total = section = 0.0
+    for num, mark in re.findall(r'([\d.]+)?([억만천백]?)', re.sub(r'[\s,]', '', m.group(1))):
+        if not num and not mark:
+            continue
+        if mark in ('억', '만'):
+            total += (section + float(num or 0) or 1) * {'억': 1e8, '만': 1e4}[mark]
+            section = 0.0
+        else:
+            section += float(num or 1) * {'천': 1000, '백': 100, '': 1}[mark]
+    return f'{round(total + section, 4):.4f}'.rstrip('0').rstrip('.') + m.group(2)
+
+
+def _units(t: str) -> str:
+    """단위 이름과 수의 표기를 하나로 맞춘다: '20만세제곱미터' -> '200000㎥'"""
+    for pattern, unit in _UNITS:
+        t = pattern.sub(unit, t)
+    return _AMOUNT.sub(_digits, t)
+
+
 def _norm(t: str) -> str:
-    return _NORM_STRIP.sub('', t)
+    return _NORM_STRIP.sub('', _units(t))
+
+
+def _amounts(t: str) -> set:
+    """글에 적힌 '수+단위'(20만㎥ 등)."""
+    return {m.group(0) for m in _AMOUNT.finditer(_units(t))}
+
+
+def _quote_spans(line: str):
+    """줄 안의 큰따옴표 짝 [(시작, 끝)]. 짝이 맞지 않으면 빈 목록(어디까지가 인용문인지 알 수 없다)."""
+    spans, start = [], None
+    for i, ch in enumerate(line):
+        if ch == '\u201c' or (ch == '"' and start is None):
+            if start is not None:
+                return []
+            start = i
+        elif ch in '"\u201d':
+            if start is None:
+                return []
+            spans.append((start, i + 1))
+            start = None
+    return [] if start is not None else spans
+
+
+def _guide_quotes(line: str):
+    """줄 안의 큰따옴표 인용문 가운데 부처 지침을 옮긴 것 [(시작, 끝)].
+    같은 문장에서 인용문 앞에 가장 가까이 적힌 출처가 법령 링크가 아니라 지침이면 지침의 글이다.
+    (지침 인용문 안에 든 "(농어촌정비법 제20조)"에도 링크가 붙어, 지침의 글을 그 조문과 견주는 오탐이 났다.)"""
+    spans = _quote_spans(line)
+    inside = lambda i: any(a <= i < b for a, b in spans)
+    marks = [(m.end(), True) for m in _GUIDE_MARK.finditer(line) if not inside(m.start())]
+    marks += [(m.end(), False) for m in _LAW_LINK.finditer(line) if not inside(m.start())]
+    ends = [m.end() for m in re.finditer(r'[다요음함됨임]\.(?=\s|$)', line) if not inside(m.start())]
+    out = []
+    for a, b in spans:
+        begin = max([e for e in ends if e <= a], default=0)
+        near = max([x for x in marks if begin < x[0] <= a], default=None)
+        if near and near[1]:
+            out.append((a, b))
+    return out
 
 
 def _grams(t: str, n: int = 4) -> set:
@@ -255,7 +345,7 @@ def _check_quotes(c, article_body: str):
                 continue
             g = _grams(qn)
             ratio = len(g & body_grams) / len(g) if g else 1.0
-            if ratio < QUOTE_MIN_OVERLAP:
+            if ratio < QUOTE_MIN_OVERLAP or not _amounts(chunk) <= _amounts(article_body):
                 label = f"제{c['no']}조" + (f"의{c['br']}" if c['br'] else '')
                 ho = re.findall(r'제(\d+)호', c.get('label', '') + ' ' + c.get('after', '')[:40])
                 best, best_score = '', -1
@@ -440,7 +530,7 @@ def _check_percent(c, body: str):
     '그럴듯하게 틀린 수치'는 주제만 보는 LLM 판정이 놓친다(예: 별표 2 바목의 '단순 10%·보통 15%·복잡 20%'를
     '일반 5%'처럼 바꿔 적는 경우). 한 줄에 인용이 여러 개면 비율이 어느 인용의 것인지 알 수 없어 건너뛰고,
     문장 속 비율 중 하나라도 원문에 있으면 통과시킨다(오탐을 줄이려고 경고가 아닌 참고 💡로만 알린다)."""
-    if c.get('line_cites', 1) != 1:
+    if c.get('line_cites', 1) != 1 or c.get('in_guide'):
         return None
     claimed = {float(x) for x in _PERCENT.findall(c.get('claim', ''))}
     if not claimed:
@@ -473,6 +563,7 @@ def _check_single_quoted_terms(items):
     if not items:
         return None
     bodies = [_norm(b) for _c, b in items]
+    body_amounts = set().union(*[_amounts(b) for _c, b in items])
     body_grams = set().union(*[_grams(b) for b in bodies])
     seen = set()
     for c, _b in items:
@@ -484,7 +575,8 @@ def _check_single_quoted_terms(items):
             if not (4 <= len(term.strip()) <= 40 and len(nt) >= 4) or any(nt in b for b in bodies):
                 continue
             g = _grams(nt)
-            if g and len(g & body_grams) / len(g) >= QUOTE_MIN_OVERLAP:
+            # 글자가 비슷해도 '30만㎥'처럼 원문에 없는 수가 있으면 통과시키지 않는다.
+            if g and len(g & body_grams) / len(g) >= QUOTE_MIN_OVERLAP and _amounts(term) <= body_amounts:
                 continue
             labels = ", ".join(dict.fromkeys(
                 f"제{x['no']}조" + (f"의{x['br']}" if x['br'] else '') for x, _y in items))

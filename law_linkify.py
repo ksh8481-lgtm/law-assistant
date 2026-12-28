@@ -196,9 +196,20 @@ def _fix_link_target(label_md: str, target: str) -> str:
     return f"{label_md[1:-1]} ({t})"            # URL이 아닌 대상 -> 평문
 
 
+_ADDENDA_LABEL = re.compile(r'부칙\s*(?:[(<〈][^)>〉\n]{0,60}[)>〉])?\s*제\s?\d+조')
+
+
 def _repair_ai_links(text: str, adm_by_key=None) -> str:
     text = _ANY_LINK.sub(lambda m: _fix_link_target(m.group(1), m.group(2)), text)
-    return _LAW_LINK_WITH_URL.sub(lambda m: f"{m.group(1)}({_fix_law_url(m.group(2), adm_by_key)})", text)
+
+    def fix(m):
+        url = _fix_law_url(m.group(2), adm_by_key)
+        if _ADDENDA_LABEL.search(m.group(1)):
+            # "시행령 부칙 제2조"에 본문 제2조 주소를 달면 엉뚱한 조문이 열리고, 인용 대조도 본문과 견주어 틀렸다고 한다.
+            url = re.sub(r'/제\d+조(?:의\d+)?$', '', urllib.parse.unquote(url))
+            url = re.sub(r'(/(?:법령|행정규칙)/)([^/?#]+)$', lambda u: u.group(1) + urllib.parse.quote(u.group(2), safe=''), url)
+        return f"{m.group(1)}({url})"
+    return _LAW_LINK_WITH_URL.sub(fix, text)
 
 
 def extract_law_names_from_context(context: str) -> list:
