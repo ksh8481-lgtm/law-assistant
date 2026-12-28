@@ -39,10 +39,40 @@ class GuideTests(unittest.TestCase):
         self.assertFalse([n for n in self.names('교량 신설 교량 하부공 교량 상부공') if '세부지침' in n])
         self.assertTrue([n for n in self.names('교량 정밀안전점검 상태평가') if '교량편' in n])
 
+    def changed(self, q):
+        return {(c['law'], c['article'].split('(')[0]) for u in guides.build(q, laws=False)['used'] for c in u['changed']}
+
+    def test_law_amended_after_guide_is_given_with_it(self):
+        q = '저수지 비상대처계획은 어떤 저수지에 세워야 하나요? 근거와 함께 알려 주세요.'
+        decree = '저수지ㆍ댐의 안전관리 및 재해예방에 관한 법률 시행령'
+        self.assertIn((decree, '제22조의2'), self.changed(q))
+        r = guides.build(q, laws=False)
+        self.assertIn('관리하는 저수지 중에서 총저수용량이 20만세제곱미터 이상', r['context'])      # 2022년 지침에는 30만으로 적혀 있다
+        self.assertIn('현행 법령(법·시행령·시행규칙)이 앞섭니다', r['context'])
+        self.assertIn(decree + ' 제22조의2', guides.footer(r['used']))
+        self.assertIn(('수도법', '제5조'), self.changed('수도정비기본계획 수립 주기'))       # 법에서는 이름이 '수도정비계획'으로 바뀌었다
+        self.assertEqual(self.changed('회전교차로 내접원 지름'), set())
+        self.assertNotIn('바뀐 법령 조문', guides.footer(guides.build('회전교차로 내접원 지름', laws=False)['used']))
+
+    def test_only_paragraphs_changed_after_the_guide(self):
+        a = '제3조(대상)\n  ① 옛 내용 <개정 2020.1.2>\n    1. 가\n  ② 새 내용 <신설 2019.3.4, 2023.5.6>\n    1. 나'
+        text, day = guides._new_parts(a, (2022, 12))
+        self.assertEqual(day, (2023, 5, 6))
+        self.assertIn('1. 나', text)
+        self.assertNotIn('옛 내용', text)
+        self.assertIsNone(guides._new_parts(a, (2023, 6)))
+        self.assertIsNotNone(guides._new_parts(a, (2023, 5)))                 # 같은 달이면 알린다
+        self.assertEqual([guides._written('x', e) for e in ('2022년 12월', '2023년', '')], [(2022, 12), (2023, 1), None])
+
+    def test_base_laws_exist(self):
+        for names in guides.BASE_LAWS.values():
+            for name in names:
+                self.assertTrue(os.path.exists(guides._law_path(name)), name)
+
     def test_size_limit(self):
         r = guides.build('소하천 급경사지 가드레일 보도블록 회전교차로 측구 굴착 노면표시 홍수량 ' * 5)
         self.assertLessEqual(len(r['used']), guides.MAX_DOCS)
-        self.assertLess(len(r['context']), guides.MAX_DOCS * (guides.DOC_CHARS + 300) + 600)
+        self.assertLess(len(r['context']), guides.MAX_DOCS * (guides.DOC_CHARS + 300 + guides.CHANGED_MAX * (guides.CHANGED_CHARS + 120)) + 1200)
         self.assertIn('기억으로 쓰지 말고', r['context'])
 
     def test_broken_file_does_not_stop_review(self):
