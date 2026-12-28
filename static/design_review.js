@@ -239,7 +239,7 @@ document.addEventListener('DOMContentLoaded', () => {
         guidelineList.innerHTML = items.map(it => `
             <div class="guideline-item">
                 <div>📄 ${escapeHtml(it.label)}</div>
-                <div class="fname">${escapeHtml(it.filename)} · ${it.char_count.toLocaleString('ko-KR')}자 · ${it.uploaded_at} 등록</div>
+                <div class="fname">${escapeHtml(it.filename)} · ${it.char_count.toLocaleString('ko-KR')}자 · ${escapeHtml(it.uploaded_at)}</div>
             </div>
         `).join('');
     }
