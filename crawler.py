@@ -68,6 +68,35 @@ TARGET_LAWS = [
     "문화유산의 보존 및 활용에 관한 법률"
 ]
 
+# 2026-12-28 에 넣은 것. 법제처에서 확인한 정식 이름이고, 이름이 똑같을 때만 받는다(비슷한 이름의 다른 고시를 받지 않게).
+EXACT_LAWS = """
+건설기술 진흥법 시행령|건설기술 진흥법 시행규칙|건설산업기본법 시행령|건설산업기본법 시행규칙
+설계공모, 기본설계 등의 시행 및 설계의 경제성 등 검토에 관한 지침|공공 건설공사의 공사기간 산정기준|건설엔지니어링 대가 등에 관한 기준
+엔지니어링산업 진흥법|엔지니어링사업대가의 기준|건설근로자의 고용개선 등에 관한 법률|하도급거래 공정화에 관한 법률
+국토의 계획 및 이용에 관한 법률 시행령|공익사업을 위한 토지 등의 취득 및 보상에 관한 법률 시행령|공익사업을 위한 토지 등의 취득 및 보상에 관한 법률 시행규칙
+공유수면 관리 및 매립에 관한 법률 시행령|산지관리법 시행령|산지관리법 시행규칙
+자연재해대책법 시행령|자연재해대책법 시행규칙|자연재해저감 종합계획 세부수립기준|자연재해위험개선지구 관리지침
+급경사지 재해예방에 관한 법률 시행령|급경사지 재해예방에 관한 법률 시행규칙|급경사지 재해위험도 평가기준|급경사지 실태조사 관리 지침
+소하천정비법 시행령|소하천정비법 시행규칙|소하천설계기준
+소규모 공공시설 안전관리 등에 관한 법률 시행령|소규모 공공시설 안전관리 등에 관한 법률 시행규칙|소규모 공공시설 위험도 평가기준|소규모 공공시설 유지관리기준|소규모 공공시설의 범위
+방재시설의 유지ㆍ관리 평가항목ㆍ기준 및 평가방법 등에 관한 고시|지진ㆍ화산재해대책법|사방사업법|산림보호법
+하천법 시행령|하천법 시행규칙|하천점용허가 세부기준|도시하천유역 침수피해방지대책법
+재난 및 안전관리 기본법 시행령|재난 및 안전관리 기본법 시행규칙|연안관리법 시행령
+저수지ㆍ댐의 안전관리 및 재해예방에 관한 법률 시행령|저수지ㆍ댐의 안전관리 및 재해예방에 관한 법률 시행규칙
+농어촌정비법 시행령|농어촌정비법 시행규칙|농업생산기반시설 관리규정
+시설물의 안전 및 유지관리에 관한 특별법 시행령|시설물의 안전 및 유지관리에 관한 특별법 시행규칙|지하수법|농지법 시행령
+수도법 시행령|수도법 시행규칙|하수도법 시행령|하수도법 시행규칙|수도용 자재와 제품의 위생안전기준 인증 등에 관한 규칙|먹는물 수질기준 및 검사 등에 관한 규칙|수도정비기본계획 수립지침
+도로법 시행령|도로법 시행규칙|도로의 구조ㆍ시설 기준에 관한 규칙|농어촌도로의 구조ㆍ시설기준에 관한 규칙|농어촌도로 정비법 시행령|농어촌도로 정비법 시행규칙
+도로안전시설 설치 및 관리지침|도로표지규칙|보도 설치 및 관리 지침|교통약자의 이동편의 증진법 시행규칙
+산업안전보건법|산업안전보건기준에 관한 규칙|건설업 산업안전보건관리비 계상 및 사용기준|중대재해 처벌 등에 관한 법률
+가설공사 표준안전 작업지침|굴착공사 표준안전 작업지침|추락재해방지표준안전작업지침
+지하안전관리에 관한 특별법 시행령|지하안전관리에 관한 특별법 시행규칙|소음ㆍ진동관리법 시행규칙
+건설폐기물의 재활용촉진에 관한 법률 시행령|건설폐기물의 재활용촉진에 관한 법률 시행규칙
+지방자치단체를 당사자로 하는 계약에 관한 법률 시행령|지방자치단체를 당사자로 하는 계약에 관한 법률 시행규칙
+지방재정법|지방자치단체 예산편성 운영기준|지방자치단체 회계관리에 관한 훈령|지방재정투자사업 심사규칙|보조금 관리에 관한 법률
+""".replace("\n", "|").strip("|").split("|")
+TARGET_LAWS += EXACT_LAWS
+
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'laws')
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -136,11 +165,58 @@ def extract_text_from_hwpx(hwpx_bytes):
         print(f"Failed to parse HWPX: {e}")
     return '\n\n'.join(texts)
 
+def article_lines(root):
+    """조문을 적힌 차례대로. 호·목을 그것이 딸린 항 바로 아래에 둔다(전에는 항을 모두 적은 뒤 호를 몰아 적고 목은 빠뜨렸다)."""
+    indent = {'조문내용': '', '항내용': '  ', '호내용': '    ', '목내용': '      '}
+    out = []
+    for art in root.findall('.//조문단위'):
+        for e in art.iter():
+            if e.tag in indent and (e.text or '').strip():
+                out.append(indent[e.tag] + re.sub(r'\s*\n\s*', '\n' + indent[e.tag], e.text.strip()))
+        out.append('')
+    return out
+
+
+def attachment_text(root):
+    """본문이 첨부파일로만 있는 고시의 글자. 같은 이름의 파일이 여러 형식이면 hwpx, hwp, pdf 차례로 읽히는 것 하나만 쓴다."""
+    files = [((n.text or '').strip(), (l.text or '').strip()) for f in root.findall('.//첨부파일') for n, l in zip(f.findall('첨부파일명'), f.findall('첨부파일링크'))]
+    files = [f for f in files if not re.search(r'제\s*[ㆍ·․]?\s*개정\s*이유|개정\s*이유|신\s*[ㆍ·․]?\s*구|대비표|대조표', f[0])]      # 본문이 아닌 설명 자료
+    out, done = [], set()
+    for ext in ('.hwpx', '.hwp', '.pdf'):
+        for name, link in files:
+            stem = os.path.splitext(name)[0]
+            if not name.lower().endswith(ext) or not link or stem in done:
+                continue
+            res = http_get(link, tries=3, timeout=(10, 120), headers=HEADERS)
+            if res is None:
+                continue
+            try:
+                if res.content[:4] == b'PK\x03\x04':
+                    text = extract_text_from_hwpx(res.content)
+                else:
+                    import tempfile
+                    import doc_extract
+                    with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as t:
+                        t.write(res.content)
+                    try:
+                        text = doc_extract.hwp_text(t.name) if ext == '.hwp' else doc_extract.extract_text_from_file(t.name)
+                    finally:
+                        os.remove(t.name)
+            except Exception as e:
+                print(f"첨부파일을 읽지 못함({name}): {type(e).__name__}", flush=True)
+                continue
+            if len(text.strip()) > 300:
+                out.append(f"### {name}\n\n{text.strip()}")
+                done.add(stem)
+    return '\n\n'.join(out)
+
+
 def process_law(law_name):
+    strict = law_name in EXACT_LAWS
     print(f"Searching for: {law_name}")
     
     # 1. Try 'law' target
-    search_url_law = f"https://www.law.go.kr/DRF/lawSearch.do?OC={API_KEY}&target=law&type=XML&query={urllib.parse.quote(law_name)}"
+    search_url_law = f"https://www.law.go.kr/DRF/lawSearch.do?OC={API_KEY}&target=law&type=XML&display=100&query={urllib.parse.quote(law_name)}"
     root = fetch_law_xml(search_url_law)
     
     target_type = None
@@ -156,7 +232,7 @@ def process_law(law_name):
                 target_type = 'law'
                 break
                 
-        if not mst_id:
+        if not mst_id and not strict:
             for law in root.findall('.//law'):
                 name = law.find('법령명한글').text if law.find('법령명한글') is not None else ""
                 if name and _norm(law_name) in _norm(name):
@@ -167,7 +243,7 @@ def process_law(law_name):
 
     # 2. If not found, try 'admrul' target
     if not mst_id:
-        search_url_admrul = f"https://www.law.go.kr/DRF/lawSearch.do?OC={API_KEY}&target=admrul&type=XML&query={urllib.parse.quote(law_name)}"
+        search_url_admrul = f"https://www.law.go.kr/DRF/lawSearch.do?OC={API_KEY}&target=admrul&type=XML&display=100&query={urllib.parse.quote(law_name)}"
         root = fetch_law_xml(search_url_admrul)
         if root is not None:
             for admrul in root.findall('.//admrul'):
@@ -178,7 +254,7 @@ def process_law(law_name):
                     target_type = 'admrul'
                     break
             
-            if not mst_id:
+            if not mst_id and not strict:
                 for admrul in root.findall('.//admrul'):
                     name = admrul.find('행정규칙명').text if admrul.find('행정규칙명') is not None else ""
                     if name and _norm(law_name) in _norm(name):
@@ -203,27 +279,18 @@ def process_law(law_name):
         print(f"Failed to fetch details for {exact_name}")
         return False
 
+    day = next((e.text.strip() for e in detail_root.iter('시행일자') if (e.text or '').strip()), '')
     md_content = f"# {exact_name}\n\n"
+    if len(day) == 8:
+        md_content += f"시행일: {day[:4]}-{day[4:6]}-{day[6:]}\n\n"
     md_content += "## 본문 (조문)\n\n"
     
     extracted_text_length = 0
     
     if target_type == 'law':
-        for jomun in detail_root.findall('.//조문단위'):
-            jomun_title = jomun.find('조문내용')
-            if jomun_title is not None and jomun_title.text:
-                md_content += f"{jomun_title.text.strip()}\n"
-                extracted_text_length += len(jomun_title.text)
-            
-            for hang in jomun.findall('.//항내용'):
-                if hang.text:
-                    md_content += f"  {hang.text.strip()}\n"
-                    extracted_text_length += len(hang.text)
-            for ho in jomun.findall('.//호내용'):
-                if ho.text:
-                    md_content += f"    {ho.text.strip()}\n"
-                    extracted_text_length += len(ho.text)
-            md_content += "\n"
+        lines = article_lines(detail_root)
+        md_content += '\n'.join(lines) + '\n'
+        extracted_text_length = sum(map(len, lines))
     else:
         # admrul
         texts = [t.text.strip() for t in detail_root.findall('.//조문내용') if t.text and t.text.strip()]
@@ -234,25 +301,14 @@ def process_law(law_name):
             
     # Check for HWPX fallback if text is very short (e.g. < 1000 chars)
     if target_type == 'admrul' and extracted_text_length < 1000:
-        hwpx_link = None
-        for f in detail_root.findall('.//첨부파일'):
-            names = f.findall('첨부파일명')
-            links = f.findall('첨부파일링크')
-            for n, l in zip(names, links):
-                if n.text and n.text.strip().endswith('.hwpx'):
-                    hwpx_link = l.text.strip()
-                    break
-            if hwpx_link: break
-            
-        if hwpx_link:
-            print(f"Text is short. Downloading HWPX attachment from {hwpx_link}...")
-            req = http_get(hwpx_link, tries=3, timeout=(10, 120), headers=HEADERS)
-            if req is not None:
-                print("Extracting HWPX text...")
-                hwpx_text = extract_text_from_hwpx(req.content)
-                if hwpx_text:
-                    md_content += "\n\n## 본문 및 별표 (첨부파일 추출본)\n\n"
-                    md_content += hwpx_text
+        text = attachment_text(detail_root)
+        if text:
+            md_content += "\n\n## 본문 및 별표 (첨부파일 추출본)\n\n" + text
+            extracted_text_length += len(text)
+
+    if extracted_text_length < 200:                       # 비었거나 거의 빈 글로 이전 파일을 덮어쓰지 않는다
+        print(f"본문이 비어 있어 저장하지 않음: {exact_name}", flush=True)
+        return False
 
     # Tables
     md_content += "\n\n## 별표 및 서식 (Attached Tables)\n\n"
@@ -283,10 +339,14 @@ def process_law(law_name):
     if not tables_found:
         md_content += "이 규정에는 별표 및 서식이 없거나 텍스트로 제공되지 않습니다.\n"
 
-    safe_filename = exact_name.replace(" ", "_").replace("/", "_") + ".md"
+    # 줄 끝 빈칸과 겹친 빈 줄은 뜻이 없는데 별표에 많아, 저장소 크기와 AI에 줄 분량만 차지한다
+    md_content = re.sub(r'\n{3,}', '\n\n', re.sub(r'[ \t\r\u3000]+(?=\n)', '', md_content))
+    # 가운뎃점은 이름마다 다른 글자를 쓴다. 인용한 이름으로 파일을 찾을 수 있게 하나로 맞춘다
+    safe_filename = re.sub(r'[·‧･・]', 'ㆍ', exact_name).replace(" ", "_").replace("/", "_") + ".md"
     file_path = os.path.join(OUTPUT_DIR, safe_filename)
-    with open(file_path, "w", encoding="utf-8") as f:
+    with open(file_path + '.tmp', "w", encoding="utf-8") as f:           # 쓰다가 끊겨도 있던 파일이 잘리지 않게 다 쓴 뒤 바꾼다
         f.write(md_content)
+    os.replace(file_path + '.tmp', file_path)
         
     print(f"Saved {exact_name} to {safe_filename} ({len(md_content)} chars)")
     time.sleep(1)
@@ -323,6 +383,12 @@ def run_with_timeout(fn, arg, timeout):
 
 
 
+def todays_order(laws, day=None):
+    """시간이 모자라 뒤쪽이 밀려도 이틀 안에는 모두 받게, 하루걸러 절반 지점부터 시작한다."""
+    k = (int(time.time() // 86400) if day is None else day) % 2 * (len(laws) // 2)
+    return laws[k:] + laws[:k]
+
+
 def crawl_laws():
     """법령 하나가 실패해도 나머지는 계속 받는다. 실패한 법령은 이전 파일이 그대로 남는다.
     전부 실패했을 때만(= 접속 자체가 막힌 경우) 종료 코드 1로 알려, 부분 실패 때문에 나머지 갱신이 통째로 버려지지 않게 한다.
@@ -330,9 +396,10 @@ def crawl_laws():
     print("Starting crawler...", flush=True)
     ok, failed, skipped = 0, [], []
     began = time.time()
-    for i, law_name in enumerate(TARGET_LAWS):
+    laws = todays_order(TARGET_LAWS)
+    for i, law_name in enumerate(laws):
         if time.time() - began > TOTAL_BUDGET:
-            skipped = TARGET_LAWS[i:]
+            skipped = laws[i:]
             print(f"::warning::처리 시간 예산({TOTAL_BUDGET // 60}분)을 넘겨 남은 {len(skipped)}건은 다음 실행으로 미룹니다.", flush=True)
             break
         t0 = time.time()

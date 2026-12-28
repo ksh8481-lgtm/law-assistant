@@ -16,6 +16,8 @@ from job_store import JobStore
 import gemini_client
 import kcsc_live
 import overhead_rates
+import guides
+import price_check
 import qa_grounding
 import duty_text
 from law_linkify import (linkify_law_citations, extract_law_names_from_context,
@@ -1138,6 +1140,13 @@ def fetch_local_law_data(query, moleg_context):
         '지하안전법': '지하안전관리에관한특별법',
         '재난안전법': '재난및안전관리기본법',
         '건설폐기물법': '건설폐기물의재활용촉진에관한법률',
+        '중대재해처벌법': '중대재해처벌등에관한법률',
+        '산안법': '산업안전보건법',
+        '하도급법': '하도급거래공정화에관한법률',
+        '저수지댐법': '저수지ㆍ댐의안전관리및재해예방에관한법률',
+        '급경사지법': '급경사지재해예방에관한법률',
+        '도시침수방지법': '도시하천유역침수피해방지대책법',
+        '건설근로자법': '건설근로자의고용개선등에관한법률',
     }
     # 실제 질의에서는 "토지보상법에", "국토계획법상" 처럼 조사가 붙어 나오는 경우가
     # 대부분이라 완전 일치(kw == 약칭)로는 걸리지 않는다. 약칭이 키워드 안에
@@ -1333,7 +1342,7 @@ _LAW_TEXT_FOR_VERIFY_CACHE = {}
 
 def _verify_citation(item):
     """AI 법규 검토(law_review)가 인용한 법령 조항(law_name + article)이 로컬 법령
-    원문(data/laws/*.md, 62개)에 실제로 존재하는지 대조한다.
+    원문(data/laws/*.md)에 실제로 존재하는지 대조한다.
 
     law_review는 구글 검색 그라운딩에 의존하는데, 보고서 하나에 조항 인용이
     10~20개씩 나오다 보니 AI가 매 항목을 실제로 검색해 검증하지 않고 자체 지식
@@ -1354,7 +1363,7 @@ def _verify_citation(item):
     (로컬에 원문이 없는 법은 대조 자체가 불가능해 그대로 둔다.)
     """
     import re
-    law_name = (item.get('law_name') or '').strip()
+    law_name = re.sub(r'[·‧･・]', 'ㆍ', (item.get('law_name') or '').strip())      # 파일 이름의 가운뎃점은 ㆍ 하나로 맞춰 둔다
     article_field = (item.get('article') or '').strip()
     if not law_name or not article_field:
         return
@@ -1995,7 +2004,12 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
         moleg_context = f"[법제처 API 실시간 RAG 검색 결과 (MCP Agent)]\n{mcp_rag_context}"
         precedent_context = "" # Merged into moleg_context
         local_law_context = fetch_local_law_data(full_query_for_rag, moleg_context)
-        _t = _mark("로컬 법령 DB", _t)
+        guide = {'context': '', 'used': []}
+        try:
+            guide = guides.build(full_query_for_rag, laws=False)
+        except Exception as e:                                        # 지침을 못 읽어도 답변은 한다
+            print(f"부처 지침 고르기 실패: {type(e).__name__}")
+        _t = _mark("로컬 법령 DB·지침", _t)
         
         raw_text = text_content.strip()
         has_file = bool(file_obj_exists or file_text or uploaded_file)
@@ -2021,6 +2035,8 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
 
 [로컬 법령 데이터베이스 (조문 본문 및 별표/서식)]
 {local_law_context}
+
+{guide['context']}
 
 [특별 지시사항]
 1. [법제처 API 실시간 RAG 검색 결과]와 [로컬 법령 데이터베이스]를 최우선으로 인용하십시오. 특히 별표(Attached Tables)에 대한 질문은 로컬 데이터베이스의 내용을 바탕으로 상세히 설명하십시오. RAG에 포함된 하이퍼링크를 그대로 사용하세요.
@@ -2089,6 +2105,8 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
         final_result = annotate_unverified_citations(
             linkify_law_citations(verified_result, extract_law_names_from_context(mcp_rag_context), adm_infos))
         final_result += admrul_footer(final_result, adm_infos)
+        if guide['used']:
+            final_result += '\n\n' + guides.footer(guide['used'])
         _mark("후처리(링크·인용검증)", _t)
         print(f"[run_other_review] 단계별 소요(초): {_stage} / 합계 {round(_time.time() - _t0, 1)}")
         JOBS[job_id] = {
@@ -2472,6 +2490,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         consistency_md = ''
         standard_md = ''
         overhead = {'markdown': '', 'ai': ''}
+        unit_prices = {'markdown': '', 'ai': ''}
         try:
             if estimate_inputs or quantity_inputs:
                 _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
@@ -2487,6 +2506,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 제비율 대조 실패: {type(e).__name__}")
                     overhead = {'markdown': '- ⚠️ 제비율 대조 중 오류가 나 건너뛰었습니다. 제비율은 조달청 표로 직접 확인해 주세요.', 'ai': '(제비율 대조 실패. 요율을 기억으로 쓰지 마십시오.)'}
+                try:
+                    _dr_stage(job_id, "노임단가·표준시장단가를 공표된 값과 견주는 중입니다")
+                    unit_prices = price_check.analyze(estimate_inputs)
+                except Exception as e:
+                    print(f"[Design Review] 단가 대조 실패: {type(e).__name__}")
+                    unit_prices = {'markdown': '- ⚠️ 노임단가·표준시장단가 대조 중 오류가 나 건너뛰었습니다.', 'ai': '(단가 대조 실패. 단가를 기억으로 쓰지 마십시오)'}
             if drawing_inputs or quantity_inputs:
                 try:
                     drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
@@ -2537,6 +2562,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             kcsc = {'context': '(국가건설기준 원문을 받지 못했습니다. 기준 번호와 내용을 기억으로 쓰지 마십시오.)', 'used': [], 'names': None,
                     'note': '국가건설기준 원문을 받는 중 오류가 나 넣지 못했습니다'}
         kcsc_context += kcsc['context']
+        if unit_prices['ai']:
+            kcsc_context += "\n\n=== [노임단가·표준시장단가 대조 - 프로그램 계산] ===\n" + unit_prices['ai']
 
         guideline_context = ""
         try:
@@ -2544,6 +2571,13 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             guideline_context = build_guideline_context_for_llm()
         except Exception as e:
             print(f"[Design Review] guideline_store 로드 실패: {e}")
+
+        guide = {'context': '', 'used': []}
+        try:
+            guide = guides.build(' '.join([extracted_text_combined, additional_notes] + [n for v in filenames_by_category.values() for n in v]), project_name)
+            guideline_context += '\n\n' + guide['context'] if guide['context'] else ''
+        except Exception as e:                                        # 지침을 못 읽어도 검토는 계속한다
+            print(f"[Design Review] 부처 지침 고르기 실패: {type(e).__name__}")
 
         # 모델은 gemini_client에 고정된 순서(기본 pro -> flash)로 시도한다.
 
@@ -2717,13 +2751,16 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         if not ai_result.startswith("🔴 [오류]"):
-            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', standard_md]))
+            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', unit_prices['markdown'], guide['context'], standard_md]))
+            final_text += '\n\n' + guides.footer(guide['used']) if guide['used'] else ''
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if overhead['markdown']:
             front.append("## 💰 제비율·법정 경비 대조 (프로그램 계산)\n\n" + overhead['markdown'])
+        if unit_prices['markdown']:
+            front.append("## 👷 노임단가·표준시장단가 대조 (프로그램 계산)\n\n" + unit_prices['markdown'])
         if earthwork_md:
             front.append(earthwork_md)
         if xsection_md:
@@ -2823,7 +2860,7 @@ def api_design_review():
 def api_list_guidelines():
     try:
         from guideline_store import list_guidelines
-        return jsonify({"success": True, "data": list_guidelines()})
+        return jsonify({"success": True, "data": list_guidelines() + guides.listing()})
     except Exception as e:
         return jsonify({"success": False, "message": str(e), "data": []})
 
