@@ -18,6 +18,7 @@ import kcsc_live
 import overhead_rates
 import guides
 import price_check
+import report_date
 import unit_cost_check
 import qa_grounding
 import duty_text
@@ -2706,10 +2707,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         - 이 표에 없는 항목은 프로그램이 대조하지 않은 것입니다. 맞다고 확인된 것처럼 쓰지 마십시오.
         """
 
+        review_day = report_date.today()
         prompt = f"""
         [공사 기본 정보]
         - 공사명: {project_name}
         - 공종 분야: {project_domain}
+        - 검토 일자(오늘): {review_day} (보고서의 검토 일자는 이 날짜로만 쓰십시오)
         - 집중 검토 모드: {', '.join(review_modes)}
         - 추가 질의 사항: {additional_notes or '없음'}
 
@@ -2757,7 +2760,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             # SDK로 실행되어 법조항 번호를 AI 기억에만 의존해 답하므로, 여기서 실제 조문을
             # 검색해 검증/수정한다.
             _dr_stage(job_id, "보고서의 법 조항 인용을 실제 조문과 대조하는 중입니다")
-            ai_result = verify_law_citations_via_search(ai_result)
+            ai_result = report_date.fix(verify_law_citations_via_search(ai_result), review_day)
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         if not ai_result.startswith("🔴 [오류]"):

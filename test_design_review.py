@@ -158,6 +158,18 @@ class DesignReviewFlowTests(FlowBase):
         finally:
             appmod.overhead_rates.analyze = orig
 
+    def test_review_date_is_today_not_a_guess(self):
+        orig = appmod.report_date.today
+        appmod.report_date.today = lambda: '2030년 1월 2일'
+        try:
+            self.ai_text = '**검토 일자 :** 2026년 4월\n\n## AI 의견'
+            res = self.run_review(self.files())['result']
+        finally:
+            appmod.report_date.today = orig
+        self.assertIn('검토 일자(오늘): 2030년 1월 2일', self.prompts[0])
+        self.assertIn('**검토 일자 :** 2030년 1월 2일', res)
+        self.assertNotIn('2026년 4월', res)
+
     def test_unit_cost_check_goes_to_report_and_prompt(self):
         orig = appmod.unit_cost_check.analyze
         appmod.unit_cost_check.analyze = lambda inputs: {'markdown': '시험 산근 표', 'ai': '시험 산근 AI'}
