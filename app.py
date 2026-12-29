@@ -18,6 +18,7 @@ import kcsc_live
 import overhead_rates
 import guides
 import price_check
+import unit_cost_check
 import qa_grounding
 import duty_text
 from law_linkify import (linkify_law_citations, extract_law_names_from_context,
@@ -2491,6 +2492,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         standard_md = ''
         overhead = {'markdown': '', 'ai': ''}
         unit_prices = {'markdown': '', 'ai': ''}
+        unit_costs = {'markdown': '', 'ai': ''}
         try:
             if estimate_inputs or quantity_inputs:
                 _dr_stage(job_id, "내역서·물량산출서를 프로그램으로 검산·대조하는 중입니다")
@@ -2512,6 +2514,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 단가 대조 실패: {type(e).__name__}")
                     unit_prices = {'markdown': '- ⚠️ 노임단가·표준시장단가 대조 중 오류가 나 건너뛰었습니다.', 'ai': '(단가 대조 실패. 단가를 기억으로 쓰지 마십시오)'}
+                try:
+                    _dr_stage(job_id, "단가산출서(산근)의 계산과 품셈 번호를 점검하는 중입니다")
+                    unit_costs = unit_cost_check.analyze(estimate_inputs)
+                except Exception as e:
+                    print(f"[Design Review] 산근 점검 실패: {type(e).__name__}")
+                    unit_costs = {'markdown': '- ⚠️ 단가산출서(산근) 점검 중 오류가 나 건너뛰었습니다.', 'ai': '(산근 점검 실패. 품셈 번호와 품을 기억으로 쓰지 마십시오)'}
             if drawing_inputs or quantity_inputs:
                 try:
                     drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
@@ -2564,6 +2572,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         kcsc_context += kcsc['context']
         if unit_prices['ai']:
             kcsc_context += "\n\n=== [노임단가·표준시장단가 대조 - 프로그램 계산] ===\n" + unit_prices['ai']
+        if unit_costs['ai']:
+            kcsc_context += "\n\n=== [단가산출서(산근) 점검 - 프로그램 계산] ===\n" + unit_costs['ai']
 
         guideline_context = ""
         try:
@@ -2751,7 +2761,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         final_text = annotate_unverified_citations(linkify_law_citations(ai_result))
         if not ai_result.startswith("🔴 [오류]"):
-            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', unit_prices['markdown'], guide['context'], standard_md]))
+            final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', unit_prices['markdown'], unit_costs['markdown'], guide['context'], standard_md]))
             final_text += '\n\n' + guides.footer(guide['used']) if guide['used'] else ''
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
@@ -2761,6 +2771,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             front.append("## 💰 제비율·법정 경비 대조 (프로그램 계산)\n\n" + overhead['markdown'])
         if unit_prices['markdown']:
             front.append("## 👷 노임단가·표준시장단가 대조 (프로그램 계산)\n\n" + unit_prices['markdown'])
+        if unit_costs['markdown']:
+            front.append("## 🧾 단가산출서(산근) 점검: 계산, 소규모 공사, 품셈 번호 (프로그램 계산)\n\n" + unit_costs['markdown'])
         if earthwork_md:
             front.append(earthwork_md)
         if xsection_md:
