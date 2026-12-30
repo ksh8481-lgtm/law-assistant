@@ -172,12 +172,12 @@ class DesignReviewFlowTests(FlowBase):
 
     def test_unit_cost_check_goes_to_report_and_prompt(self):
         orig = appmod.unit_cost_check.analyze
-        appmod.unit_cost_check.analyze = lambda inputs: {'markdown': '시험 산근 표', 'ai': '시험 산근 AI'}
+        appmod.unit_cost_check.analyze = lambda inputs, text='': {'markdown': '시험 산근 표', 'ai': '시험 산근 AI'}
         try:
             self.assertNotIn('시험 산근', self.run_review(self.files())['result'])
             self.assertIn('시험 산근 표', self.run_review(self.files(), modes='["cost"]')['result'])
             self.assertIn('시험 산근 AI', self.prompts[-1])
-            appmod.unit_cost_check.analyze = lambda inputs: 1 / 0
+            appmod.unit_cost_check.analyze = lambda inputs, text='': 1 / 0
             d = self.run_review(self.files(), modes='["cost"]')
             self.assertEqual(d['status'], 'completed')
             self.assertIn('산근) 점검 중 오류', d['result'])
