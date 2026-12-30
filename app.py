@@ -2517,7 +2517,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     unit_prices = {'markdown': '- ⚠️ 노임단가·표준시장단가 대조 중 오류가 나 건너뛰었습니다.', 'ai': '(단가 대조 실패. 단가를 기억으로 쓰지 마십시오)'}
                 try:
                     _dr_stage(job_id, "단가산출서(산근)의 계산과 품셈 번호를 점검하는 중입니다")
-                    unit_costs = unit_cost_check.analyze(estimate_inputs)
+                    unit_costs = unit_cost_check.analyze(estimate_inputs, f'{project_name} {extracted_text_combined}')
                 except Exception as e:
                     print(f"[Design Review] 산근 점검 실패: {type(e).__name__}")
                     unit_costs = {'markdown': '- ⚠️ 단가산출서(산근) 점검 중 오류가 나 건너뛰었습니다.', 'ai': '(산근 점검 실패. 품셈 번호와 품을 기억으로 쓰지 마십시오)'}

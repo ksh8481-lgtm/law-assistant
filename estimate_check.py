@@ -494,6 +494,42 @@ def check_estimate(tables):
     return findings
 
 
+INCLUDED_RE = re.compile(r'([가-힣][가-힣,·및/+ ]*?)\s*포함')
+
+
+def find_included(tables):
+    """'쌓기(만들기 포함)'라고 적은 줄과 '…만들기' 줄이 한 내역서에 따로 있는 것 -> [{'sheet','row','name','spec','work','other': 줄}]. 두 번 센 것인지는 사람이 본다."""
+    out = []
+    for t in tables:
+        if _is_unit_cost_sheet(t['sheet']):
+            continue
+        rows = [r for r in t['rows'] if not r['is_total'] and r['name'] and r['qty'] and (any((r['price'] or {}).values()) or any((r['amount'] or {}).values()))]
+        for r in rows:
+            full = norm_text(r['name'])
+            works = {norm_text(w) for m in INCLUDED_RE.finditer(f'{r["name"]} | {r["spec"]}') if not re.search(r'[미불]\s*$', m.group(1)) for w in re.split(r'[,·/+ ]|및', m.group(1))}
+            for w in sorted(x for x in works if len(x) >= 2):
+                for o in rows:
+                    name = norm_text(o['name'])
+                    thing = norm_text(re.sub(r'\([^)]*\)', '', o['name'])).replace(w, '', 1)      # '포대만들기' - '만들기' = '포대'
+                    if o is not r and w in name and len(thing) >= 2 and full.startswith(thing) and '포함' not in name + norm_text(o['spec']):
+                        out.append({'sheet': t['sheet'], 'row': r['row'], 'name': r['name'], 'spec': r['spec'], 'qty': r['qty'], 'unit': r['unit'], 'work': w, 'other': o})
+    return out
+
+
+def find_swapped(pairs):
+    """짝지은 항목 가운데 두 줄의 수량이 서로 바뀐 것: 가의 내역서 수량 = 나의 산출서 수량이고 나의 내역서 수량 = 가의 산출서 수량 -> [(가, 나)]"""
+    def same(p, q):                                                 # p 의 내역서 수량과 q 의 산출서 수량
+        return _qty_equal(p['qty_est'], q['qty_qty']) or _is_rounding({**p, 'qty_qty': q['qty_qty'], 'diff': p['qty_est'] - q['qty_qty'],
+                                                                      'diff_pct': (p['qty_est'] - q['qty_qty']) / (max(abs(p['qty_est']), abs(q['qty_qty'])) or 1.0) * 100.0})
+    pairs = [p for p in pairs if not same(p, p)]
+    out = []
+    for i, a in enumerate(pairs):
+        for b in pairs[i + 1:]:
+            if norm_text(a['unit_est']) == norm_text(b['unit_est']) and same(a, b) and same(b, a):
+                out.append((a, b))
+    return out
+
+
 def estimate_coverage(tables):
     """검산이 실제로 얼마나 가능했는지(열을 못 찾아 검산하지 못한 것을 '이상 없음'으로 오해하지 않게)."""
     rows = line_checked = sum_checked = 0
@@ -1135,6 +1171,7 @@ def analyze(estimate_paths, quantity_paths):
         if est_tables:
             result['estimate_findings'] = check_estimate(est_tables)
             result['coverage'] = estimate_coverage(est_tables)
+            result['included'] = find_included(est_tables)
         if est_tables and qty_tables:
             result['compare'] = compare_quantities(est_tables, qty_tables)
     except Exception as e:
@@ -1184,6 +1221,13 @@ def to_markdown(res, limit=LIST_LIMIT):
                 lines.append(f'| {x["kind"]} | {_md_cell(x["sheet"])} {x["row"]}행 | {_md_cell(nm)} | {_md_cell(x["detail"])} |')
             if len(f) > limit:
                 lines.append(f'\n(위는 앞의 {limit}건이고, 같은 종류의 지적이 {len(f) - limit}건 더 있습니다.)')
+    if res.get('included'):
+        lines += ['', '"포함"이라고 적힌 작업이 따로 또 있는 항목(두 번 센 것인지 단가 내용을 확인하십시오):', '', '| 시트/행 | 품명(규격) | 포함된 작업 | 따로 있는 줄 | 따로 있는 줄의 금액 |', '|---|---|---|---|--:|']
+        for x in res['included'][:limit]:
+            o = x['other']
+            lines.append(f'| {_md_cell(x["sheet"])} {x["row"]}행 | {_md_cell(x["name"])} ({_md_cell(x["spec"])}) {fmt(x["qty"])}{_md_cell(x["unit"])} | {_md_cell(x["work"])} | 🟡 {o["row"]}행 {_md_cell(o["name"])} {fmt(o["qty"])}{_md_cell(o["unit"])} | {fmt(o["amount"].get("합계"))} |')
+        if len(res['included']) > limit:
+            lines.append(f'\n(앞의 {limit}개만 표시, {len(res["included"]) - limit}개 더 있음)')
     # 2) 물량산출서 대조
     c = res['compare']
     if c is not None:
@@ -1209,6 +1253,12 @@ def to_markdown(res, limit=LIST_LIMIT):
             names = ', '.join(f'{q["name"]} {fmt(q["qty"])}{q["unit"]}({q["where"]}, 뺀 시트: {"·".join(n.strip() for n in q["copied"][:3])})' for q in c['copied'][:6])
             more = f' 외 {len(c["copied"]) - 6}개' if len(c['copied']) > 6 else ''
             lines.append(f'- 참고: 같은 수량이 한 파일의 집계 시트와 다른 시트에 똑같이 있어 옮겨 적은 것으로 보고 **한 번만 센** 항목: {_md_cell(names)}{more}. 서로 다른 물량이면 더해야 하니 확인하세요.')
+        swapped = find_swapped(c['diff'] + c['spec_diff'] + c['similar'])
+        if swapped:
+            lines += ['', '🟡 두 항목의 수량이 **서로 바뀐 것으로 보임**(원본 확인 필요):', '', '| 품명(규격) | 단위 | 내역서 | 물량산출서 | 위치 |', '|---|---|---|---|---|']
+            for p in [p for pair in swapped[:limit] for p in pair]:
+                nm = p['name'] + (f' ({p["spec"]})' if p['spec'] else '')
+                lines.append(f'| {_md_cell(nm)} | {_md_cell(p["unit_est"])} | {fmt(p["qty_est"])} | {fmt(p["qty_qty"])} | 내역서 {_md_cell(p["where_est"])} / 산출서 {_md_cell(p["where_qty"])} |')
         if c['diff']:
             rows = sorted(c['diff'], key=lambda p: -abs(p['diff_pct']))
             lines += ['', '수량 차이(차이율 큰 순):', '', '| 품명(규격) | 단위 | 내역서 | 물량산출서 | 차이 | 위치 |', '|---|---|---|---|---|---|']

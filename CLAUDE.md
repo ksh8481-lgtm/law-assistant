@@ -43,10 +43,11 @@ Codex(OpenAI)는 **읽기 전용 검토 전용**이다. 이 컴퓨터(Windows)�
 - 시험: `python test_*.py` (예: `python test_tomok_3d.py`). 법제처 접속 시험을 건너뛰려면 `SKIP_ONLINE_TESTS=1`
 - 운영 주소: https://port-0-law-assistant-mpgbhts4cec2050f.sel3.cloudtype.app/
 
-## 지금 진행 상황 (마지막 갱신: 2026-12-29)
+## 지금 진행 상황 (마지막 갱신: 2026-12-30)
 ### 최근 완료
+- **2026-12-30**: 소규모 공사 추가 금액(경남 기준·표준품셈, `small_standard.py`), 두 번 든 작업·뒤바뀐 수량 찾기(`estimate_check.py`의 `find_included`·`find_swapped`, `docs/작업기록/2026-12-30_소규모-추가금액과-중복·뒤바뀜-찾기.md`) → 브랜치 `claude/small-works-amount`, PR 병합·배포 대기.
 - **2026-12-29**: 설계도서 검토 AI 의견의 검토 일자를 오늘 날짜로 고침(`report_date.py`) → PR #33 병합·운영 배포·확인(✅).
-- **2026-12-29**: 단가산출서(산근) 점검(보고서 🧾, `unit_cost_check.py`, `data/pumsem_index.json`, `docs/작업기록/2026-12-29_산근-점검.md`): 계산식 검산, 소규모 공사 찾기, 품셈 번호 확인 → PR #32 병합·운영 배포·확인(✅). 소규모 규정(공통 1-2-9)은 읽는 방법이 둘로 갈려 **부족액을 앱이 계산하지 않는다**(사용자 결정 대기). 새 품셈이 나오면 `tools/build_pumsem_index.py`로 목차를 다시 만들 것.
+- **2026-12-29**: 단가산출서(산근) 점검(보고서 🧾, `unit_cost_check.py`, `data/pumsem_index.json`, `docs/작업기록/2026-12-29_산근-점검.md`): 계산식 검산, 소규모 공사 찾기, 품셈 번호 확인 → PR #32 병합·운영 배포·확인(✅). 새 품셈이 나오면 `tools/build_pumsem_index.py`로 목차를 다시 만들 것.
 - **2026-12-28**: 인용 검사의 틀린 경고 정리(지침 인용문, ㎥/세제곱미터, 부칙 제N조)와 바뀐 조문의 부칙 기한 표시(`citation_check.py`, `guides.py`의 `addenda_for`, `law_linkify.py`, `docs/작업기록/2026-12-28_틀린-경고-정리와-부칙-기한.md`) → PR #31 병합·운영 배포·확인(✅).
 - **2026-12-28**: 부처 지침이 옛것일 때 현행 법령을 우선하도록 수정(`guides.py`의 `BASE_LAWS`·`changed_articles`, `docs/작업기록/2026-12-28_지침보다-현행-법령-우선.md`) → PR #30 병합·운영 배포·확인(✅). 지침을 새로 넣으면 `BASE_LAWS`에 근거 법령도 적을 것.
 - **2026-12-28**: 기준 93개 넣기(`crawler.py` 법령·고시 89개, `guides.py` 부처 지침 31개, `price_check.py` 노임·표준시장단가 대조, `docs/작업기록/2026-12-28_기준-93개-넣기.md`) → 브랜치 `claude/more-laws`, PR #29 병합·운영 배포·확인(✅). 남은 것: 19·56번 PDF와 표준품셈 PDF는 사용자에게 받기.

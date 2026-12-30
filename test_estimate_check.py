@@ -894,6 +894,34 @@ class SideBySideAndSupplyTests(Base):
         self.assertNotEqual(ec.norm_text('TYPE-Ⅱ'), ec.norm_text('TYPE-3'))
 
 
+class SwappedAndIncludedTests(Base):
+    PRICED = ['품명', '규격', '단위', '수량', '단가', '금액']
+
+    def run_pair(self, est, qty):
+        a, b = self.path('e.xlsx'), self.path('q.xlsx')
+        make_xlsx(a, {'내역서': [self.PRICED] + est})
+        make_xlsx(b, {'집계': [['품명', '규격', '단위', '수량']] + qty})
+        return ec.analyze([{'path': a, 'name': 'e.xlsx'}], [{'path': b, 'name': 'q.xlsx'}])['markdown']
+
+    def test_swapped_quantities(self):
+        est = [['가상도색', '가형', 'm2', 12.3, 100, 1230], ['가상도색', '나형', 'm2', 45.6, 200, 9120], ['가상배수', '', 'm', 7, 10, 70]]
+        self.assertIn('서로 바뀐', self.run_pair(est, [['가상도색', '가형', 'm2', 45.6], ['가상도색', '나형', 'm2', 12.31], ['가상배수', '', 'm', 7]]))      # 반올림 차이는 같은 수량
+        self.assertNotIn('서로 바뀐', self.run_pair(est, [['가상도색', '가형', 'm2', 45.6], ['가상도색', '나형', 'm2', 20], ['가상배수', '', 'm', 7]]))
+        self.assertNotIn('서로 바뀐', self.run_pair(est, [['가상도색', '가형', 'm2', 12.3], ['가상도색', '나형', 'm2', 45.6], ['가상배수', '', 'm', 7]]))
+
+    def included(self, *names):
+        a = self.path('i.xlsx')
+        make_xlsx(a, {'내역서': [self.PRICED] + [[n, s, 'EA', 5, 100, 500] for n, s in names]})
+        return [(x['row'], x['work'], x['other']['row']) for x in ec.find_included(ec.load_tables(a)[0])]
+
+    def test_included_work_listed_again(self):
+        self.assertEqual(self.included(('가상포대 만들기', ''), ('가상포대쌓기 및 헐기', '0.7㎥(만들기 포함)')), [(3, '만들기', 2)])
+        self.assertEqual(self.included(('가상관 부설', '터파기, 운반 포함'), ('가상관 운반', '')), [(2, '운반', 3)])
+        for other in (('다른포대 만들기', ''), ('만들기', ''), ('가상포대 만들기', '운반포함')):
+            self.assertEqual(self.included(('가상포대쌓기', '(만들기 포함)'), other), [], other)
+        self.assertEqual(self.included(('가상포대쌓기', '(만들기 미포함)'), ('가상포대 만들기', '')), [])
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
 

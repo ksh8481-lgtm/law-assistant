@@ -82,6 +82,11 @@ class SmallTest(unittest.TestCase):
         got = u.small_works([a, b, c], self.refs((1, 30, 'm3'), (1, 30, 'm3'), (2, 25, 'm3'), (3, 10, 'm3')))
         self.assertEqual([(r['block']['no'], round(r['days'], 2), round(r['group'], 2)) for r in got], [(1, 0.6, 1.1), (2, 0.5, 1.1), (3, 0.2, 0.2)])
         self.assertEqual(got[0]['cost'], 9000)
+        self.assertEqual([(r['members'], r['sure']) for r in got], [(2, True), (2, True), (1, True)])
+        two = block('Qd = 50 ㎥/일', 'Qd = 80 ㎥/일')
+        self.assertEqual([(r['daily'], r['sure']) for r in u.small_works([two], self.refs((1, 10, 'm3')))], [(50, False)])
+        self.assertEqual([r['most'] for r in u.small_works([two], self.refs((1, 60, 'm3')))], [80])      # 50이면 1.2일, 80이면 0.75일: 빼지 않는다
+        self.assertEqual(u.small_works([two], self.refs((1, 90, 'm3'))), [])
 
     def test_exactly_one_day_or_other_unit_is_not_small(self):
         a = block('Q = 100 ㎥/일 / 8 hr = 12.5 ㎥/hr')
@@ -129,9 +134,19 @@ class FileTest(unittest.TestCase):
     def test_report(self):
         with tempfile.TemporaryDirectory() as d:
             r = u.analyze([{'path': self.book(d), 'name': '가상.xlsx'}])
-        for x in ('산근 1개를 읽었습니다', '1곳이 다릅니다', '| 노무비 | 200 | 🟡 250 | 내역서 2행 |', '| 300 m2 | 1,000 | 0.30 | 0.30 | 75,000 | 🟡 하루치의 절반 이하 |', '복합 공종이면 적용하지 않습니다', '2025년 1개'):
+        for x in ('산근 1개를 읽었습니다', '1곳이 다릅니다', '| 노무비 | 200 | 🟡 250 | 내역서 2행 |', '| 300 m2 | 1,000 | 0.30 | 0.30 | 75,000 | 75,000 | 75,000 |', '복합 공종이면 이 할증을 적용하지 않습니다', '적용 대상인지 확인이 필요합니다', '2025년 1개'):
             self.assertIn(x, r['markdown'])
-        self.assertIn('부족액을 계산해 적지 마십시오', r['ai'])
+        self.assertIn('추가 금액을 새로 계산하지 마십시오', r['ai'])
+
+    def test_total_cost_in_another_file_decides_the_scope(self):
+        with tempfile.TemporaryDirectory() as d:
+            files = [{'path': self.book(d), 'name': '가상.xlsx'}]
+            for supply, want in ((100_000_000, '적용 대상으로 보입니다'), (300_000_000, '적용 대상이 아닌 것으로 보여')):
+                p = os.path.join(d, 'cost.xlsx')
+                make_xlsx(p, {'원가계산서': [['1. 공 급 가 액', supply], ['2. 부 가 가 치 세', supply * 0.1], ['3. 관급자재대', 5_000_000], ['4. 총 공 사 비', supply * 1.1 + 5_000_000]]})
+                md = u.analyze(files + [{'path': p, 'name': '원가.xlsx'}], '경상남도 가상공사')['markdown']
+                self.assertIn(want, md)
+                self.assertEqual('경남 기준 추가' in md, supply < 200_000_000)
 
     def test_repeated_numbers_are_not_paired(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,8 +1,7 @@
 """내역서 엑셀의 단가산출서(산근)를 점검한다(프로그램 계산, AI 를 쓰지 않는다).
 
 1. 산근 검산: 줄마다 적힌 식의 계산, 항목 합과 '계', '계'와 내역서·목록표의 단가.
-2. 소규모 공사 찾기: 전체 수량이 산근에 적힌 하루 시공량보다 적은 공종. 표준품셈 공통 1-2-9(소규모)를 볼 곳만 알리고 금액은 정하지 않는다
-   (규정을 읽는 방법이 갈리고, 복합 공종이면 적용하지 않기 때문이다).
+2. 소규모 공사 찾기: 전체 수량이 산근에 적힌 하루 시공량보다 적은 공종. 경남 기준과 표준품셈으로 추가 금액을 계산한다(small_standard.py).
 3. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
 """
 import ast
@@ -239,39 +238,41 @@ def check_total(block):
 
 
 # ---------- 소규모 공사 ----------
-def daily_output(block, unit):
-    """산근에 적힌 하루 시공량 가운데 내역서 수량과 단위가 같은 것. 여럿이면 가장 작은 것(일수를 길게 봐서 덜 지적한다)."""
+def daily_outputs(block, unit):
+    """산근에 적힌 하루 시공량 가운데 내역서 수량과 단위가 같은 것(작은 것부터). 일수는 가장 작은 것으로 본다(길게 봐서 덜 지적한다)."""
     got = []
     for _, text, vals in block['lines']:
         if '기준시공량' in squeeze(text):
             continue
         for rx in DAILY:
             got += [float(m.group(1).replace(',', '')) for m in rx.finditer(text) if unit_of(m.group(2)) == unit]
-    got = [x for x in got if x > 1]
-    return min(got) if got else None
+    return sorted({x for x in got if x > 1})
 
 
 def small_works(blocks, refs):
-    """-> [{'block','qty','unit','daily','days','group','cost'}]. group 은 같은 품셈 절을 쓴 공종의 일수 합(규정 ③)."""
-    rows, groups = [], {}
+    """-> [{'block','qty','unit','daily','days','group','members','sure','cost'}]. group 은 같은 품셈 절을 쓴 공종의 일수 합(규정 ③), members 는 그 공종 수,
+    sure 는 하루 시공량이 하나로 정해지는지, most 는 적힌 것 중 가장 큰 하루 시공량."""
+    rows, groups, members = [], {}, {}
     for b in blocks:
         mine = [r for r in refs.get(b['no'], []) if not r['list'] and r['qty'] and r['qty'] > 0]
         units = {r['unit'] for r in mine}
         if not mine or len(units) != 1 or None in units:
             continue
         unit = units.pop()
-        daily = daily_output(b, unit)
-        if not daily:
+        found = daily_outputs(b, unit)
+        if not found:
             continue
+        daily = found[0]
         qty = sum(r['qty'] for r in mine)
         cites = [c for c in citations(b)['sections'] if not (c[0] == '공통' and c[1].startswith('8-'))]
         key = cites[0] if cites else ('', b['no'])
-        rows.append({'block': b, 'qty': qty, 'unit': unit, 'daily': daily, 'days': qty / daily, 'key': key,
+        rows.append({'block': b, 'qty': qty, 'unit': unit, 'daily': daily, 'days': qty / daily, 'key': key, 'sure': len(found) == 1, 'most': found[-1],
                      'cost': sum(((r['price'].get('노무비') or 0) + (r['price'].get('경비') or 0)) * r['qty'] for r in mine)})
         groups[key] = groups.get(key, 0) + qty / daily
+        members[key] = members.get(key, 0) + 1
     for r in rows:
-        r['group'] = groups[r['key']]
-    return [r for r in rows if r['days'] < 1]
+        r['group'], r['members'] = groups[r['key']], members[r['key']]
+    return [r for r in rows if r['qty'] / r['most'] < 1]                   # 하루 시공량이 여럿이면 가장 큰 것으로도 하루가 안 될 수 있는 것은 빼지 않는다
 
 
 # ---------- 품셈 인용 ----------
@@ -375,7 +376,7 @@ def _more(n):
     return [f'- 이 밖에 {n - MAX_LIST}개가 더 있습니다.'] if n > MAX_LIST else []
 
 
-def report(blocks, refs, tag=''):
+def report(blocks, refs, tag='', costs=(), text=''):
     """한 내역서의 산근 점검 결과 -> 보고서 줄"""
     ok, bad, rates, unread, totals, skipped, prices, compared = 0, [], [], 0, [], 0, [], 0
     for b in blocks:
@@ -410,15 +411,9 @@ def report(blocks, refs, tag=''):
         L += ['', '| 산근 | 비목 | 산근 단가 | 내역서 단가 | 위치 |', '|---|---|--:|--:|---|'] + [f"| {_name(b)} | {k} | {x:,.0f} | 🟡 {y:,.0f} | {_cell(r['where'])} |" for b, r, d in prices[:MAX_LIST] for k, (x, y) in d.items()] + _more(len(prices))
 
     small = small_works(blocks, refs)
-    look, out = [r for r in small if r['group'] < 1], [r for r in small if r['group'] >= 1]
     if small:
-        L += ['', f'**소규모 공사 찾기**{tag}', '', f'- 전체 수량이 하루 시공량보다 적은 공종이 {len(small)}개입니다. 맨 앞에 같은 품셈 번호를 적은 산근끼리 일수를 더해도 1일이 안 되는 것은 {len(look)}개입니다.']
-        if look:
-            L += ['', '| 산근 | 전체 수량 | 하루 시공량 | 일수 | 같은 번호 일수 합 | 노무비+경비(원) | 살펴볼 점 |', '|---|--:|--:|--:|--:|--:|---|']
-            L += [f"| {_name(r['block'])} | {r['qty']:,.10g} {r['unit']} | {r['daily']:,.10g} | {r['days']:.2f} | {r['group']:.2f} | {r['cost']:,.0f} | 🟡 {'하루치의 절반 이하' if r['group'] <= 0.5 else '하루 미만'} |" for r in sorted(look, key=lambda r: -r['cost'])[:MAX_LIST]] + _more(len(look))
-        if out:
-            L += ['', f"- 같은 품셈 번호를 적은 공종과 합쳐 1일 이상이라 뺀 것: 산근 {', '.join(str(r['block']['no']) for r in out)}"]
-        L += ['', '표준품셈 공통 1-2-9(소규모, 2025년 하반기판부터의 번호)를 적용할지 확인하십시오. 앞뒤 공종과 이어서 하는 복합 공종이면 적용하지 않습니다. 적용 방법(하루 시공량을 절반으로 볼지, 최소 반나절·하루치를 줄지)에 따라 금액이 달라져 프로그램이 부족액을 정하지 않습니다.']
+        import small_standard
+        L += ['', f'**소규모 공사 추가 금액**{tag}', '', f'- 전체 수량이 하루 시공량보다 적은 공종이 {len(small)}개입니다.'] + small_standard.lines(small, costs, text, _name, _cell, MAX_LIST)
 
     c = check_citations(blocks)
     if c['cited'] or c['years']:
@@ -445,10 +440,11 @@ def report(blocks, refs, tag=''):
     return L
 
 
-def analyze(estimate_inputs):
-    """-> {'markdown': 보고서에 붙일 글, 'ai': AI 에 줄 글}. 단가산출서가 없으면 둘 다 ''."""
+def analyze(estimate_inputs, text=''):
+    """-> {'markdown': 보고서에 붙일 글, 'ai': AI 에 줄 글}. 단가산출서가 없으면 둘 다 ''. text 는 경남 공사인지 볼 글(프로젝트명과 서류의 글)이다."""
+    import small_standard
     import estimate_check as ec
-    L, notes = [], []
+    L, notes, books, costs, words = [], [], [], [], [text]
     files = [p for p in estimate_inputs if (p.get('name') or p['path']).lower().endswith(('.xlsx', '.xlsm'))]
     for p in files:
         name = p.get('name') or os.path.basename(p['path'])
@@ -459,6 +455,9 @@ def analyze(estimate_inputs):
                 if got and cut:
                     notes.append(f'"{_cell(name)}"의 시트 "{_cell(sheet)}"는 줄이 많아 앞부분만 점검했습니다')
                 blocks += got
+                t = small_standard.read_totals(sheet, rows)
+                costs += [t] if t else []
+                words += [v for _, row in rows[:10] for v in row.values() if isinstance(v, str)]      # 표지·제목
                 for r in ([] if got else read_refs(sheet, rows)):
                     refs.setdefault(r['no'], []).append(r)
             if not blocks:
@@ -466,7 +465,13 @@ def analyze(estimate_inputs):
             if len({b['no'] for b in blocks}) != len(blocks):              # 공구마다 번호가 새로 시작하면 내역서 줄과 짝지을 수 없다
                 refs = {}
                 notes.append(f'"{_cell(name)}"에 같은 산근 번호가 여러 번 나와, 내역서 단가·수량과는 견주지 않았습니다')
-            L += ([''] if L else []) + report(blocks, refs, f' ({_cell(name)})' if len(files) > 1 else '')
+            books.append((name, blocks, refs))
+        except Exception as e:
+            print(f'[Unit Cost] {type(e).__name__}')
+            notes.append(f'내역서 "{_cell(name)}"의 단가산출서를 점검하는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
+    for name, blocks, refs in books:                                        # 원가계산서가 다른 파일에 있을 수 있어 모두 읽은 뒤 쓴다
+        try:
+            L += ([''] if L else []) + report(blocks, refs, f' ({_cell(name)})' if len(files) > 1 else '', costs, ' '.join(words))
         except Exception as e:
             print(f'[Unit Cost] {type(e).__name__}')
             notes.append(f'내역서 "{_cell(name)}"의 단가산출서를 점검하는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
@@ -474,4 +479,4 @@ def analyze(estimate_inputs):
         return {'markdown': '', 'ai': ''}
     L += ([''] if L and notes else []) + [f'- ⚠️ {n}' for n in notes]
     md = '\n'.join(L)
-    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 부족액을 계산해 적지 마십시오.'}
+    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 추가 금액을 새로 계산하지 마십시오. 경남 기준이 "확인이 필요합니다"로 나왔으면 적용 대상이라고 단정하지 마십시오.'}
