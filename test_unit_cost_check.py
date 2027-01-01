@@ -250,5 +250,86 @@ class SpreadTest(unittest.TestCase):
         self.assertNotIn('소규모 공사 추가 금액**', md)
 
 
+def made(no, title, *lines, spread=True):
+    """지어낸 산근. 줄은 글만 있고 금액 칸은 비었다."""
+    return {'no': no, 'title': title, 'spread': spread, 'row': 1, 'price': {}, 'lines': [(i + 2, t, {k: None for k in u.PARTS}) for i, t in enumerate(lines)]}
+
+
+class CompareTest(unittest.TestCase):
+    c = u.unit_cost_compare
+
+    def odd(self, *lines, title='가상운반', **k):
+        return [(x[1], x[2], x[3]) for x in self.c.conditions(made(1, title, *lines, **k))['odd']]
+
+    def sea(self, no, l1='0.2', e='0.8', labor='100,000', job='150,000'):
+        return made(no, f'가상운반(규격{no})', '가 .시공조건', f'2. 대기장소에서 현장까지 거리: L1 = {l1} km', '4. 운반속도', f'V1 = 5. km / hr {{적재시}} E = {e} {{해상}}',
+                     '나 . 가상예인 ( 예선 (100kW) )', 'Q = 2. × 10. = 20. 개 / hr', f'노무비 : {labor} ÷ 20. = 5,000.', f'보통인부 {job} × 0.01 = 1,500.')
+
+    def test_finds_the_one_that_differs(self):
+        r = self.c.compare([self.sea(1), self.sea(2), self.sea(3, l1='5.'), self.sea(4)])
+        self.assertEqual([(s[0], s[1], s[2], [(v, [i for i, _ in w]) for v, w in s[4]], s[5]) for s in r['steps']], [('시공조건', 'L1', 'km', [('0.2', [0, 1, 3]), ('5', [2])], True)])
+        self.assertEqual((r['costs'], r['odd'], r['keys'], r['shared']), ([], [], 3, 2))
+
+    def test_split_values_are_listed_without_a_mark(self):
+        r = self.c.compare([self.sea(1), self.sea(2, e='0.7'), self.sea(3, e='0.7'), self.sea(4)])
+        self.assertEqual([(s[1], s[5]) for s in r['steps']], [('E', False)])
+        r = self.c.compare([self.sea(1, e='0.6'), self.sea(2, e='0.7'), self.sea(3)])
+        self.assertEqual((r['steps'], r['scattered']), ([], ['시공조건 E']))      # 모두 다르면 이름만 알린다
+
+    def test_same_machine_or_worker_with_another_price(self):
+        r = self.c.compare([self.sea(1), self.sea(2, labor='110,000'), self.sea(3, job='151,000')])
+        self.assertEqual([(c[0], c[1]) for c in r['costs']], [('예선(100kW)', '노무비'), ('보통인부', '노임')])
+
+    def test_same_density_with_another_swell_factor(self):
+        r = self.c.compare([made(1, '가', 'q1 = ( Tt / rt ) × Lt × f = ( 20. / 1.5 ) × 1.1 × 0.9 = 13.2 ㎥ / 대'), made(2, '나', 'q = 20. / 1.5 × 1.6 = 21.33 f = 0.9')])
+        self.assertEqual([(x[0], [v for v, _ in x[1]]) for x in r['loads']], [('1.5', ['1.1', '1.6'])])
+
+    def test_number_put_in_the_formula(self):
+        self.assertEqual(self.odd('L = 0.3 km t = 30. 분', 'N = 60. / ( L × 2. + t ) = 60. / ( 0.3 × 2. + 30. ) = 1.96'), [])
+        self.assertEqual(self.odd('L = 0.4 km t = 30. 분', 'N = 60. / ( L × 2. + t ) = 60. / ( 0.3 × 2. + 30. ) = 1.96'), [('L 값', '앞에서 정한 값 0.4', '식에는 0.3')])
+        self.assertEqual(self.odd('N = 60. / ( L × 2. + t ) = 60. / ( 0.3 × 3. + 30. ) = 1.94'), [('식에 넣은 숫자', '글자 식에는 2.', '숫자 식에는 3.')])
+        self.assertEqual(self.odd('q = 0.7, k = 0.9, f = 1/1.25 = 0.8', 'Q = 3600 * q * k * f', 'Q = 3600 * 0.7 * 0.9 * 0.80 = 1814', spread=False), [])
+
+    def test_several_conditions_on_one_line(self):
+        got = lambda *t: [(x['name'], x['value'], x['unit']) for x in self.c.conditions(made(1, '가상', *t))['set']]
+        self.assertEqual(got('L = 0.3 km t = 30. 분 E = 0.8'), [('L', '0.3', 'km'), ('t', '30.', '분'), ('E', '0.8', '')])
+        self.assertEqual(got('q = 1.0, k = 0.55, cm = 21sec(135˚)'), [('q', '1.0', ''), ('k', '0.55', ''), ('cm', '21', 'sec')])      # 쉼표 앞에서 수를 자르지 않는다
+        self.assertEqual(got('B = 1,200. ㎥ f = 1. / 1.25 = 0.8'), [('B', '1,200.', '㎥'), ('f', '0.8', '')])
+
+    def test_divided_by_a_number_that_was_not_computed(self):
+        self.assertEqual(self.odd('Q = 2. × 10. = 20. 개 / hr', '노무비 : 100,000 ÷ 20. = 5,000.'), [])
+        self.assertEqual(self.odd('Q = 2. × 10. = 20. 개 / hr', '노무비 : 100,000 ÷ 25. = 4,000.'), [('노무비를 나눈 시공량', '앞에서 구한 값 가운데 없음', '식에는 25.')])
+
+    def test_explanation_and_formula(self):
+        self.assertEqual(self.odd('인건비 {월20.5일}', '가상기술인 : 200,000 × 1. 인 × 23. 일 × 10. 개월 = 46,000,000.'), [('한 달 일수', '설명에 월 20.5일', '식에는 23일')])
+        self.assertEqual(self.odd('잡재료비 ( 노무비의 3 % )', '1,000. × 2. % = 20.'), [('비율', '설명에 3%', '식에는 2%')])
+        self.assertEqual(self.odd('잡재료비 ( 노무비의 2 % )', '1,000. × 2. % = 20.'), [])
+        self.assertEqual(self.odd('가 . 상차 : 굴삭기(유압식백호) (1.0㎥;암보정)', 'q = 0.7 f = 0.9'), [('버킷 용량', '장비 이름에 1.0㎥', '식에는 q = 0.7')])
+        self.assertEqual(self.odd('q4 = 0.5 × 1.6 = 0.8 ㎥', title='해상운반(0.3㎥급)'), [('규격', '제목에 0.3㎥급', '식에는 0.5㎥')])
+        self.assertEqual(self.odd('q4 = 0.5 × 1.6 = 0.8 ㎥', title='해상운반(0.3㎥급이하)'), [])
+
+    def test_works_are_not_mixed(self):
+        dig = lambda no, t, q: made(no, t, '1) 굴삭기(1.0㎥)', f'Q = {q} ㎥/일', spread=False)
+        self.assertEqual(self.c.compare([dig(1, '흙깎기 (토사)', 300), dig(2, '터파기 (토사)', 500)])['keys'], 0)      # 제목이 장비뿐이면 같은 작업이 아니다
+        self.assertEqual(len(self.c.compare([dig(1, '터파기 (토사)', 300), dig(2, '터파기 (연암)', 500)])['steps']), 1)
+
+    def test_report(self):
+        md = '\n'.join(u.report([self.sea(1), self.sea(2), self.sea(3, l1='5.'), self.sea(4)], {}))
+        self.assertIn('| 시공조건 | L1 (대기장소에서 현장까지 거리) | 0.2 km: 단산 1, 2, 4 / 🟡 5 km: 단산 3 (3행) |', md)
+        self.assertIn('값이 다르다고 틀린 것은 아닙니다', md)
+        with mock.patch.object(self.c, 'compare', side_effect=RuntimeError('비밀')), mock.patch('builtins.print'):
+            md = '\n'.join(u.report([self.sea(1)], {}))
+        self.assertIn('산근 검산', md)
+        self.assertIn('오류가 나 건너뛰었습니다(RuntimeError)', md)
+        self.assertNotIn('비밀', md)
+
+    def test_long_line_is_fast(self):
+        import time
+        t = time.time()
+        for x in ('A = ' + '1 × ' * 5000, '가 ' * 5000 + '=', '(' * 5000 + '1', 'L = 1. km ' * 2000, '가 . ' + '가(1' * 3000):
+            self.c.conditions(made(1, '가상', x))
+        self.assertLess(time.time() - t, 5)
+
+
 if __name__ == '__main__':
     unittest.main()

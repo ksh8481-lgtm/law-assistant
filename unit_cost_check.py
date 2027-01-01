@@ -3,7 +3,8 @@
 1. 산근 검산: 줄마다 적힌 식의 계산, 항목 합과 '계', '계'와 내역서·목록표의 단가.
 2. 소규모 공사 찾기: 전체 수량이 산근에 적힌 하루 시공량보다 적은 공종. 경남 기준과 표준품셈으로 추가 금액을 계산한다(small_standard.py).
    식이 칸마다 흩어진 서식('17.공종[㎥]')은 unit_cost_spread.py 가 읽어 1번만 한다.
-3. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
+3. 산근끼리 비교: 같은 작업의 운반거리·작업효율 등이 서로 다른 곳(unit_cost_compare.py).
+4. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
 """
 import ast
 import json
@@ -12,6 +13,7 @@ import re
 import threading
 from collections import OrderedDict
 
+import unit_cost_compare
 import unit_cost_spread as spread
 
 HEAD = re.compile(r'산근\s*(\d+)\s*호표\s*[：:]\s*(.+)')
@@ -423,7 +425,13 @@ def report(blocks, refs, tag='', costs=(), text=''):
         L += ['', '| 산근 | 비목 | 산근 단가 | 내역서 단가 | 위치 |', '|---|---|--:|--:|---|'] + [f"| {_name(b)} | {k} | {x:,.0f} | 🟡 {y:,.0f} | {_cell(r['where'])} |" for b, r, d in prices[:MAX_LIST] for k, (x, y) in d.items()] + _more(len(prices))
 
     if any(b.get('spread') for b in blocks):
-        L += ['', '- 이 서식에서는 계산과 단가만 견주었습니다. 소규모 공사 추가 금액은 계산하지 않았고, 적힌 운반거리·작업효율·일수가 알맞은지도 보지 않았습니다.']
+        L += ['', '- 이 서식에서는 계산과 단가만 견주었습니다. 소규모 공사 추가 금액은 계산하지 않았습니다.']
+    try:
+        same = unit_cost_compare.report(blocks, _name, _cell, MAX_LIST, tag)
+    except Exception as e:                                                  # 비교가 실패해도 검산 결과는 남긴다
+        print(f'[Unit Cost Compare] {type(e).__name__}')
+        same = [f'- ⚠️ 산근끼리 조건을 견주는 중 오류가 나 건너뛰었습니다({type(e).__name__}).']
+    L += [''] + same if same else []
     small = small_works(blocks, refs)
     if small:
         import small_standard
@@ -503,4 +511,4 @@ def analyze(estimate_inputs, text=''):
         return {'markdown': '', 'ai': ''}
     L += ([''] if L and notes else []) + [f'- ⚠️ {n}' for n in notes]
     md = '\n'.join(L)
-    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 추가 금액을 새로 계산하지 마십시오. 경남 기준이 "확인이 필요합니다"로 나왔으면 적용 대상이라고 단정하지 마십시오.'}
+    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 추가 금액을 새로 계산하지 마십시오. 산근끼리 조건이 다른 것은 다르다는 사실만 쓰고, 어느 쪽이 맞는지 단정하지 마십시오. 경남 기준이 "확인이 필요합니다"로 나왔으면 적용 대상이라고 단정하지 마십시오.'}
