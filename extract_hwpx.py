@@ -6,7 +6,8 @@ import zipfile
 import io
 import re
 
-API_KEY = "ksh8481"
+import law_key
+API_KEY = law_key.get()
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'laws')
 
 def extract_text_from_hwpx(hwpx_bytes):

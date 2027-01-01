@@ -4,7 +4,8 @@ import xml.etree.ElementTree as ET
 import urllib.parse
 import time
 
-API_KEY = "ksh8481"
+import law_key
+API_KEY = law_key.get()
 TARGET_LAWS = [
     "민법"
 ]
@@ -58,7 +59,7 @@ def crawl_laws():
                 if detail_res.status_code == 200:
                     break
             except Exception as e:
-                print(f"Retry {law_name}... error: {e}")
+                print(f"Retry {law_name}... error: {law_key.mask(e)}")
                 time.sleep(3)
                 
         if not detail_res or detail_res.status_code != 200:

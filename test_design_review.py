@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+import requests
+
 import app as appmod
 import doc_extract
 import gemini_client as gc
@@ -28,6 +30,16 @@ class FlowBase(unittest.TestCase):
         self._orig = {k: getattr(appmod, k) for k in ('upload_file_for_gemini', 'verify_law_citations_via_search', '_dr_stage')}
         self._gen = gc.generate_with_fallback
         self._mkstemp = tempfile.mkstemp
+        # 실제 인터넷에 접속하지 않는다. 조달청·협회가 느린 날 시험이 제한 시간을 넘겨 가짜 경보가 났다(2027-01-01).
+        self._request, self.net = requests.Session.request, []
+
+        def no_network(session, method, url, **k):
+            self.net.append(url.split('?')[0])
+            raise requests.ConnectionError('시험에서는 외부에 접속하지 않는다')
+        requests.Session.request = no_network
+        self._rates, self._prices = appmod.overhead_rates.analyze, appmod.price_check.analyze
+        appmod.overhead_rates.analyze = lambda *a, **k: {'markdown': '가짜 요율 대조', 'ai': ''}
+        appmod.price_check.analyze = lambda *a, **k: {'markdown': '가짜 단가 대조', 'ai': ''}
 
         def fake_upload(path, display_name=None, **k):
             raise RuntimeError('no upload in test')
@@ -71,6 +83,9 @@ class FlowBase(unittest.TestCase):
         appmod.kcsc_live.build = self._kcsc
         appmod.kcsc_live.known_names = self._names
         tempfile.mkstemp = self._mkstemp
+        requests.Session.request = self._request
+        appmod.overhead_rates.analyze, appmod.price_check.analyze = self._rates, self._prices
+        self.assertEqual(self.net, [], '시험이 외부에 접속하려 했다')
         for f in os.listdir(self.dir):
             os.remove(os.path.join(self.dir, f))
         os.rmdir(self.dir)

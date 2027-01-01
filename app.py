@@ -8,7 +8,6 @@ from flask_cors import CORS
 import random
 # dotenv removed
 
-import base64
 import threading
 import uuid
 from rule_engine import evaluate_knowledge_base, get_all_variables
@@ -22,6 +21,7 @@ import report_date
 import unit_cost_check
 import qa_grounding
 import duty_text
+import law_key as law_key_store
 from law_linkify import (linkify_law_citations, extract_law_names_from_context,
                          extract_admrul_info_from_context, admrul_footer)
 from citation_check import annotate_unverified_citations
@@ -87,8 +87,9 @@ def _vworld_domain() -> str:
         pass  # 요청 컨텍스트 밖(예: 백그라운드 스레드)에서 호출된 경우
     return _VWORLD_DOMAIN_FALLBACK
 
-_L = "a3NoODQ4MQ==" # ksh8481
-LAW_KEY = os.environ.get('LAW_API_KEY', '') or base64.b64decode(_L).decode('utf-8')
+LAW_KEY = law_key_store.get()
+if not LAW_KEY:
+    print(f"⚠️ {law_key_store.MISSING} Cloudtype 환경변수에 LAW_API_KEY 를 넣고 다시 배포하세요.", flush=True)
 
 
 def upload_file_for_gemini(path, display_name=None, timeout_seconds=90, poll_interval=2):
@@ -481,6 +482,8 @@ def search_law_list():
             
         if not keyword:
             return jsonify({"success": False, "message": "검색어를 입력해주세요."})
+        if not LAW_KEY:
+            return jsonify({"success": False, "message": law_key_store.MISSING + " 관리자에게 알려 주세요."})
         
         search_res = requests.get(f"https://www.law.go.kr/DRF/lawSearch.do?OC={LAW_KEY}&target=law&type=XML&query={urllib.parse.quote(keyword)}", timeout=5)
         root = ET.fromstring(search_res.text)
@@ -492,8 +495,8 @@ def search_law_list():
             })
         return jsonify({"success": True, "data": laws})
     except Exception as e:
-        print("Law List Search Error:", e)
-        return jsonify({"success": False, "message": f"법령 목록 검색 오류: {str(e)}"})
+        print("Law List Search Error:", law_key_store.mask(e))
+        return jsonify({"success": False, "message": f"법령 목록 검색 오류: {law_key_store.mask(e)}"})
 
 
 @app.route('/api/search_duties_chunk', methods=['POST'])
@@ -604,8 +607,8 @@ def search_duties_chunk():
         return jsonify({"success": True, "data": result_data})
 
     except Exception as e:
-        print("Chunked Duty Search Error:", e)
-        return jsonify({"success": False, "message": f"서버 오류: {str(e)}"})
+        print("Chunked Duty Search Error:", law_key_store.mask(e))
+        return jsonify({"success": False, "message": f"서버 오류: {law_key_store.mask(e)}"})
 
 
 def _build_bid_histogram(rates, bin_width=0.2):
@@ -1034,7 +1037,7 @@ def download_law_to_db(law_name, law_key, md_path):
                 f.write('\n')
         return True
     except Exception as e:
-        print(f"Auto-download failed for {law_name}: {e}")
+        print(f"Auto-download failed for {law_name}: {law_key_store.mask(e)}")
         return False
 
 def extract_keyword_via_llm(text):
@@ -2279,7 +2282,7 @@ def api_chat_duty_list():
                 law_text, excerpted = duty_text.select_for_question(
                     law["articles"] + law.get("byeolpyo", []), new_message, 30000)
             except Exception as e:
-                print(f"chat_duty_list law fetch failed: {e}")
+                print(f"chat_duty_list law fetch failed: {law_key_store.mask(e)}")
 
         # 선택한 법령에 없는 시행령·시행규칙·고시 원문을 질문에 맞춰 추가로 가져온다(실패하거나 12초를 넘으면 건너뜀)
         grounding = {"text": "", "adm_infos": []}

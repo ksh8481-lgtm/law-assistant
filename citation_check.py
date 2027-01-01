@@ -27,6 +27,7 @@ import re
 import json
 import urllib.parse
 import threading
+import law_key
 from concurrent.futures import ThreadPoolExecutor
 
 # 링크 텍스트 안에 [별표 2] 같은 대괄호가 한 단계 들어 있어도 한 링크로 인식
@@ -132,7 +133,7 @@ def _load_law(name_nospace: str):
                 if re.fullmatch(r'\d{8}', day):
                     buchik.append((day, (b.findtext('부칙내용', '') or '').strip()))
     except Exception as e:
-        print(f"[citation_check] 법령 조회 실패({name_nospace}): {type(e).__name__}: {e}")
+        print(f"[citation_check] 법령 조회 실패({name_nospace}): {type(e).__name__}: {law_key.mask(e)}")
         articles = None
     # 일시적인 조회 실패(None)는 캐시하지 않는다 - 다음 요청에서 다시 시도할 수 있게.
     law = {'art': articles, 'bp': byeolpyo, 'buchik': buchik} if articles is not None else None
@@ -150,7 +151,7 @@ def _load_admrul(name_nospace: str):
     try:
         _meta, doc = _moleg().load_admrul_by_name(name_nospace)
     except Exception as e:
-        print(f"[citation_check] 행정규칙 조회 실패({name_nospace}): {type(e).__name__}: {e}")
+        print(f"[citation_check] 행정규칙 조회 실패({name_nospace}): {type(e).__name__}: {law_key.mask(e)}")
         return None
     if not doc:
         return None

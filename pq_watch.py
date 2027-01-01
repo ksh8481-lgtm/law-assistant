@@ -152,7 +152,7 @@ def attach_award_verification(results, verify=None):
                 r.setdefault('verify_lines', []).extend(award_check.report_lines(verify(spec_id, r['new']['serial'])))
             except Exception as e:
                 r.setdefault('verify_lines', []).append(
-                    f"- 숫자 대조 실패: 새 예규 PDF를 받거나 읽지 못했습니다({type(e).__name__}: {e}). 위 링크의 개정 내용을 직접 확인해 주세요.")
+                    f"- 숫자 대조 실패: 새 예규 PDF를 받거나 읽지 못했습니다({type(e).__name__}: {crawler._mask(e)}). 위 링크의 개정 내용을 직접 확인해 주세요.")
 
 
 def main(argv):
@@ -188,5 +188,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv))
     except Exception as e:  # 감시 실패가 크롤링 결과를 망치지 않게
-        print(f"::warning::PQ 기준 감시 중 예외: {e!r}", flush=True)
+        print(f"::warning::PQ 기준 감시 중 예외: {crawler._mask(repr(e))}", flush=True)
         sys.exit(0)

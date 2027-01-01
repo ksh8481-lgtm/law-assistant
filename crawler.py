@@ -10,7 +10,9 @@ import sys
 import threading
 import traceback
 
-API_KEY = "ksh8481"
+import law_key
+
+API_KEY = law_key.get()
 TARGET_LAWS = [
     "지방자치단체를 당사자로 하는 계약에 관한 법률",
     "건설기술 진흥법",
@@ -105,7 +107,7 @@ HEADERS = {'User-Agent': 'Mozilla/5.0'}
 
 def _mask(url):
     """로그에 인증키(OC)가 그대로 찍히지 않게 가린다."""
-    return re.sub(r'OC=[^&]+', 'OC=***', url)
+    return law_key.mask(url)
 
 
 def http_get(url, tries=3, timeout=(10, 60), **kwargs):
@@ -119,7 +121,7 @@ def http_get(url, tries=3, timeout=(10, 60), **kwargs):
                 return res
             last = f"HTTP {res.status_code}"
         except Exception as e:
-            last = repr(e)
+            last = _mask(repr(e))   # 오류 문구에도 주소가 통째로 들어 있다
         print(f"  [재시도 {i}/{tries}] {_mask(url)[:110]} -> {last}", flush=True)
         if i < tries:
             time.sleep(3 * i)
@@ -393,6 +395,9 @@ def crawl_laws():
     """법령 하나가 실패해도 나머지는 계속 받는다. 실패한 법령은 이전 파일이 그대로 남는다.
     전부 실패했을 때만(= 접속 자체가 막힌 경우) 종료 코드 1로 알려, 부분 실패 때문에 나머지 갱신이 통째로 버려지지 않게 한다.
     법령 하나가 LAW_TIMEOUT초 넘게 멈추면 어디서 멈췄는지 로그에 남기고 넘어가며, 전체가 TOTAL_BUDGET초를 넘기면 남은 법령은 다음 실행으로 미룬다."""
+    if not API_KEY:
+        print(f"::error::{law_key.MISSING} GitHub 저장소 Settings → Secrets and variables → Actions 에 LAW_API_KEY 를 넣으세요.", flush=True)
+        sys.exit(1)
     print("Starting crawler...", flush=True)
     ok, failed, skipped = 0, [], []
     began = time.time()
@@ -414,9 +419,8 @@ def crawl_laws():
                 failed.append(law_name)   # 찾지 못했거나 본문을 받지 못함 - 이전 파일 유지
         except Exception as e:
             failed.append(law_name)
-            print(f"::warning::{law_name} 처리 중 예외: {e!r}", flush=True)
-            traceback.print_exc()
-            sys.stdout.flush()
+            print(f"::warning::{law_name} 처리 중 예외: {_mask(repr(e))}", flush=True)
+            print(_mask(traceback.format_exc()), flush=True)
         took = time.time() - t0
         if took > 60:
             print(f"  (참고) {law_name} 처리에 {took:.0f}초 걸림", flush=True)
