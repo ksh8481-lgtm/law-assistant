@@ -75,6 +75,9 @@ class LawKeyTests(unittest.TestCase):
         with mock.patch.object(duty_text.requests, 'get', boom):
             self.assertRaises(ValueError, duty_text.fetch_law, 'no-such-seq', '')
 
+    def test_debug_page_that_showed_part_of_the_gemini_key_is_gone(self):
+        self.assertEqual(appmod.app.test_client().get('/api/debug').status_code, 404)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
