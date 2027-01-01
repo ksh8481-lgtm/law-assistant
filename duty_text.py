@@ -17,6 +17,7 @@ import threading
 from collections import OrderedDict
 
 import requests
+from law_key import MISSING
 import xml.etree.ElementTree as ET
 
 CHUNK_SIZE = 1800            # 조각 하나의 목표 글자 수. 조문 하나가 이보다 길면 줄 단위로 나눈다.
@@ -133,6 +134,8 @@ def fetch_law(lsi_seq, law_key, timeout=10):
         if hit is not None:
             _CACHE.move_to_end(lsi_seq)
             return hit
+    if not law_key:
+        raise ValueError(MISSING)
     res = requests.get(
         f"https://www.law.go.kr/DRF/lawService.do?OC={law_key}&target=law&type=XML&MST={lsi_seq}", timeout=timeout)
     try:

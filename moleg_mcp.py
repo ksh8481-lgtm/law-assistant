@@ -10,8 +10,9 @@ import xml.etree.ElementTree as ET
 import requests
 from mcp.server.fastmcp import FastMCP
 
-# 환경 변수에서 법제처 API 키 가져오기 (없으면 기본값 사용)
-MOLEG_API_KEY = os.environ.get("MOLEG_API_KEY", "ksh8481")
+import law_key
+
+MOLEG_API_KEY = law_key.get()      # 환경변수에서만 읽는다(코드에 기본값 없음)
 
 # FastMCP 서버 생성
 mcp = FastMCP("moleg_mcp_server")
@@ -33,6 +34,8 @@ def _fetch_law_xml_with_retry(url: str, timeout: float = 12, retries: int = 2):
     로그에서 실제 원인(순수 타임아웃인지, HTTP 오류 응답인지, 다른 XML
     구조인지)을 바로 구분할 수 있게 한다.
     """
+    if not MOLEG_API_KEY:
+        raise RuntimeError(law_key.MISSING)
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -43,7 +46,7 @@ def _fetch_law_xml_with_retry(url: str, timeout: float = 12, retries: int = 2):
             return ET.fromstring(res.text)
         except Exception as e:
             last_err = e
-            print(f"[moleg_mcp] law.go.kr 호출 실패(시도 {attempt + 1}/{retries + 1}): {type(e).__name__}: {e}")
+            print(f"[moleg_mcp] law.go.kr 호출 실패(시도 {attempt + 1}/{retries + 1}): {type(e).__name__}: {law_key.mask(e)}")
             if attempt < retries:
                 time.sleep(0.5 * (attempt + 1))
     raise last_err
@@ -95,7 +98,7 @@ def search_interpretations(queries: list, relevance_terms: list, max_items: int 
         try:
             return _interp_search_one(q)
         except Exception as e:
-            print(f"[moleg_mcp] 법령해석례 검색 실패({q}): {type(e).__name__}: {e}")
+            print(f"[moleg_mcp] 법령해석례 검색 실패({q}): {type(e).__name__}: {law_key.mask(e)}")
             return []
     with ThreadPoolExecutor(max_workers=4) as ex:
         results = list(ex.map(one, queries))
@@ -131,7 +134,7 @@ def search_interpretations(queries: list, relevance_terms: list, max_items: int 
         try:
             return _interp_detail(h['seq'])
         except Exception as e:
-            print(f"[moleg_mcp] 법령해석례 상세 조회 실패({h['no']}): {type(e).__name__}: {e}")
+            print(f"[moleg_mcp] 법령해석례 상세 조회 실패({h['no']}): {type(e).__name__}: {law_key.mask(e)}")
             return None
     with ThreadPoolExecutor(max_workers=3) as ex:
         details = list(ex.map(detail, ranked[:detail_items]))
@@ -202,7 +205,7 @@ def search_precedents_by_keyword(keyword: str) -> str:
 
         return "Found precedents:\n" + "\n".join(results) + "\n\nUse search_precedent_by_case_number or search_precedent_detail to get full text."
     except Exception as e:
-        return f"Error searching precedents: {str(e)}"
+        return f"Error searching precedents: {law_key.mask(e)}"
 
 @mcp.tool()
 def search_precedent_by_case_number(case_number: str) -> str:
@@ -258,7 +261,7 @@ def search_precedent_by_case_number(case_number: str) -> str:
 
         return result_text
     except Exception as e:
-        return f"Error fetching precedent details for case {case_number}: {str(e)}"
+        return f"Error fetching precedent details for case {case_number}: {law_key.mask(e)}"
 
 @mcp.tool()
 def search_law(keyword: str) -> str:
@@ -282,7 +285,7 @@ def search_law(keyword: str) -> str:
             
         return "Found laws:\n" + "\n".join(laws)
     except Exception as e:
-        return f"Error searching laws: {str(e)}"
+        return f"Error searching laws: {law_key.mask(e)}"
 
 def _fetch_law_root(mst: str, timeout: float = 20):
     """법령 본문 XML을 한 번만 조회해서 파싱된 루트를 돌려준다.
@@ -408,7 +411,7 @@ def _law_detail_text(mst: str, keywords: list, max_len: int = 6000, include_byeo
         root = _fetch_law_root(mst)
         articles = _law_articles_from_root(root)
     except Exception as e:
-        return f"(법령 원문 조회 실패: {e})"
+        return f"(법령 원문 조회 실패: {law_key.mask(e)})"
 
     scored = _rank_by_keywords(articles, keywords)
 
@@ -433,7 +436,7 @@ def _law_detail_text(mst: str, keywords: list, max_len: int = 6000, include_byeo
             for _score, i in ranked[:2]:
                 body += f"\n\n[{bps[i]['label']}] {bps[i]['title']}\n{bps[i]['text'][:2500]}"
         except Exception as e:
-            print(f"[moleg_mcp] 별표 추출 실패(무시): {type(e).__name__}: {e}")
+            print(f"[moleg_mcp] 별표 추출 실패(무시): {type(e).__name__}: {law_key.mask(e)}")
 
     buchik = _recent_buchik_from_root(root)
     if buchik:
@@ -479,7 +482,7 @@ def search_laws_with_text(law_names: list, topic_keywords: list,
                 f"https://www.law.go.kr/DRF/lawSearch.do?OC={MOLEG_API_KEY}&target=law&type=XML"
                 f"&query={urllib.parse.quote(name)}")
         except Exception as e:
-            notes.append(f"[법령 '{name}' 검색 실패: {e}]")
+            notes.append(f"[법령 '{name}' 검색 실패: {law_key.mask(e)}]")
             continue
         hits = [(l.findtext('법령명한글', ''), l.findtext('법령일련번호', ''))
                 for l in root.findall('.//law')]
@@ -608,7 +611,7 @@ def _admrul_pending_ymd(meta: dict) -> str:
                   if _ad_key(h['name']) == _ad_key(meta['name']) and h['mst'] != meta['mst'] and h['ymd'] > today]
         return min(future) if future else ''
     except Exception as e:
-        print(f"[moleg_mcp] 시행예정 조회 실패({meta['name']}): {type(e).__name__}: {e}")
+        print(f"[moleg_mcp] 시행예정 조회 실패({meta['name']}): {type(e).__name__}: {law_key.mask(e)}")
         return ''
 
 
@@ -626,7 +629,7 @@ def _lookup_admrul(name: str):
     try:
         hits = [h for h in _admrul_search(name) if h['current'] and h['mst']]
     except Exception as e:
-        print(f"[moleg_mcp] 행정규칙 검색 실패({name}): {type(e).__name__}: {e}")
+        print(f"[moleg_mcp] 행정규칙 검색 실패({name}): {type(e).__name__}: {law_key.mask(e)}")
         return None
     exact = sorted((h for h in hits if _ad_key(h['name']) == key), key=lambda h: h['ymd'], reverse=True)
     if exact:
@@ -742,7 +745,7 @@ def load_admrul_by_name(name: str):
     try:
         return meta, _load_admrul_doc(meta['mst'])
     except Exception as e:
-        print(f"[moleg_mcp] 행정규칙 본문 조회 실패({name}): {type(e).__name__}: {e}")
+        print(f"[moleg_mcp] 행정규칙 본문 조회 실패({name}): {type(e).__name__}: {law_key.mask(e)}")
         return None, None
 
 
@@ -850,7 +853,7 @@ def _ordinance_detail_text(mst: str, max_len: int = 6000) -> str:
         text = "\n".join(lines)
         return text[:max_len]
     except Exception as e:
-        return f"(조례 원문 조회 실패: {e})"
+        return f"(조례 원문 조회 실패: {law_key.mask(e)})"
 
 
 # law.go.kr의 자치법규 검색은 "질의 문자열이 조례명에 그대로 다 들어있어야" 잡히는
@@ -934,7 +937,7 @@ def search_ordinance(keyword: str) -> str:
 
         return f"No ordinances found for keyword: {keyword}"
     except Exception as e:
-        return f"Error searching ordinances: {str(e)}"
+        return f"Error searching ordinances: {law_key.mask(e)}"
 
 if __name__ == "__main__":
     import sys

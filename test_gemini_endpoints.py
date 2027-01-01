@@ -73,6 +73,10 @@ class EndpointContractTests(unittest.TestCase):
         self.fake = FakeClient()
         self._saved = (gc._client, appmod.GEMINI_KEY)
         gc._client = self.fake
+        kcsc = appmod.kcsc_live                                # 국가건설기준 누리집에 실제로 접속하지 않는다
+        for name, fake in (('build', lambda *a, **k: {'context': '', 'used': [], 'names': None, 'note': ''}), ('known_names', lambda: {})):
+            self.addCleanup(setattr, kcsc, name, getattr(kcsc, name))
+            setattr(kcsc, name, fake)
         appmod.GEMINI_KEY = "test-key"
         self.http = appmod.app.test_client()
 

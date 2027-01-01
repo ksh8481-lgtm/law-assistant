@@ -11,6 +11,9 @@ import crawler
 failures = []
 
 
+crawler.API_KEY = 'TEST'   # 실제로 접속하지 않는다(값이 없으면 시작 전에 멈추므로 가짜 값을 넣는다)
+
+
 def check(label, got, want):
     ok = got == want
     if not ok:

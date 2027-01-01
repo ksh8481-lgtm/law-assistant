@@ -2,6 +2,8 @@ name: Keep-Alive Cloudtype Server
 
 on:
   schedule:
+    # 꺼져 있을 때(404)는 실패로 치지 않는다: 무료 요금제라 하루 한 번 자동으로 꺼지는 것이 정상이다(2027-01-01 사용자 결정).
+    # 서버 오류(5xx)·응답 없음은 실패로 끝내 메일이 가게 한다.
     # 15분마다로 적혀 있지만 GitHub 가 예약을 자주 건너뛰어 실제로는 몇 시간에 한 번 돈다(2026-12 측정: 3~9시간)
     - cron: '*/15 * * * *'
   workflow_dispatch:
@@ -17,12 +19,16 @@ jobs:
         env:
           APP_URL: https://port-0-law-assistant-mpgbhts4cec2050f.sel3.cloudtype.app/
         run: |
-          # 배포 직후 1~2분은 404 가 정상이라 약 4분 동안 다시 확인하고, 그래도 200 이 아니면 실패로 끝낸다(실패해야 알림이 간다)
+          # 배포 직후 1~2분은 404 가 정상이라 약 4분 동안 다시 확인하고, 그래도 200 도 404 도 아니면 실패로 끝낸다(실패해야 알림이 간다)
           for i in 1 2 3 4 5; do
             code=$(curl -s -o /dev/null -m 30 -w "%{http_code}" "$APP_URL" || true)
             echo "$i번째 확인: HTTP $code"
             if [ "$code" = "200" ]; then exit 0; fi
             if [ "$i" -lt 5 ]; then sleep "${RETRY_WAIT:-60}"; fi
           done
-          echo "::error::운영 사이트가 열리지 않습니다(HTTP $code). https://cloudtype.io 에서 law-assistant 가 중지됐는지 보고 시작을 누르세요."
+          if [ "$code" = "404" ]; then
+            echo "::warning::운영 사이트가 꺼져 있는 것으로 보입니다(HTTP 404). 쓰려면 https://cloudtype.io 에서 시작을 누르세요. 방금 배포했는데도 계속되면 빌드 기록을 보세요."
+            exit 0
+          fi
+          echo "::error::운영 사이트에 문제가 있습니다(HTTP $code, 000은 응답 없음). https://cloudtype.io 에서 law-assistant 의 상태와 로그를 보세요."
           exit 1

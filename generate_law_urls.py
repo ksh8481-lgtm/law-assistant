@@ -4,7 +4,8 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
 
-API_KEY = "ksh8481"
+import law_key
+API_KEY = law_key.get()
 
 # We import TARGET_LAWS from crawler.py
 import crawler
@@ -17,7 +18,7 @@ def fetch_law_xml(search_url):
         if res.status_code == 200:
             return ET.fromstring(res.content)
     except Exception as e:
-        print(f"Request failed: {e}")
+        print(f"Request failed: {law_key.mask(e)}")
     return None
 
 def main():

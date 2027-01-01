@@ -3,15 +3,49 @@ name: Daily Law Crawler
 on:
   schedule:
     - cron: '0 18 * * *' # 매일 새벽 3시 (KST 기준, UTC 18:00)
+    - cron: '0 3 * * *' # 낮 12시(KST). 새벽 실행이 실패했거나 아예 돌지 않았을 때만 다시 받는다(아래 need 단계). GitHub 예약은 몇 시간 늦기도 한다
   workflow_dispatch: # 수동 실행 버튼 활성화
 
+concurrency: # 늦게 시작한 새벽 실행과 재시도가 겹치지 않게 한다
+  group: law-crawler
+  cancel-in-progress: false
+
 jobs:
+  need:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: 다시 받을 필요가 있는지 확인
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          run=true
+          if [ "$SCHEDULE" = "0 3 * * *" ]; then
+            # 최근 16시간 안에 성공한 실행이 있으면 건너뛴다. 조회에 실패하면 그냥 받는다
+            since=$(date -u -d '16 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            n=$(gh api "repos/$GH_REPO/actions/workflows/law_crawler.yml/runs?status=success&created=%3E%3D$since" --jq .total_count || echo 0)
+            if [ "${n:-0}" -gt 0 ]; then run=false; echo "오늘 이미 받았으므로 건너뜁니다."; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   crawl:
+    needs: need
+    if: needs.need.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30 # 크롤링은 보통 10분 안팎 - 응답이 멈춰 1시간 가까이 매달리는 일을 막는다
     permissions:
       contents: write
       issues: write # PQ 평가기준 개정 감지 시 알림 이슈를 만든다
+
+    env:
+      LAW_API_KEY: ${{ secrets.LAW_API_KEY }} # 법제처 OC. 코드에는 없다(law_key.py)
 
     steps:
       - name: Checkout repository
