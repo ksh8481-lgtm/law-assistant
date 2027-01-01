@@ -2,7 +2,9 @@
 
 1. 산근 검산: 줄마다 적힌 식의 계산, 항목 합과 '계', '계'와 내역서·목록표의 단가.
 2. 소규모 공사 찾기: 전체 수량이 산근에 적힌 하루 시공량보다 적은 공종. 경남 기준과 표준품셈으로 추가 금액을 계산한다(small_standard.py).
-3. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
+   식이 칸마다 흩어진 서식('17.공종[㎥]')은 unit_cost_spread.py 가 읽어 1번만 한다.
+3. 산근끼리 비교: 같은 작업의 운반거리·작업효율 등이 서로 다른 곳(unit_cost_compare.py).
+4. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
 """
 import ast
 import json
@@ -10,6 +12,9 @@ import os
 import re
 import threading
 from collections import OrderedDict
+
+import unit_cost_compare
+import unit_cost_spread as spread
 
 HEAD = re.compile(r'산근\s*(\d+)\s*호표\s*[：:]\s*(.+)')
 REF = re.compile(r'산근\s*(\d+)\s*호표')
@@ -68,10 +73,10 @@ def read_blocks(rows):
     return blocks
 
 
-def read_refs(sheet, rows):
+def read_refs(sheet, rows, ref=REF):
     """내역서·목록표에서 '산근 N호표'라고 적힌 줄 -> [{'no','name','qty','unit','price': {…},'where','list': 목록표인지}]"""
     out, cols, qty, unit = [], None, None, None
-    listing = '목록' in squeeze(sheet)
+    listing = '목록' in squeeze(sheet) or '일위대가' in squeeze(sheet)      # 일위대가의 수량은 공사 전체 수량이 아니다
     for rn, row in rows:
         h = _header(row)
         if h:
@@ -81,7 +86,7 @@ def read_refs(sheet, rows):
             continue
         if not cols or qty is None:
             continue
-        m = next((m for c, v in row.items() if c > max(cols.values()) and isinstance(v, str) for m in [REF.search(v)] if m), None)
+        m = next((m for c, v in row.items() if c > max(cols.values()) and isinstance(v, str) for m in [ref.search(v)] if m), None)
         if m:
             names = [v.strip() for c, v in sorted(row.items()) if c < qty and isinstance(v, str) and v.strip()]
             out.append({'no': int(m.group(1)), 'name': ' '.join(names), 'qty': number(row.get(qty)), 'unit': unit_of(row.get(unit)),
@@ -177,6 +182,8 @@ _RATE = re.compile(r'(?:재료비|노무비|인건비|인력품|품|경비)\s*�
 
 def check_lines(block):
     """-> (맞는 식 수, [(줄, 식, 계산값, 적힌 값)], [(줄, 식, 글에 적힌 %, 곱한 %)], 풀지 못한 식 수). 금액 칸이 있는 줄의 식만 본다."""
+    if block.get('spread'):
+        return spread.check_lines(block, _value)
     names, ok, bad, rates, told, unread = {}, 0, [], [], None, 0
     for rn, text, vals in block['lines']:
         shown = vals.get('합계')
@@ -212,6 +219,8 @@ def _label(text):
 
 def final_price(block):
     """산근의 마지막 '계' 줄의 금액. 없으면 마지막 '합계' 줄."""
+    if block.get('spread'):
+        return spread.final_price(block)
     for name in ('계', '합계'):
         got = [v for _, t, v in block['lines'] if _label(t) == name and v.get('합계') is not None]
         if got:
@@ -221,6 +230,8 @@ def final_price(block):
 
 def check_total(block):
     """항목 합과 마지막 '계'가 다르면 {비목: (항목 합, 적힌 값)}. '계'가 여러 번 나오거나 나누는 줄이 있는 산근은 보지 않는다(None)."""
+    if block.get('spread'):
+        return spread.check_total(block)
     total = final_price(block)
     labels = [_label(t) for _, t, _ in block['lines']]
     if total is None or labels.count('계') > 1 or labels.count('합계') > 1 or any('제외금액' in x for x in labels) or any(re.match(r'\(?\s*/', t) for _, t, _ in block['lines']):
@@ -254,6 +265,8 @@ def small_works(blocks, refs):
     sure 는 하루 시공량이 하나로 정해지는지, most 는 적힌 것 중 가장 큰 하루 시공량."""
     rows, groups, members = [], {}, {}
     for b in blocks:
+        if b.get('spread'):                                                # 일위대가를 거쳐 내역서로 가서 전체 수량을 알 수 없다
+            continue
         mine = [r for r in refs.get(b['no'], []) if not r['list'] and r['qty'] and r['qty'] > 0]
         units = {r['unit'] for r in mine}
         if not mine or len(units) != 1 or None in units:
@@ -369,7 +382,7 @@ def _cell(s, n=60):
 
 
 def _name(b):
-    return f"산근 {b['no']} {_cell(b['title'], 40)}"
+    return f"{'단산' if b.get('spread') else '산근'} {b['no']} {_cell(b['title'], 40)}"
 
 
 def _more(n):
@@ -390,7 +403,8 @@ def report(blocks, refs, tag='', costs=(), text=''):
         if diff:
             totals.append((b, diff))
         final = final_price(b)
-        for r in refs.get(b['no'], []) if final else []:
+        head = [{'price': b['price'], 'where': f"제목 줄({b['row']}행)"}] if b.get('spread') else []
+        for r in head + refs.get(b['no'], []) if final else []:
             pair = {k: (final[k], r['price'][k]) for k in PARTS if final.get(k) is not None and r['price'].get(k) is not None}
             compared += bool(pair)
             pair = {k: v for k, v in pair.items() if abs(v[0] - v[1]) > 1}
@@ -410,6 +424,14 @@ def report(blocks, refs, tag='', costs=(), text=''):
     if prices:
         L += ['', '| 산근 | 비목 | 산근 단가 | 내역서 단가 | 위치 |', '|---|---|--:|--:|---|'] + [f"| {_name(b)} | {k} | {x:,.0f} | 🟡 {y:,.0f} | {_cell(r['where'])} |" for b, r, d in prices[:MAX_LIST] for k, (x, y) in d.items()] + _more(len(prices))
 
+    if any(b.get('spread') for b in blocks):
+        L += ['', '- 이 서식에서는 계산과 단가만 견주었습니다. 소규모 공사 추가 금액은 계산하지 않았습니다.']
+    try:
+        same = unit_cost_compare.report(blocks, _name, _cell, MAX_LIST, tag)
+    except Exception as e:                                                  # 비교가 실패해도 검산 결과는 남긴다
+        print(f'[Unit Cost Compare] {type(e).__name__}')
+        same = [f'- ⚠️ 산근끼리 조건을 견주는 중 오류가 나 건너뛰었습니다({type(e).__name__}).']
+    L += [''] + same if same else []
     small = small_works(blocks, refs)
     if small:
         import small_standard
@@ -449,19 +471,29 @@ def analyze(estimate_inputs, text=''):
     for p in files:
         name = p.get('name') or os.path.basename(p['path'])
         try:
-            blocks, refs = [], {}
+            blocks, refs, sheets, wide = [], {}, [], False
             for sheet, rows, cut in ec.iter_grid(p['path']):
+                rows = list(rows)
                 got = read_blocks(rows)
+                if not got:
+                    got = spread.read_blocks(rows, number)
+                    wide = wide or bool(got)
                 if got and cut:
                     notes.append(f'"{_cell(name)}"의 시트 "{_cell(sheet)}"는 줄이 많아 앞부분만 점검했습니다')
                 blocks += got
                 t = small_standard.read_totals(sheet, rows)
                 costs += [t] if t else []
                 words += [v for _, row in rows[:10] for v in row.values() if isinstance(v, str)]      # 표지·제목
-                for r in ([] if got else read_refs(sheet, rows)):
-                    refs.setdefault(r['no'], []).append(r)
+                if not got:
+                    sheets.append((sheet, rows))
             if not blocks:
                 continue
+            for sheet, rows in sheets:
+                found = read_refs(sheet, rows, spread.REF) if wide else read_refs(sheet, rows)
+                if wide and '단가산출' in squeeze(sheet):
+                    found = spread.read_list(sheet, rows, number)
+                for r in found:
+                    refs.setdefault(r['no'], []).append(r)
             if len({b['no'] for b in blocks}) != len(blocks):              # 공구마다 번호가 새로 시작하면 내역서 줄과 짝지을 수 없다
                 refs = {}
                 notes.append(f'"{_cell(name)}"에 같은 산근 번호가 여러 번 나와, 내역서 단가·수량과는 견주지 않았습니다')
@@ -479,4 +511,4 @@ def analyze(estimate_inputs, text=''):
         return {'markdown': '', 'ai': ''}
     L += ([''] if L and notes else []) + [f'- ⚠️ {n}' for n in notes]
     md = '\n'.join(L)
-    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 추가 금액을 새로 계산하지 마십시오. 경남 기준이 "확인이 필요합니다"로 나왔으면 적용 대상이라고 단정하지 마십시오.'}
+    return {'markdown': md, 'ai': md + '\n위 점검 결과만 사실로 쓰십시오. 표준품셈의 번호·품·시공량을 기억으로 쓰거나, 소규모 공사의 추가 금액을 새로 계산하지 마십시오. 산근끼리 조건이 다른 것은 다르다는 사실만 쓰고, 어느 쪽이 맞는지 단정하지 마십시오. 경남 기준이 "확인이 필요합니다"로 나왔으면 적용 대상이라고 단정하지 마십시오.'}
