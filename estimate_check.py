@@ -660,7 +660,7 @@ def aggregate(tables, skip_copies=False):
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
             a['qty'] += r['qty']
             a['lines'] += 1
-            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행', 'costs': _nonzero_costs(r)})
+            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행', 'costs': _nonzero_costs(r), 'amount': (r.get('amount') or {}).get('합계'), 'file': t.get('file', '')})
     marked = set()
     for a in agg.values():
         for bk, sheets in ((k, v) for k, v in by_bare.get(_bare_key(a), ()) if k not in marked):
@@ -741,8 +741,8 @@ def _words(item):
 
 
 def _conflict_marks(item):
-    t = re.sub(r'\s+', '', f'{strip_numbering(item["name"])}|{item["spec"] or ""}').lower().replace('깍기', '깎기')
-    t = re.sub(r'(?<=\d)[×*](?=\d)', 'x', re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', t))
+    t = re.sub(r'(?<=\d),(?=\d{3}(?!\d))', '', f'{strip_numbering(item["name"])}|{item["spec"] or ""}')      # 빈칸을 지우기 전에: '#6, 150×150' 의 쉼표는 천 단위 쉼표가 아니다
+    t = re.sub(r'(?<=\d)[×*](?=\d)', 'x', re.sub(r'\s+', '', t).lower().replace('깍기', '깎기'))
     return [{re.sub(r'-0+(?=\d)', '-', m) for m in rx.findall(t)} for rx in CONFLICT_RES]
 
 
@@ -844,7 +844,7 @@ def compare_quantities(est_tables, qty_tables):
         applied_info = {'sheets': sorted({f'{t.get("file", "")} / {t["sheet"]}' for t in applied}), 'items': len(qa), 'replaced': len(set(qa) & set(qo))}
     else:
         qty = aggregate(qty_tables, skip_copies=True)
-    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'copied': [q for q in qty.values() if q.get('copied')], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': [], 'supply_once': once}
+    res = {'equal': [], 'diff': [], 'rounding': [], 'unit_diff': [], 'spec_diff': [], 'similar': [], 'only_estimate': [], 'only_quantity': [], 'lump': [], 'copied': [q for q in qty.values() if q.get('copied')], 'applied': applied_info, 'skipped_sheets': skipped_sheets, 'skipped_qty_sheets': skipped_qty, 'same_qty': [], 'supply_once': once, 'items': (list(est.values()), list(qty.values()))}
 
     def put(e, q):
         p = _pair(e, q)
@@ -1174,6 +1174,11 @@ def analyze(estimate_paths, quantity_paths):
             result['included'] = find_included(est_tables)
         if est_tables and qty_tables:
             result['compare'] = compare_quantities(est_tables, qty_tables)
+            try:                                                    # 짝을 못 찾은 항목을 한 번 더 맞춰 본다. 실패하면 위의 대조 결과를 그대로 쓴다
+                import estimate_pairing
+                result['compare'] = estimate_pairing.refine(result['compare'])
+            except Exception as e:
+                notes.append(f'짝을 찾지 못한 항목을 다시 맞춰 보는 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     except Exception as e:
         notes.append(f'검산·대조 계산 중 오류가 나 일부 결과가 빠졌습니다({type(e).__name__}).')
     try:
@@ -1259,6 +1264,9 @@ def to_markdown(res, limit=LIST_LIMIT):
             for p in [p for pair in swapped[:limit] for p in pair]:
                 nm = p['name'] + (f' ({p["spec"]})' if p['spec'] else '')
                 lines.append(f'| {_md_cell(nm)} | {_md_cell(p["unit_est"])} | {fmt(p["qty_est"])} | {fmt(p["qty_qty"])} | 내역서 {_md_cell(p["where_est"])} / 산출서 {_md_cell(p["where_qty"])} |')
+        if c.get('pairing'):
+            import estimate_pairing
+            lines += estimate_pairing.important_lines(c['pairing'], limit)
         if c['diff']:
             rows = sorted(c['diff'], key=lambda p: -abs(p['diff_pct']))
             lines += ['', '수량 차이(차이율 큰 순):', '', '| 품명(규격) | 단위 | 내역서 | 물량산출서 | 차이 | 위치 |', '|---|---|---|---|---|---|']
@@ -1299,7 +1307,9 @@ def to_markdown(res, limit=LIST_LIMIT):
                 lines.append(f'\n(앞의 {limit}개만 표시, {len(c["same_qty"]) - limit}개 더 있음)')
         if c.get('fuzzy_skipped'):
             lines += ['', f'- ⚠️ 짝이 없는 항목이 너무 많아 이름이 비슷한 항목 찾기는 건너뛰었습니다. 아래 "한쪽에만 있음" 목록에 오타·표기 차이로 짝이 안 맞은 항목이 섞여 있을 수 있습니다.']
-        for key, title in (('only_estimate', '내역서에만 있고 물량산출서에서 찾지 못한 항목'), ('only_quantity', '물량산출서에만 있고 내역서에서 찾지 못한 항목')):
+        if c.get('pairing'):
+            lines += estimate_pairing.rest_lines(c['pairing'], c, limit)
+        for key, title in () if c.get('pairing') else (('only_estimate', '내역서에만 있고 물량산출서에서 찾지 못한 항목'), ('only_quantity', '물량산출서에만 있고 내역서에서 찾지 못한 항목')):
             items = c[key]
             if items:
                 lines += ['', f'{title} ({len(items)}개):', '']
