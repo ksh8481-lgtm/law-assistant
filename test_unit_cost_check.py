@@ -166,5 +166,89 @@ class FileTest(unittest.TestCase):
         self.assertNotIn('비밀', r['markdown'])
 
 
+def spread_rows(q='40.', labor='2,500.', total=3750, head=3750, twice=True, rate='5.'):
+    """칸마다 흩어진 서식(지어낸 값): 분수는 세 줄, 금액은 먼 오른쪽 칸. twice 면 왼쪽에도 머리글이 한 벌 더 있다."""
+    H = {1: '산 출 근 거', 50: '합 계', 51: '노무비', 52: '재료비', 53: '경 비'}
+    if twice:
+        H.update({2: '합 계', 3: '노무비', 4: '재료비', 5: '경 비'})
+    bar = {c: '─' for c in range(8, 16, 2)}
+    return [(1, H), (2, {1: '7.가상운반(가상장비)[㎥]', 50: head, 51: '2,500', 52: '1,000', 53: '250'}),
+            (4, {3: 'L', 4: '=', 5: '3.', 6: 'km', 8: 'V1', 9: '=', 10: '5.5', 11: 'km', 12: '/', 13: 'hr', 15: 'E', 16: '=', 17: '0.8'}),
+            (6, {9: '60.', 20: '60.'}), (7, {3: 'N', 4: '=', **bar, 17: '=', **{c + 11: '─' for c in range(8, 16, 2)}, 31: '=', 32: '2.', 33: '회', 34: '/', 35: 'hr'}),
+            (8, {8: 'L', 9: '×', 10: '5.', 11: '+', 12: 't', 19: '3.', 20: '×', 21: '5.', 22: '+', 23: '15.'}),
+            (10, {3: 'Q', 4: '=', 5: 'N', 6: '×', 7: 'q', 8: '=', 9: '2.', 10: '×', 11: '20.', 12: '=', 13: q, 14: '㎥', 15: '/', 16: 'hr'}),
+            (12, {3: '노무비', 5: ':', 6: '100,000', 7: '÷', 8: '40.', 9: '=', 10: labor}), (13, {3: '재료비', 5: ':', 6: '38,000', 7: '÷', 8: '40.', 9: '=', 10: '950.'}),
+            (14, {3: '경', 4: '비', 5: ':', 6: '10,000', 7: '÷', 8: '40.', 9: '=', 10: '250.'}), (15, {3: '소', 4: '계', 5: ':', 6: '3,700.', 50: 3700.0, 51: '2,500.0', 52: '950.0', 53: '250.0'}),
+            (17, {3: '잡재료비', 5: '1,000.', 6: '×', 7: rate, 8: '%', 9: '=', 10: '50.', 50: 50.0, 52: '50.0'}),
+            (19, {3: '계', 5: ':', 6: '3,750', 50: total, 51: '2,500', 52: '1,000', 53: '250'})]
+
+
+class SpreadTest(unittest.TestCase):
+    def read(self, **k):
+        return u.spread.read_blocks(spread_rows(**k), u.number)[0]
+
+    def test_reads_scattered_cells_and_drawn_fractions(self):
+        for twice in (True, False):
+            b = self.read(twice=twice)
+            self.assertEqual((b['no'], b['title'], b['unit']), (7, '가상운반(가상장비)', '㎥'))
+            self.assertIn('((60.) / (3. × 5. + 15.))', ' '.join(t for _, t, _ in b['lines']))
+            self.assertEqual(u.check_lines(b), (11, [], [], 0))
+            self.assertEqual(u.check_total(b), {})
+            self.assertEqual(u.final_price(b)['합계'], 3750)
+
+    def test_finds_planted_errors(self):
+        self.assertEqual([(c, s) for _, _, c, s in u.check_lines(self.read(q='45.'))[1]], [(40, 45)])
+        self.assertEqual([(c, s) for _, _, c, s in u.check_lines(self.read(labor='2,600.'))[1]], [(2500, 2600), (2600, 2500)])      # 식과 소계 칸 양쪽에서
+        self.assertEqual(len(u.check_lines(self.read(rate='6.'))[1]), 1)
+        self.assertEqual(set(u.check_total(self.read(total=4750))), {'합계'})
+
+    def test_truncated_last_digit_is_not_an_error(self):
+        for shown, wrong in (('16.66', 0), ('16.67', 0), ('16.6', 0), ('16.64', 1)):
+            b = {'spread': True, 'lines': [(1, f'N = 50. ÷ 3. = {shown} 회', {k: None for k in u.PARTS})]}
+            self.assertEqual(len(u.check_lines(b)[1]), wrong, shown)
+
+    def test_symbols_are_not_guessed(self):
+        b = {'spread': True, 'lines': [(1, 'Q = N × 3. = 9. ㎥', {k: None for k in u.PARTS})]}
+        self.assertEqual(u.check_lines(b), (0, [], [], 1))
+
+    def test_percent_sign_dropped_in_the_copied_formula(self):
+        bad = lambda t: len(u.check_lines({'spread': True, 'lines': [(1, t, {k: None for k in u.PARTS})]})[1])
+        self.assertEqual(bad('A × 200. × 10. % = 50. × 200. × 10. = 1,000.'), 0)
+        self.assertEqual(bad('50. × 10. % = 5. B = 50. × 200. = 100.'), 1)      # 같은 줄의 다른 식은 봐주지 않는다
+        self.assertEqual(bad('2. × 3. = 6. ㎥ + 2. = 8. ㎥'), 0)
+
+    def test_decorative_line_is_not_a_fraction(self):
+        rows = spread_rows()
+        rows.insert(-1, (18, {c: '─' for c in range(3, 20, 2)}))
+        b = u.spread.read_blocks(rows, u.number)[0]
+        self.assertEqual((u.check_lines(b)[1], u.check_total(b), u.final_price(b)['합계']), ([], {}, 3750))
+
+    def test_middle_totals(self):
+        m = lambda t, x: (1, t, {'합계': x, '노무비': x, '재료비': None, '경비': None})
+        lines = [m('소계', 100.0), m('소계', 20.0), m('소계', 30.0), m('계', 50.0), m('계', 150.0)]
+        self.assertEqual(u.check_total({'spread': True, 'lines': lines}), {})
+        self.assertEqual(set(u.check_total({'spread': True, 'lines': lines[:-1] + [m('계', 190.0)]})), {'합계', '노무비'})
+        self.assertIsNone(u.check_total({'spread': True, 'lines': lines[:3] + [m('계', 77.0), m('계', 150.0)]}))      # 중간 계가 무엇을 더한 것인지 모른다
+
+    def test_report_compares_with_the_list_and_unit_price_sheets(self):
+        def grid(rows):
+            out = []
+            for n, row in rows:
+                while len(out) < n:
+                    out.append([])
+                out[n - 1] = [row.get(c) for c in range(1, 54)]
+            return out
+        listed = [['No', '품 명', '규 격', '단위', '합 계', '노무비', '재료비', '경 비', '비 고'], ['7', '가상운반', '가상장비', '㎥', 3750, '2,500', '1,000', '250', None]]
+        unit = [['공 종', '규 격', '수 량', '단위', '합 계', None, '노 무 비', None, '재 료 비', None, '경 비', None, '비 고'],
+                ['가상운반', None, 1, '㎥', 3900, 3900, '2,650', 2650, '1,000', 1000, '250', 250, '단산7참조']]
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'a.xlsx')
+            make_xlsx(path, {'단가산출총괄표': listed, '단가산출': grid(spread_rows()), '일위대가': unit})
+            md = u.analyze([{'path': path, 'name': 'a.xlsx'}])['markdown']
+        self.assertIn('단산 7 가상운반(가상장비) | 합계 | 3,750 | 🟡 3,900 | 일위대가 2행', md)
+        self.assertIn('3곳 견주어 1곳이 다릅니다', md)
+        self.assertNotIn('소규모 공사 추가 금액**', md)
+
+
 if __name__ == '__main__':
     unittest.main()
