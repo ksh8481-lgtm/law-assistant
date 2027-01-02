@@ -204,6 +204,8 @@ def find_summaries(quantity_inputs, notes):
                 continue
             summary, why = qs.parse_summary_sheet(rows)
             if summary and summary['items']:
+                for s in [sheet] + [x for x in by_sheet if '조서' in x and _base_name(x) in locations and _base_name(x) == _base_name(sheet)]:
+                    q.setdefault('used', {}).setdefault(s, '도면 대조')
                 found.append({'file': name, 'sheet': sheet, 'summary': summary, 'location': locations.get(_base_name(sheet)), 'base': _base_name(sheet)})
             else:
                 unread.append(f'{name} / {sheet}')
@@ -269,7 +271,8 @@ def analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=N
         progress('물량산출서 집계 시트를 찾아 대조하는 중입니다')
     summaries = find_summaries(quantity_inputs, notes)
     bill_tables = find_bill_tables(estimate_inputs, notes)
-    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted), 'no_quantity_pages': no_qty, 'plan': None}
+    result = {'notes': notes, 'pages_read': len(tasks), 'pages': pages, 'summaries': summaries, 'drawing_vs_summary': [], 'bill': [], 'partial': bool(aborted), 'no_quantity_pages': no_qty, 'plan': None,
+              'spec_files': {p['file'] for p in spec_pages}}
     # 평면도의 수량집계표(사업 전체 총수량): 구조물 재료표(개소당·m당)와 다르므로 따로 읽어 도면끼리·위치조서 합계와 대조한다(DXF 만)
     plan_pages, plan_unsure = [], []
     for p in pages:

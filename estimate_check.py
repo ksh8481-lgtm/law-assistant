@@ -373,17 +373,24 @@ def _full_name(name, extra, last, spec, qty):
     return name, '', last
 
 
-def load_tables(path):
-    """(표 목록, 건너뛴 시트 안내 목록). 표 = {'sheet', 'rows', 'columns'}"""
+def load_tables(path, states=None):
+    """(표 목록, 건너뛴 시트 안내 목록). 표 = {'sheet', 'rows', 'columns'}
+    states(목록)를 주면 시트마다 (이름, 'read'|'none'|'short'|'index'|'empty'|'blank')를 담는다(read_scope)."""
     tables, skipped = [], []
+    states = [] if states is None else states
     for sheet, rows, truncated in read_grid(path):
+        if truncated:
+            states.append((sheet, 'cut'))                                # 아래에서 상태를 한 번 더 적는다(앞부분만 읽은 시트)
         if '목록' in sheet:                                            # '단가산출 목록' 같은 색인 시트(호표 목록)는 항목이 아니다
+            states.append((sheet, 'index' if rows else 'blank'))
             continue
         found = find_tables(rows)
         if not found:
+            states.append((sheet, 'blank' if not rows else 'none' if len(rows) >= 5 else 'short'))
             if rows and len(rows) >= 5:
                 skipped.append(f'{sheet}(품명·수량 머리글을 찾지 못함)')
             continue
+        before = len(tables)
         for t in found:
             parsed = parse_table(rows, t)
             if _is_unit_cost_sheet(sheet):                         # '제1호표 콘크리트깨기 ㎥ 49,018': 호표 제목 줄은 단가만 있고 수량이 없는 것이 정상이다
@@ -395,6 +402,7 @@ def load_tables(path):
                 head = [x for x in rows[:min(3, t['data_start'])] if len(_strings_of(x[1])) <= 2]      # 제목 줄(머리글 줄은 칸이 많다). 시트 이름이 '2.2.2' 뿐이어도 위쪽 제목에 '산출근거'라고 적혀 있다
                 title = ' '.join(_norm_label(v) for _rn, c in head for v in c.values() if isinstance(v, str))
                 tables.append({'sheet': sheet, 'rows': parsed, 'columns': t['columns'], 'truncated': truncated, 'title': title})
+        states.append((sheet, 'read' if len(tables) > before else 'empty'))
     return tables, skipped
 
 
@@ -1085,6 +1093,7 @@ def drop_duplicate_files(label, paths, notes):
 def analyze(estimate_paths, quantity_paths):
     """내역서·물량산출서 엑셀 경로 목록 -> 결과 dict. 읽을 수 있는 표가 없으면 notes 에 이유만 담는다."""
     notes, est_tables, qty_tables, unreadable = [], [], [], set()
+    sheets = {(c, _path_name(p)): 'same' for c, ps in (('file_estimate', estimate_paths), ('file_quantity', quantity_paths)) for p in ps}      # 아래에서 읽은 파일은 시트 상태로 바뀐다
     try:
         estimate_paths = drop_duplicate_files('내역서', estimate_paths, notes)
     except Exception as e:                                          # 중복 찾기가 실패해도 검토는 계속한다(중복이 그대로 읽힐 수 있음)
@@ -1102,7 +1111,10 @@ def analyze(estimate_paths, quantity_paths):
                     notes.append(f'{label} "{name}": 옛 엑셀(.xls)이라 코드 대조를 하지 못했습니다(.xlsx 로 저장해 올리면 대조합니다).')
                 continue
             try:
-                tabs, skipped = load_tables(path)
+                key, states = ('file_estimate' if label == '내역서' else 'file_quantity', name), []
+                sheets[key] = None
+                tabs, skipped = load_tables(path, states)
+                sheets[key] = states
             except EstimateError as e:
                 notes.append(f'{label} "{name}": {e}')
                 unreadable.add(name)
@@ -1115,7 +1127,7 @@ def analyze(estimate_paths, quantity_paths):
                 t['file'] = name
             bucket.extend(tabs)
             if skipped:
-                notes.append(f'{label} "{name}": 다음 시트는 표를 찾지 못해 건너뛰었습니다 - ' + ', '.join(skipped[:6]))
+                notes.append(f'{label} "{name}": 다음 시트는 표를 찾지 못해 건너뛰었습니다 - ' + ', '.join(skipped[:6]) + (f' 외 {len(skipped) - 6}개(보고서 맨 앞의 📂에 모두 적음)' if len(skipped) > 6 else ''))
             if not tabs:
                 notes.append(f'{label} "{name}": 품명·규격·단위·수량 머리글이 있는 표를 찾지 못했습니다.')
     for label, tabs in (('내역서', est_tables), ('물량산출서', qty_tables)):
@@ -1123,7 +1135,7 @@ def analyze(estimate_paths, quantity_paths):
             if t.get('truncated'):
                 notes.append(f'{label} "{t.get("file", "")}" 시트 "{t["sheet"]}": 줄이 {MAX_ROWS_PER_SHEET:,}줄을 넘어 앞부분만 읽었습니다(뒤쪽 항목은 검산·대조에서 빠졌습니다).')
     result = {'notes': notes, 'estimate_tables': len(est_tables), 'quantity_tables': len(qty_tables),
-              'estimate_findings': [], 'coverage': None, 'compare': None, 'matrix': None, 'errors': [], 'errors_truncated': False}
+              'estimate_findings': [], 'coverage': None, 'compare': None, 'matrix': None, 'errors': [], 'errors_truncated': False, 'sheets': sheets, 'matrix_sheets': []}
     try:                                                            # 엑셀이 #REF! 등으로 저장한 수식 오류 칸(내역서·물량산출서 모두, 표로 못 읽은 시트 포함)
         import formula_errors
         for label, paths in (('내역서', estimate_paths), ('물량산출서', quantity_paths)):
@@ -1165,6 +1177,7 @@ def analyze(estimate_paths, quantity_paths):
         except Exception as e:
             notes.append(f'앵커 접착제 주입량 점검 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
         result['matrix'] = quantity_matrix.analyze(qgrids) if qgrids else None
+        result['matrix_sheets'] = [('file_quantity', f, s) for f, s in (result['matrix'] or {}).get('where', [])]
     except Exception as e:
         notes.append(f'물량산출서 펼친 집계표 검산 중 오류가 나 건너뛰었습니다({type(e).__name__}).')
     try:                                                            # 어떤 값이 들어와도 검토 전체가 아니라 이 단계만 건너뛰고 이유를 알린다

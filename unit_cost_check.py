@@ -481,6 +481,8 @@ def analyze(estimate_inputs, text=''):
                 if got and cut:
                     notes.append(f'"{_cell(name)}"의 시트 "{_cell(sheet)}"는 줄이 많아 앞부분만 점검했습니다')
                 blocks += got
+                if got:
+                    p.setdefault('used', {}).setdefault(sheet, '단가산출서 점검')                   # 어느 시트를 읽었는지 적어 둔다(read_scope)
                 t = small_standard.read_totals(sheet, rows)
                 costs += [t] if t else []
                 words += [v for _, row in rows[:10] for v in row.values() if isinstance(v, str)]      # 표지·제목

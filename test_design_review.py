@@ -127,7 +127,8 @@ class DesignReviewFlowTests(FlowBase):
         d = self.run_review(self.files())
         self.assertEqual(d['status'], 'completed', d)
         res = d['result']
-        self.assertTrue(res.startswith('## 🧮 프로그램 검산·대조 결과'))
+        self.assertTrue(res.startswith('## 📂 서류를 어디까지 읽었나'))
+        self.assertLess(res.index('## 🧮 프로그램 검산·대조 결과'), res.index('🤖 AI 설계도서 검토 의견'))
         self.assertIn('수량 차이 1개', res)
         self.assertIn('방수', res)                                           # 내역서에만 있는 항목
         self.assertIn('어긋난 줄은 없습니다', res)                           # 되메우기 4 x 100 = 400, 기재 399 는 절사 허용 범위(1.5원)라 오류로 치지 않는다
@@ -242,14 +243,14 @@ class DesignReviewFlowTests(FlowBase):
             send = lambda: self.run_review([('file_report', name, '보고서.hwpx')])['result']
             res = send()
             self.assertIn('마지막 줄 표시 7.77', self.prompts[-1])
-            self.assertIn('끝까지 읽었습니다. 그림과 사진은 보지 못했습니다', res)
+            self.assertIn('끝까지 전달(그림과 사진은 보지 못함)', res)
             self.tokens = 2_000_000                                          # 한도를 넘으면 줄여서 부른다
             n = len(self.prompts)
-            self.assertIn('AI가 읽은 범위', send())
+            self.assertIn('끝까지 전달', send())
             self.assertEqual(len(self.prompts), n + 1)
             self.tokens, self.ai_error = None, gc.GeminiError('bad_request', '거절')
             n = len(self.prompts)
-            self.assertNotIn('AI가 읽은 범위', send())
+            self.assertIn('AI 검토를 하지 못함', send())
             self.assertEqual(len(self.prompts), n + 3)                       # 거절되면 줄여서 두 번 더
             self.ai_error = gc.GeminiError('credits', '잔액 없음')
             n = len(self.prompts)
@@ -257,6 +258,41 @@ class DesignReviewFlowTests(FlowBase):
             self.assertEqual(len(self.prompts), n + 1)
         finally:
             appmod.doc_consistency.analyze = orig
+
+    def test_report_says_what_was_not_read(self):
+        res = self.run_review(self.files())['result']
+        self.assertLess(res.index('## 📂 서류를 어디까지 읽었나'), res.index('## 🧮'))
+        self.assertLess(res.index('AI 의견'), res.index('## 📂 서류마다 읽은 범위'))
+        bad = os.path.join(self.dir, 'm.txt')
+        with open(bad, 'w') as f:
+            f.write('가상 수량 메모')
+        d = self.run_review([('file_quantity', bad, '메모.txt'), ('file_quantity', bad, '메모.txt')])
+        self.assertIn('"메모.txt": 엑셀(.xlsx)이 아니라 **프로그램이 금액·수량을 검산하지 않았습니다.**', d['result'])
+        self.assertIn('"메모 (2번째).txt"', d['result'])
+        orig = appmod.read_scope.collect
+        appmod.read_scope.collect = lambda *a: 1 / 0
+        try:
+            d = self.run_review(self.files())
+        finally:
+            appmod.read_scope.collect = orig
+        self.assertEqual(d['status'], 'completed')
+        self.assertIn('읽은 범위를 정리하는 중 오류', d['result'])
+
+    def test_failed_earthwork_check_is_announced(self):
+        import pymupdf
+        p = os.path.join(self.dir, 'q.pdf')
+        with pymupdf.open() as doc:
+            doc.new_page().insert_text((50, 50), 'plain text only here')
+            doc.save(p)
+        self.assertIn('토공량계산서로 읽히지 않아 **프로그램이 검산하지 않음**', self.run_review([('file_quantity', p, 'q.pdf')])['result'])
+        orig = appmod._earthwork_report
+        appmod._earthwork_report = lambda *a: 1 / 0
+        try:
+            res = self.run_review([('file_quantity', p, 'q.pdf')])['result']
+        finally:
+            appmod._earthwork_report = orig
+        self.assertIn('검산하는 중 오류가 나', res)
+        self.assertIn('토공량계산서 검산을 하지 못함', res)
 
     def test_formats_the_ai_refuses_are_not_uploaded(self):
         for n in ('a.hwp', 'a.HWPX', 'a.xlsm'):
@@ -303,7 +339,7 @@ class DesignReviewFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서 본문')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('끝까지 읽었습니다.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
+        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('원본 도면·엑셀로 확인하세요.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('프로그램이 직접 계산', self.prompts[0])
 
     def test_evidence_of_the_ai_is_checked_against_the_documents(self):
@@ -497,7 +533,7 @@ class DrawingFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('끝까지 읽었습니다.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
+        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('원본 도면·엑셀로 확인하세요.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('도면 대조 결과', self.prompts[0])
 
 

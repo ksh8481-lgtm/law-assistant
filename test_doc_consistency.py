@@ -342,7 +342,7 @@ class FlowTests(FlowBase):
             self.run_review([('file_report', p, '계산서.txt') for p in ps])
         finally:
             appmod.doc_consistency.analyze = orig
-        self.assertEqual(seen, ['계산서.txt', '계산서.txt (2번째)'])
+        self.assertEqual(seen, ['계산서.txt', '계산서 (2번째).txt'])
 
 
 class ShortTextTests(unittest.TestCase):

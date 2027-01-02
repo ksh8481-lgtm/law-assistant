@@ -18,6 +18,7 @@ import cost_sheet
 import overhead_rates
 import guides
 import price_check
+import read_scope
 import report_date
 import review_actions
 import review_input
@@ -2397,8 +2398,9 @@ def _is_cross_section(path):
         return False
 
 
-def _earthwork_report(earthwork_inputs, quantity_inputs):
-    """물량산출서 칸의 PDF 중 토공량계산서를 찾아 프로그램으로 검산한 보고서 글(없으면 빈 글)."""
+def _earthwork_report(earthwork_inputs, quantity_inputs, said=None):
+    """물량산출서 칸의 PDF 중 토공량계산서를 찾아 프로그램으로 검산한 보고서 글(없으면 빈 글). said 에 파일마다 어떻게 됐는지 적는다."""
+    said = {} if said is None else said
     import earthwork_check
     import estimate_check as _ec
     grids, skipped = [], []
@@ -2413,6 +2415,8 @@ def _earthwork_report(earthwork_inputs, quantity_inputs):
     results = []
     for it in earthwork_inputs:
         r = earthwork_check.analyze_pdf(it['path'], it['name'], grids)
+        cut = next((n for n in r.get('notes') or [] if '쪽만 읽었습니다' in n), '')
+        said[it['name']] = '🟡 ' + cut.rstrip('.') if r.get('recognized') and cut else '토공량·토량운반 계산서로 읽어 검산' if r.get('recognized') else '🟡 토공량계산서로 읽히지 않아 **프로그램이 검산하지 않음**'
         if r.get('recognized'):
             r['notes'] = list(r['notes']) + [f'엑셀 "{sk}"는 읽지 못했거나 .xlsx가 아니라서 집계표 값 대조에서 뺐습니다.' for sk in skipped]
         if r.get('recognized'):
@@ -2423,10 +2427,13 @@ def _earthwork_report(earthwork_inputs, quantity_inputs):
     return earthwork_check.markdown(results), results
 
 
-def _xsection_report(xsection_inputs, earthwork_results, job_id):
+def _xsection_report(xsection_inputs, earthwork_results, job_id, said=None):
     """횡단면도 PDF 의 측점별 수량 표를 AI 가 옮겨 적고(표마다 두 번), 같이 올린 토공량계산서의 단면적과 프로그램이 대조한 글(없으면 빈 글)."""
     import xsection_check
     r = xsection_check.analyze(xsection_inputs, earthwork_results, progress=lambda text: _dr_stage(job_id, text))
+    for it in xsection_inputs if said is not None else ():                      # 파일마다 (견준 칸 수, 읽지 못하거나 확정하지 못한 표 수)
+        bad = sum(x[0] == it['name'] for x in r.get('unread') or []) + sum(x['file'] == it['name'] for x in r.get('unconfirmed_tables') or [])
+        said[it['name']] = (((r.get('per_file') or {}).get(it['name']) or {}).get('cells', 0), bad)
     return r.get('markdown') or ''
 
 
@@ -2448,6 +2455,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         report_inputs = []                                                     # 설계보고서·시방서 - 끝까지 나눠 읽어 서로 다른 값을 찾는다(doc_consistency)
         earthwork_inputs = []                                                  # 물량산출서 칸에 올라온 PDF(토공량계산서일 수 있음) - 글자를 읽어 프로그램이 검산한다
 
+        taken = set()                                                          # 같은 칸에 이름이 같은 파일이 있으면 결과가 섞이므로 번호를 붙인다
+        for info in saved_files.values():
+            stem, ext = os.path.splitext(info['name'])
+            n = 1
+            while (info.get('category'), info['name']) in taken:
+                n += 1
+                info['name'] = f'{stem} ({n}번째){ext}'
+            taken.add((info.get('category'), info['name']))
+
         total_files = len(saved_files)
         for n, (file_key, file_info) in enumerate(saved_files.items(), 1):
             path = file_info['path']
@@ -2467,7 +2483,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 texts_by_category[category] = texts_by_category.get(category, "") + text
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
-                review_docs.append({'name': fname, 'label': DESIGN_DOC_LABELS.get(category, category), 'text': text, 'file': gfile, 'category': category})
+                review_docs.append({'name': fname, 'label': DESIGN_DOC_LABELS.get(category, category), 'text': text, 'file': gfile, 'category': category, 'pages': read_scope.pages(path)})
 
                 if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xlsm', '.xls')):
                     estimate_inputs.append({'path': path, 'name': fname})
@@ -2476,22 +2492,14 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 elif category == 'file_quantity' and fname.lower().endswith('.pdf'):
                     earthwork_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_drawing' and fname.lower().endswith('.pdf') and _is_cross_section(path):
+                    review_docs[-1]['cross'] = True
                     xsection_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_drawing' and fname.lower().endswith(('.pdf', '.dwg', '.dxf')):
                     drawing_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_report' and fname.lower().endswith(('.pdf', '.hwp', '.hwpx', '.docx', '.txt')):
-                    # 이름이 같은 파일이 둘이면 위치 표시와 그림 결과가 섞이므로 번호를 붙인다
-                    n, label, used = 1, fname, {x['name'] for x in report_inputs}
-                    while label in used:
-                        n += 1
-                        label = f'{fname} ({n}번째)'
-                    report_inputs.append({'path': path, 'name': label})
+                    report_inputs.append({'path': path, 'name': fname})
                 elif category == 'file_report' and fname.lower().endswith(('.xlsx', '.xlsm')):
-                    n, label, used = 1, fname, {x['name'] for x in report_inputs + action_inputs}
-                    while label in used:
-                        n += 1
-                        label = f'{fname} ({n}번째)'
-                    action_inputs.append({'path': path, 'name': label})
+                    action_inputs.append({'path': path, 'name': fname})
                 else:
                     try:
                         os.remove(path)
@@ -2505,6 +2513,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         consistency_md = ''
         standard_md = ''
         actions_md = ''
+        report_scope, earth_said, cross_said, acted = None, {}, {}, False                                    # 프로그램이 서류를 어디까지 읽었는지(read_scope)
         overhead = {'markdown': '', 'ai': ''}
         unit_prices = {'markdown': '', 'ai': ''}
         unit_costs = {'markdown': '', 'ai': ''}
@@ -2561,12 +2570,14 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             if earthwork_inputs:
                 try:
                     _dr_stage(job_id, "토공량계산서를 프로그램으로 검산하는 중입니다")
-                    earthwork_md, earthwork_results = _earthwork_report(earthwork_inputs, quantity_inputs)
+                    earthwork_md, earthwork_results = _earthwork_report(earthwork_inputs, quantity_inputs, earth_said)
                 except Exception as e:
                     print(f"[Design Review] 토공량계산서 검산 실패: {type(e).__name__}: {e}")
+                    earthwork_md = '## 🏗️ 토공량·토량운반 계산서 검산\n- ⚠️ 검산하는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
+                    earth_said.clear()
             if xsection_inputs:
                 try:
-                    xsection_md = _xsection_report(xsection_inputs, earthwork_results, job_id)
+                    xsection_md = _xsection_report(xsection_inputs, earthwork_results, job_id, cross_said)
                 except Exception as e:
                     print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
                     xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
@@ -2574,8 +2585,9 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             if report_inputs:
                 picture_store = {}                            # 그림에서 옮겨 적은 글. 두 대조가 나눠 써서 같은 쪽을 AI 에 두 번 보내지 않는다
                 try:
-                    consistency_md = doc_consistency.analyze(report_inputs, [x for x in estimate_inputs + quantity_inputs if not x['name'].lower().endswith('.xls')],
-                                                             progress=lambda text: _dr_stage(job_id, text), store=picture_store)['markdown']
+                    agreed = doc_consistency.analyze(report_inputs, [x for x in estimate_inputs + quantity_inputs if not x['name'].lower().endswith('.xls')],
+                                                             progress=lambda text: _dr_stage(job_id, text), store=picture_store)
+                    consistency_md, report_scope = agreed['markdown'], agreed.get('scope')
                 except Exception as e:
                     print(f"[Design Review] 서류 값 견주기 실패: {type(e).__name__}: {e}")
                     consistency_md = '- ⚠️ 서류끼리 값을 견주는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
@@ -2596,6 +2608,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     kinds = {'file_estimate': '내역서', 'file_quantity': '산출서', 'file_drawing': '도면'}
                     actions_md = review_actions.analyze(report_inputs + action_inputs, [{'name': d['name'], 'kind': kinds[d['category']], 'text': d.get('cad') or d['text']} for d in review_docs if d['category'] in kinds],
                                                         progress=lambda text: _dr_stage(job_id, text), store=picture_store)['markdown']
+                    acted = True
                 except Exception as e:
                     print(f"[Design Review] 의견 반영 확인 실패: {type(e).__name__}: {e}")
                     actions_md = '- ⚠️ VE·심의 의견이 반영됐는지 확인하는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
@@ -2793,11 +2806,10 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         ai_result = ""
         ai_error = None
-        read_range = ""
         _dr_stage(job_id, "AI가 검토 보고서를 작성하는 중입니다 (보통 1~3분 걸립니다)")
         for step, (limit, attach) in enumerate(review_input.STEPS):           # 서류가 너무 길거나 첨부가 거절되면 줄여서 다시 부른다
             last = step == len(review_input.STEPS) - 1
-            doc_text, doc_notes, doc_files = review_input.build(review_docs, limit, attach)
+            doc_text, doc_files = review_input.build(review_docs, limit, attach)
             content_payload = [gemini_file_part(g) for g in doc_files] + [system_instruction + "\n\n" + prompt.replace('@@서류글@@', doc_text or '(글로 뽑은 서류 없음)')]
             if not last and (gemini_client.count_tokens(content_payload) or 0) > review_input.MAX_TOKENS:
                 print(f"[Design Review] 입력이 너무 길어 줄입니다(단계 {step + 1})")
@@ -2806,7 +2818,6 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 response, _used = gemini_client.generate_with_fallback(
                     content_payload, temperature=LEGAL_GEN_CONFIG["temperature"], label="설계도서 검토")
                 ai_result = response.text
-                read_range = review_input.coverage(doc_notes, review_docs)
                 break
             except Exception as e:
                 ai_error = e
@@ -2849,9 +2860,20 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             final_text = evidence.mark(final_text, proofs)
         if evidence_md:
             evidence_md = '**AI 지적의 근거 확인** (원문 찾기와 계산은 프로그램)\n\n' + evidence_md + '\n\n---'
-        final_text = '\n\n'.join(x for x in (read_range, evidence_md, final_text) if x)
+        final_text = '\n\n'.join(x for x in (evidence_md, final_text) if x)
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
+        scope_table = ''
+        try:
+            for d in review_docs:
+                d['used'] = {k: v for p in {'file_estimate': estimate_inputs, 'file_quantity': quantity_inputs}.get(d['category'], ()) if p['name'] == d['name'] for k, v in (p.get('used') or {}).items()}
+            scope_rows = read_scope.collect(review_docs, code_check, drawing_check, earth_said, cross_said, report_scope, acted, not ai_result.startswith("🔴 [오류]"))
+            if scope_rows:
+                front.append("## 📂 서류를 어디까지 읽었나\n\n" + read_scope.front(scope_rows))
+                scope_table = "\n\n---\n\n## 📂 서류마다 읽은 범위\n\n" + read_scope.table(scope_rows)
+        except Exception as e:
+            print(f"[Design Review] 읽은 범위 정리 실패: {type(e).__name__}: {e}")
+            front.append("## 📂 서류를 어디까지 읽었나\n\n- ⚠️ 읽은 범위를 정리하는 중 오류가 나 적지 못했습니다. 빠진 부분이 있을 수 있습니다.")
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if overhead['markdown']:
@@ -2875,7 +2897,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if front:
             clash = standard_check.conflicts(standard_md, ai_result)
             warning = f"> ⚠️ **앞의 📏 대조표와 다릅니다: {', '.join(clash)}.** 대조표는 \"확인 필요\"인데 아래 AI 의견은 🟢(적정)로 적었습니다. 📏 대조표를 먼저 보고 원본을 확인하세요.\n\n" if clash else ""
-            final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + warning + final_text
+            final_text = "\n\n---\n\n".join(front) + "\n\n---\n\n## 🤖 AI 설계도서 검토 의견\n\n" + AI_SECTION_NOTICE + "\n\n" + warning + final_text + scope_table
 
         JOBS[job_id] = {
             "status": "completed",

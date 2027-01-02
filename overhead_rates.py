@@ -301,6 +301,7 @@ def scan(estimate_inputs):
                         hits.append({'rate': rate, 'amount': amount, 'where': f'{sheet.strip()} {rn}행', 'direct': None})
                 if len(here) < 4:                                      # 원가계산서가 아니다(일위대가의 '기타경비 5%' 같은 줄)
                     continue
+                p.setdefault('used', {}).setdefault(sheet, '제비율 대조')
                 for item, hits in here.items():
                     for h in hits:
                         h['direct'] = here_direct

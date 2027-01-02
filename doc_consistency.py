@@ -388,8 +388,18 @@ def analyze(docs, excels=(), progress=None, ask_image=None, store=None):
     if lost:
         notes.append(f'그림으로 된 {lost}곳은 읽지 못했습니다{f"({why})" if why else "(한 번에 읽는 수·시간을 넘었거나 AI 오류)"}.')
     main = {d['name'] for d in docs}
-    res = {'markdown': '', 'facts': 0, 'diff': [], 'unsure': [], 'calls': 0, 'tokens': (0, 0)}
+    scope = {}                                                            # 파일마다 어디까지 읽었는지(read_scope)
+    for d in docs:
+        mine = [s for s in secs if s['file'] == d['name']]
+        scope[d['name']] = {'parts': len(mine), 'missed': [], 'pictures': sum(f == d['name'] for f, _loc in store),
+                            'blank': [s['no'] for s in mine if len(re.sub(r'\s', '', s['text'])) < 10 and (d['name'], f'{s["no"]}쪽(그림)') not in store]}
+    res = {'markdown': '', 'facts': 0, 'diff': [], 'unsure': [], 'calls': 0, 'tokens': (0, 0), 'scope': scope}
+    short = [e['name'] for e in excels if sum(len(s['text']) for s in secs if s['file'] == e['name']) > EXCEL_CHARS]
+    if short:
+        notes.append(f'다음 엑셀은 **앞 {EXCEL_CHARS:,}자만** 보고서와 견주었습니다(엑셀끼리의 수량·금액 대조는 🧮에서 따로 합니다): ' + ', '.join(f'"{n}"' for n in short))
     if sum(len(s['text']) for s in secs if s['file'] in main) < MIN_CHARS:
+        for v in scope.values():
+            v['few'] = True
         if blank or notes:
             res['markdown'] = '- ⚠️ 설계보고서 칸의 파일에서 읽을 수 있는 글을 찾지 못해 서류끼리 값을 견주지 못했습니다(그림으로만 된 PDF 일 수 있습니다).\n' + '\n'.join(f'- {n}' for n in notes)
         elif len(docs) > 1:
@@ -434,6 +444,9 @@ def analyze(docs, excels=(), progress=None, ask_image=None, store=None):
         notes.append(f'AI 호출이 중간에 멈췄습니다: {ai.stop}')
     if failed:
         notes.append(f'이름이 다른 값끼리 묶는 일이 {failed}번 실패해, 그 부분은 이름이 똑같은 값끼리만 견주었습니다.')
+    for ch in missed:
+        if ch[0]['file'] in scope:
+            scope[ch[0]['file']]['missed'].append(f'{ch[0]["loc"]}~{ch[-1]["loc"]}')
     if missed:
         where = {}
         for ch in missed:

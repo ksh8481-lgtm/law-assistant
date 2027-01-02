@@ -317,6 +317,8 @@ def compare(drawings, quantity_inputs):
         try:
             for sheet, rows, cut in ec.iter_grid(path):
                 tbs = tables(rows)
+                if tbs and isinstance(p, dict):
+                    p.setdefault('used', {}).setdefault(sheet, '횡단면도 면적 대조')       # read_scope
                 if cut and tbs:
                     notes.append(f'물량산출서 "{fname}" 시트 "{sheet.strip()}": 줄이 너무 많아 앞부분만 읽었습니다(뒤쪽 측점은 비교에서 빠졌습니다).')
                 for tb in tbs:
