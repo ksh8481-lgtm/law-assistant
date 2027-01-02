@@ -177,7 +177,7 @@ def collect(docs, code, drawing, earth, cross, scope, acted=True, ai_ok=True):
     return out
 
 
-def front(rows):
+def front(rows, why=''):
     """보고서 맨 앞에 붙일 글."""
     if not rows:
         return ''
@@ -186,7 +186,7 @@ def front(rows):
     if cad:
         bad.append(f'DXF 도면 {cad}개는 AI 에 보내지 않고 프로그램만 읽었습니다.')
     some = sum(bool(r['bad']) or r['cad'] for r in rows)
-    L = ['🔴 **AI 검토에 실패해 모든 서류를 AI 가 보지 못했습니다.** 아래는 프로그램 점검만 따진 것입니다.', ''] if any(r['noai'] for r in rows) else []
+    L = ['🔴 **AI 검토에 실패해 모든 서류를 AI 가 보지 못했습니다.** 아래는 프로그램 점검만 따진 것입니다.' + (f'\n\n**실패한 까닭:** {why}' if why else ''), ''] if any(r['noai'] for r in rows) else []
     L += [f'올린 서류 {len(rows)}개 중 {len(rows) - some}개는 정해진 범위를 모두 읽었고, **{some}개는 읽지 못한 부분이 있습니다.**' if bad else f'올린 서류 {len(rows)}개에서 읽지 못한 부분을 찾지 못했습니다.']
     if bad:
         L += ['', '아래 부분은 **이상이 없다는 뜻이 아니라 보지 못했다는 뜻**입니다. 직접 확인해 주세요.', ''] + [f'- {b}' for b in bad]

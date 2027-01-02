@@ -252,6 +252,11 @@ class DesignReviewFlowTests(FlowBase):
             n = len(self.prompts)
             self.assertIn('AI 검토를 하지 못함', send())
             self.assertEqual(len(self.prompts), n + 3)                       # 거절되면 줄여서 두 번 더
+            self.ai_error = gc.GeminiError('too_long', '분량 한도를 넘었습니다')
+            n = len(self.prompts)
+            res = send()
+            self.assertEqual(len(self.prompts), n + 3)                       # 한도를 넘어도 줄여서 다시 부른다
+            self.assertLess(res.index('**실패한 까닭:** 분량 한도를 넘었습니다'), res.index('## 📂 서류마다 읽은 범위'))
             self.ai_error = gc.GeminiError('credits', '잔액 없음')
             n = len(self.prompts)
             self.assertIn('잔액 없음', send())

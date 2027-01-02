@@ -2825,7 +2825,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             except Exception as e:
                 ai_error = e
                 print(f"[Design Review] 모든 모델 실패(단계 {step + 1}): {e}")
-                if last or getattr(e, 'kind', '') != 'bad_request':
+                if last or getattr(e, 'kind', '') not in ('bad_request', 'too_long'):
                     break
 
         evidence_md, proofs = '', []
@@ -2872,7 +2872,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 d['used'] = {k: v for p in {'file_estimate': estimate_inputs, 'file_quantity': quantity_inputs}.get(d['category'], ()) if p['name'] == d['name'] for k, v in (p.get('used') or {}).items()}
             scope_rows = read_scope.collect(review_docs, code_check, drawing_check, earth_said, cross_said, report_scope, acted, not ai_result.startswith("🔴 [오류]"))
             if scope_rows:
-                front.append("## 📂 서류를 어디까지 읽었나\n\n" + read_scope.front(scope_rows))
+                front.append("## 📂 서류를 어디까지 읽었나\n\n" + read_scope.front(scope_rows, ai_result.partition('🔴 [오류]: ')[2] if ai_result.startswith('🔴 [오류]') else ''))
                 scope_table = "\n\n---\n\n## 📂 서류마다 읽은 범위\n\n" + read_scope.table(scope_rows)
         except Exception as e:
             print(f"[Design Review] 읽은 범위 정리 실패: {type(e).__name__}: {e}")
@@ -3241,16 +3241,17 @@ def run_commencement_review(job_id, project_name, contract_amount, total_cost, a
         attached, ask, _dropped = review_input.fit_books([gemini_file_part(g) for g in uploaded_genai_files], ask, book_texts, gemini_client.count_tokens)
         content_payload = attached + [ask]
 
-        ai_result = ""
+        ai_result = reason = ""
         try:
             response, _used = gemini_client.generate_with_fallback(
                 content_payload, temperature=LEGAL_GEN_CONFIG["temperature"], label="착공계 검토")
             ai_result = response.text
         except Exception as e:
             print(f"[Commencement Review] 모든 모델 실패: {e}")
+            reason = e.user_message if isinstance(e, gemini_client.GeminiError) else ""
 
         if not ai_result:
-            ai_result = "🔴 [오류]: 첨부파일 및 AI 분석 과정에서 오류가 발생했습니다. 잠시 후 다시 시도해 주세요."
+            ai_result = "🔴 [오류]: " + (reason or "첨부파일 및 AI 분석 과정에서 오류가 발생했습니다. 잠시 후 다시 시도해 주세요.")
 
         JOBS[job_id] = {
             "status": "completed",

@@ -54,6 +54,32 @@ class ClassifyTests(unittest.TestCase):
         self.assertNotIn('internal.example', msg)
         self.assertIn('SECRET123', gc.as_gemini_error(ValueError('x key=SECRET123')).cause)   # 서버 로그용 cause 에는 남는다
 
+    def test_too_long_input_says_so(self):
+        over = FakeAPIError(400, 'INVALID_ARGUMENT', 'The input token count exceeds the maximum number of tokens allowed (1048576).')
+        kind, msg = gc.classify_error(over)
+        self.assertEqual(kind, 'too_long')
+        for w in ('분량 한도를 넘었습니다', '고장이 아니니', '나눠'):
+            self.assertIn(w, msg)
+        # 다음 모델이 다른 까닭으로 실패해도 진짜 원인을 알린다
+        from unittest import mock
+        fails = [gc.as_gemini_error(over), gc.as_gemini_error(FakeAPIError(503, 'UNAVAILABLE', 'busy'))]
+        with mock.patch.object(gc, 'generate', side_effect=fails), self.assertRaises(gc.GeminiError) as cm:
+            gc.generate_with_fallback(['x'], models=['a', 'b'])
+        self.assertEqual(cm.exception.kind, 'too_long')
+
+    def test_commencement_shows_the_reason(self):
+        from unittest import mock
+        import app, moleg_mcp
+        err = gc.GeminiError('too_long', '분량 한도를 넘었습니다')
+        names = ('search_laws_with_text', 'search_precedents_by_keyword', 'search_ordinance')
+        patches = [mock.patch.object(moleg_mcp, n, return_value='') for n in names] + [mock.patch.object(gc, 'generate_with_fallback', side_effect=err)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        app.JOBS['t'] = {}
+        app.run_commencement_review('t', '가상', '1', '1', '', {})
+        self.assertIn('분량 한도를 넘었습니다', app.JOBS['t']['result'])
+
     def test_missing_or_retired_model_gets_its_own_message(self):
         kind, msg = gc.classify_error(FakeAPIError(404, 'NOT_FOUND', 'models/gemini-2.5-pro is not found for API version v1beta'))
         self.assertEqual(kind, 'model')
