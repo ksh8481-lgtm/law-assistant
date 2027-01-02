@@ -141,7 +141,7 @@ def collect(docs, code, drawing, earth, cross, scope, acted=True, ai_ok=True):
         low, cat = d['name'].lower(), d['category']
         n, blank = d.get('pages') or (0, [])
         tabs = (code.get('sheets') or {}).get((cat, d['name']))
-        size = f'{n}쪽' if n else f'시트 {sum(k != "cut" for _s, k in tabs)}개' if isinstance(tabs, list) else f'글 {len(d["text"].strip()):,}자' if d['text'].strip() else '-'
+        size = f'{n}쪽' if n else f'시트 {sum(k != "cut" for _s, k in tabs)}개' if isinstance(tabs, list) else f'글 {len(d["text"].strip()):,}자' if d['text'].strip() else '사진' if d['name'].lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp')) else '-'
         mark, ai = d.get('ai') or ('🔴', '전달하지 못함')
         cad = low.endswith(('.dwg', '.dxf'))
         if not ai_ok:

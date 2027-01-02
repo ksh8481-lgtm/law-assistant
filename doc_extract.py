@@ -67,6 +67,8 @@ def hangul_text(path):
 
 def extract_text_from_file(path: str) -> str:
     text = ""
+    if path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp')):
+        return text                                                          # 사진을 글로 열면 깨진 글자가 나온다
     try:
         if path.lower().endswith(('.xlsx', '.xlsm')):
             # openpyxl 은 requirements.txt 에 없어 운영 서버에서 import 가 실패하고 빈 글이 되었을 가능성이 크다(2026-12-02 코드·의존성 목록으로 확인,

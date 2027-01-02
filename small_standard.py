@@ -82,7 +82,7 @@ def extras(row):
     return local, national
 
 
-def lines(rows, totals, text, name, cell, limit):
+def lines(rows, totals, text, name, cell, limit, finds=None):
     """소규모 공종 표와 적용 대상 판정 -> 보고서 줄"""
     sc, rg = scope(totals), region(text)
     use = 'no' if 'no' in (sc['state'], rg) else 'yes' if sc['state'] == rg == 'yes' else 'unknown'
@@ -98,6 +98,8 @@ def lines(rows, totals, text, name, cell, limit):
     if len(got) > limit:
         L.append(f'\n이 밖에 {len(got) - limit}개가 더 있습니다(아래 합계에는 들어 있습니다).')
     sums = [sum(x[i] or 0 for x in got) for i in (1, 2)]
+    import findings
+    findings.add(finds, '🧾', '소규모 공사 추가 금액', 1 if rows else 0, f'소규모 공사 추가 금액({"경남 기준" if use == "yes" else "표준품셈"}, 공종 {len(rows)}개)', won=sums[0 if use == 'yes' else 1] or None)
     L += ['', '- 합계(순공사비): ' + (f'경남 기준 약 {sums[0]:,.0f}원, ' if use != 'no' else '') + f'표준품셈 약 {sums[1]:,.0f}원. 간접비와 부가가치세는 들어 있지 않습니다.']
     lost = sum(not r['sure'] for r in rows)
     if lost:

@@ -459,7 +459,9 @@ def check_estimate(tables):
             if r['is_total']:
                 continue
             q, pr, am = r['qty'], r['price'], r['amount']
-            where = {'sheet': t['sheet'], 'row': r['row'], 'name': r['name'], 'spec': r['spec']}
+            where = {'file': t.get('file', ''), 'sheet': t['sheet'], 'row': r['row'], 'name': r['name'], 'spec': r['spec']}
+            if q is not None and pr.get('합계') and am.get('합계') is not None and abs(q * pr['합계'] * (0.01 if r['unit'].strip() in ('%', '％') else 1.0) - am['합계']) <= SUM_TOL:
+                where['settled'] = True                                # 합계는 맞으니 비목을 고쳐도 그 줄의 금액은 그대로다
             comps = [g for g in ('재료비', '노무비', '경비') if pr.get(g) is not None and am.get(g) is not None]
             factor = 0.01 if r['unit'].strip() in ('%', '％') else 1.0         # 요율 줄(부가가치세·조달수수료 등)은 수량 칸이 % 값이다(10 = 10%)
             note = ' x 1/100(요율)' if factor != 1.0 else ''
@@ -472,15 +474,15 @@ def check_estimate(tables):
                         continue
                     exp = q * pr[g] * factor
                     if abs(exp - am[g]) > LINE_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])}{note} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원){tail}'})
+                        findings.append({**where, 'gap': exp - am[g], 'kind': '금액 불일치', 'detail': f'{g}: 수량 {fmt(q)} x 단가 {fmt(pr[g])}{note} = {fmt(exp)}, 기재 금액 {fmt(am[g])} (차이 {fmt(am[g] - exp)}원){tail}'})
                 tp, ta = pr.get('합계'), am.get('합계')
                 if tp and ta is not None:
                     exp = q * tp * factor
                     if abs(exp - ta) > SUM_TOL:
-                        findings.append({**where, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)}{note} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원){tail}'})
+                        findings.append({**where, 'gap': exp - ta, 'whole': True, 'kind': '금액 불일치', 'detail': f'합계: 수량 {fmt(q)} x 합계단가 {fmt(tp)}{note} = {fmt(exp)}, 기재 금액 {fmt(ta)} (차이 {fmt(ta - exp)}원){tail}'})
             parts = [am[g] for g in ('재료비', '노무비', '경비') if am.get(g) is not None]
             if len(parts) >= 2 and am.get('합계') is not None and any(parts) and abs(sum(parts) - am['합계']) > SUM_TOL:
-                findings.append({**where, 'kind': '합계 불일치', 'detail': f'재료비+노무비+경비 = {fmt(sum(parts))}, 기재 합계 {fmt(am["합계"])} (차이 {fmt(am["합계"] - sum(parts))}원)'})
+                findings.append({**where, 'gap': sum(parts) - am['합계'], 'whole': True, 'kind': '합계 불일치', 'detail': f'재료비+노무비+경비 = {fmt(sum(parts))}, 기재 합계 {fmt(am["합계"])} (차이 {fmt(am["합계"] - sum(parts))}원)'})
             total_amount = am.get('합계')
             if (q is None or q == 0) and total_amount not in (None, 0.0) and r['name']:
                 findings.append({**where, 'kind': '수량 없음', 'detail': f'수량이 비어 있거나 0인데 금액 {fmt(total_amount)}이(가) 있습니다.'})

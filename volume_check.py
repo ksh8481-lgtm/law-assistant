@@ -199,7 +199,7 @@ def find_double(books, quantities):
     return out
 
 
-def analyze(estimate_inputs, quantity_inputs, changes=None):
+def analyze(estimate_inputs, quantity_inputs, changes=None, finds=None):
     """-> 보고서에 붙일 글('' 이면 볼 것이 없음)."""
     ok = lambda p: (p.get('name') or p['path']).lower().endswith(('.xlsx', '.xlsm'))
     books, quantities, notes = [], [], []
@@ -217,8 +217,19 @@ def analyze(estimate_inputs, quantity_inputs, changes=None):
                 quantities += quantity_rows(sheet, rows)
         except Exception as e:
             notes.append(f'산출서 "{ec._md_cell(p.get("name") or os.path.basename(p["path"]))}"를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
+    double = find_double(books, quantities)
+    money = money_changes(double)
+    import findings
+    priced = {m['where'] for m in money}
+    for x in double:
+        if x['row']['where'] not in priced:
+            findings.add(finds, '🧾', '부피 환산을 두 번 함', text=x['row']['name'], where=x['row']['where'])      # 금액을 구한 것은 cost_sheet 가 적는다
+    for b, (_a, _x, r) in ((b, x) for book in books for b in book.blocks.values() for x in twice_inside(b)):
+        findings.add(finds, '🧾', '한 단가 안에서 부피 환산을 두 번 함', text=uc._name(b), where=f'{r}행')
     if changes is not None:                                  # 원가계산서 다시 계산(cost_sheet)에 넘길 비목별 차이
-        changes += money_changes(find_double(books, quantities))
+        text = report(books, quantities, notes)
+        changes += money
+        return text
     return report(books, quantities, notes)
 
 

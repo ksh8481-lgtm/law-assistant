@@ -6,6 +6,7 @@
 3. 산근끼리 비교: 같은 작업의 운반거리·작업효율 등이 서로 다른 곳(unit_cost_compare.py).
 4. 품셈 인용: 산근에 적힌 품셈의 부문·절 번호와 연도를 표준품셈 목차(data/pumsem_index.json)와 견준다. 품(숫자)이 맞는지는 보지 않는다.
 """
+import findings
 import ast
 import json
 import os
@@ -389,7 +390,7 @@ def _more(n):
     return [f'- 이 밖에 {n - MAX_LIST}개가 더 있습니다.'] if n > MAX_LIST else []
 
 
-def report(blocks, refs, tag='', costs=(), text=''):
+def report(blocks, refs, tag='', costs=(), text='', finds=None):
     """한 내역서의 산근 점검 결과 -> 보고서 줄"""
     ok, bad, rates, unread, totals, skipped, prices, compared = 0, [], [], 0, [], 0, [], 0
     for b in blocks:
@@ -413,6 +414,18 @@ def report(blocks, refs, tag='', costs=(), text=''):
     L = [f'**산근 검산**{tag}', '', f'- 산근 {len(blocks)}개를 읽었습니다. 계산식 {ok + len(bad)}개를 다시 계산해 {len(bad)}개가 적힌 값과 다릅니다.' + (f' 글이 섞여 풀지 못한 식 {unread}개는 확인하지 않았습니다.' if unread else ''),
          f'- 항목 합과 "계"를 견준 산근 {len(blocks) - skipped}개 중 {len(totals)}개가 다릅니다.' + (f' {skipped}개는 "계"가 여러 번 나오거나 나누는 줄이 있어 견주지 않았습니다.' if skipped else ''),
          f'- 산근의 "계"와 내역서·목록표의 단가를 {compared}곳 견주어 {len(prices)}곳이 다릅니다.']
+    see = '🧾'
+    for b, rn, t, c, s in bad:
+        findings.add(finds, see, '단가산출서의 계산식', text=f'{_name(b)}: {t}', where=f'{rn}행')
+    for b, rn, t, x, y in rates:
+        findings.add(finds, see, '단가산출서의 비율이 글과 식에서 다름', text=f'{_name(b)}: {x:g}% / {y:g}%', where=f'{rn}행')
+    for b, d in totals:
+        findings.add(finds, see, '단가산출서의 "계"', text=_name(b))
+    for b, r, d in prices:
+        gap = {k: x - y for k, (x, y) in d.items()}                         # 합계와 비목이 함께 들어 있다. 다른 것만 들어 있어, 둘 다 적혔는데 합계가 없으면 합계는 같다
+        same = (final_price(b) or {}).get('합계') is not None and r['price'].get('합계') is not None
+        qty = None if r.get('list') else r.get('qty')                        # 목록표에는 공사 수량이 없다
+        findings.add(finds, see, '단가산출서와 내역서의 단가가 다름', text=f'내역서 단가를 단가산출서대로: {_name(b)}', where=r['where'], won=(gap['합계'] if '합계' in gap else 0 if same else sum(gap.values())) * qty if qty else None)
     if rates:
         L.append(f'- 글에 적힌 비율(%)과 식에서 곱한 비율이 다른 곳이 {len(rates)}곳입니다.')
     if bad:
@@ -427,7 +440,7 @@ def report(blocks, refs, tag='', costs=(), text=''):
     if any(b.get('spread') for b in blocks):
         L += ['', '- 이 서식에서는 계산과 단가만 견주었습니다. 소규모 공사 추가 금액은 계산하지 않았습니다.']
     try:
-        same = unit_cost_compare.report(blocks, _name, _cell, MAX_LIST, tag)
+        same = unit_cost_compare.report(blocks, _name, _cell, MAX_LIST, tag, finds)
     except Exception as e:                                                  # 비교가 실패해도 검산 결과는 남긴다
         print(f'[Unit Cost Compare] {type(e).__name__}')
         same = [f'- ⚠️ 산근끼리 조건을 견주는 중 오류가 나 건너뛰었습니다({type(e).__name__}).']
@@ -435,7 +448,7 @@ def report(blocks, refs, tag='', costs=(), text=''):
     small = small_works(blocks, refs)
     if small:
         import small_standard
-        L += ['', f'**소규모 공사 추가 금액**{tag}', '', f'- 전체 수량이 하루 시공량보다 적은 공종이 {len(small)}개입니다.'] + small_standard.lines(small, costs, text, _name, _cell, MAX_LIST)
+        L += ['', f'**소규모 공사 추가 금액**{tag}', '', f'- 전체 수량이 하루 시공량보다 적은 공종이 {len(small)}개입니다.'] + small_standard.lines(small, costs, text, _name, _cell, MAX_LIST, finds)
 
     c = check_citations(blocks)
     if c['cited'] or c['years']:
@@ -451,6 +464,7 @@ def report(blocks, refs, tag='', costs=(), text=''):
             if most and top < newest:
                 L.append(f'- 🟡 대부분 {top}년 품셈입니다. {newest}년 판이 나와 있으니, 설계·발주 시점에 맞는 판인지 확인하십시오.')
         odd = [(b, p, s, '목차에 없는 번호', e) for b, p, s, e in c['missing']] + [(b, p, s, f'목차의 제목은 "{t[1]}"({t[0]})', e) for b, p, s, t, e in c['unrelated']]
+        findings.add(finds, see, '품셈 번호', len(odd), f'{_name(odd[0][0])} {odd[0][1]} {odd[0][2]}' if odd else '')
         if odd:
             L += ['', '| 산근 | 적힌 번호 | 살펴볼 점 | 혹시 이것인지 |', '|---|---|---|---|']
             same = OrderedDict()                                            # 같은 번호를 적은 산근은 한 줄로
@@ -462,7 +476,7 @@ def report(blocks, refs, tag='', costs=(), text=''):
     return L
 
 
-def analyze(estimate_inputs, text=''):
+def analyze(estimate_inputs, text='', finds=None):
     """-> {'markdown': 보고서에 붙일 글, 'ai': AI 에 줄 글}. 단가산출서가 없으면 둘 다 ''. text 는 경남 공사인지 볼 글(프로젝트명과 서류의 글)이다."""
     import small_standard
     import estimate_check as ec
@@ -505,7 +519,10 @@ def analyze(estimate_inputs, text=''):
             notes.append(f'내역서 "{_cell(name)}"의 단가산출서를 점검하는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
     for name, blocks, refs in books:                                        # 원가계산서가 다른 파일에 있을 수 있어 모두 읽은 뒤 쓴다
         try:
-            L += ([''] if L else []) + report(blocks, refs, f' ({_cell(name)})' if len(files) > 1 else '', costs, ' '.join(words))
+            found = []                                                      # 점검하다 고장 난 파일의 것은 버린다
+            L += ([''] if L else []) + report(blocks, refs, f' ({_cell(name)})' if len(files) > 1 else '', costs, ' '.join(words), found)
+            if finds is not None:
+                finds += found
         except Exception as e:
             print(f'[Unit Cost] {type(e).__name__}')
             notes.append(f'내역서 "{_cell(name)}"의 단가산출서를 점검하는 중 오류가 나 건너뛰었습니다({type(e).__name__})')

@@ -18,6 +18,7 @@ import cost_sheet
 import overhead_rates
 import guides
 import price_check
+import findings
 import read_scope
 import report_date
 import review_actions
@@ -2429,13 +2430,15 @@ def _earthwork_report(earthwork_inputs, quantity_inputs, said=None):
     return earthwork_check.markdown(results), results
 
 
-def _xsection_report(xsection_inputs, earthwork_results, job_id, said=None):
+def _xsection_report(xsection_inputs, earthwork_results, job_id, said=None, raw=None):
     """횡단면도 PDF 의 측점별 수량 표를 AI 가 옮겨 적고(표마다 두 번), 같이 올린 토공량계산서의 단면적과 프로그램이 대조한 글(없으면 빈 글)."""
     import xsection_check
     r = xsection_check.analyze(xsection_inputs, earthwork_results, progress=lambda text: _dr_stage(job_id, text))
     for it in xsection_inputs if said is not None else ():                      # 파일마다 (견준 칸 수, 읽지 못하거나 확정하지 못한 표 수)
         bad = sum(x[0] == it['name'] for x in r.get('unread') or []) + sum(x['file'] == it['name'] for x in r.get('unconfirmed_tables') or [])
         said[it['name']] = (((r.get('per_file') or {}).get(it['name']) or {}).get('cells', 0), bad)
+    if raw is not None:
+        raw['xsection'] = r
     return r.get('markdown') or ''
 
 
@@ -2515,6 +2518,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         consistency_md = ''
         standard_md = ''
         actions_md = ''
+        finds, raw, cost_changes, priced = [], {}, [], False                                                    # 보고서 맨 앞 '먼저 볼 것'에 모을 지적(findings)
         report_scope, earth_said, cross_said, acted = None, {}, {}, False                                    # 프로그램이 서류를 어디까지 읽었는지(read_scope)
         overhead = {'markdown': '', 'ai': ''}
         unit_prices = {'markdown': '', 'ai': ''}
@@ -2530,25 +2534,32 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             if estimate_inputs and "cost" in review_modes:
                 _dr_stage(job_id, "조달청 최신 제비율표를 확인해 내역서와 맞춰 보는 중입니다")
                 try:
-                    overhead = overhead_rates.analyze(estimate_inputs, project_domain, LAW_KEY)
+                    found = []
+                    overhead = overhead_rates.analyze(estimate_inputs, project_domain, LAW_KEY, found)
+                    finds += found
                 except Exception as e:
                     print(f"[Design Review] 제비율 대조 실패: {type(e).__name__}")
                     overhead = {'markdown': '- ⚠️ 제비율 대조 중 오류가 나 건너뛰었습니다. 제비율은 조달청 표로 직접 확인해 주세요.', 'ai': '(제비율 대조 실패. 요율을 기억으로 쓰지 마십시오.)'}
                 try:
                     _dr_stage(job_id, "노임단가·표준시장단가를 공표된 값과 견주는 중입니다")
-                    unit_prices = price_check.analyze(estimate_inputs)
+                    found = []
+                    unit_prices = price_check.analyze(estimate_inputs, found)
+                    finds += found
                 except Exception as e:
                     print(f"[Design Review] 단가 대조 실패: {type(e).__name__}")
                     unit_prices = {'markdown': '- ⚠️ 노임단가·표준시장단가 대조 중 오류가 나 건너뛰었습니다.', 'ai': '(단가 대조 실패. 단가를 기억으로 쓰지 마십시오)'}
                 try:
                     _dr_stage(job_id, "단가산출서(산근)의 계산과 품셈 번호를 점검하는 중입니다")
-                    unit_costs = unit_cost_check.analyze(estimate_inputs, f'{project_name} {extracted_text_combined}')
+                    found = []
+                    unit_costs = unit_cost_check.analyze(estimate_inputs, f'{project_name} {extracted_text_combined}', found)
+                    finds += found
                 except Exception as e:
                     print(f"[Design Review] 산근 점검 실패: {type(e).__name__}")
                     unit_costs = {'markdown': '- ⚠️ 단가산출서(산근) 점검 중 오류가 나 건너뛰었습니다.', 'ai': '(산근 점검 실패. 품셈 번호와 품을 기억으로 쓰지 마십시오)'}
                 try:
-                    cost_changes = []
-                    volume_md = volume_check.analyze(estimate_inputs, quantity_inputs, cost_changes)
+                    found = []
+                    volume_md = volume_check.analyze(estimate_inputs, quantity_inputs, cost_changes, found)
+                    finds += found
                 except Exception as e:
                     print(f"[Design Review] 부피 환산 점검 실패: {type(e).__name__}")
                     volume_md = '- ⚠️ 부피 환산을 두 번 한 곳을 찾는 중 오류가 나 건너뛰었습니다.'
@@ -2556,7 +2567,10 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     unit_costs = {'markdown': '\n\n'.join(x for x in (unit_costs['markdown'], volume_md) if x), 'ai': '\n\n'.join(x for x in (unit_costs['ai'], volume_md) if x)}
                 try:
                     _dr_stage(job_id, "원가계산서를 다시 계산하는 중입니다")
-                    sheet_md = cost_sheet.analyze(estimate_inputs, code_check.get('compare'), cost_changes)
+                    found = []
+                    sheet_md = cost_sheet.analyze(estimate_inputs, code_check.get('compare'), cost_changes, found)
+                    finds += found
+                    priced = True
                 except Exception as e:
                     print(f"[Design Review] 원가계산서 재계산 실패: {type(e).__name__}")
                     sheet_md = '- ⚠️ 원가계산서를 다시 계산하는 중 오류가 나 건너뛰었습니다.'
@@ -2579,7 +2593,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     earth_said.clear()
             if xsection_inputs:
                 try:
-                    xsection_md = _xsection_report(xsection_inputs, earthwork_results, job_id, cross_said)
+                    xsection_md = _xsection_report(xsection_inputs, earthwork_results, job_id, cross_said, raw)
                 except Exception as e:
                     print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
                     xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
@@ -2590,12 +2604,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     agreed = doc_consistency.analyze(report_inputs, [x for x in estimate_inputs + quantity_inputs if not x['name'].lower().endswith('.xls')],
                                                              progress=lambda text: _dr_stage(job_id, text), store=picture_store)
                     consistency_md, report_scope = agreed['markdown'], agreed.get('scope')
+                    raw['consistency'] = agreed
                 except Exception as e:
                     print(f"[Design Review] 서류 값 견주기 실패: {type(e).__name__}: {e}")
                     consistency_md = '- ⚠️ 서류끼리 값을 견주는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
                 try:
                     _dr_stage(job_id, "기준값과 설계값을 맞춰 보는 중입니다")
-                    standard_md = standard_check.analyze(report_inputs, kcsc_live.known_names(), project_name, extracted_text_combined, progress=lambda text: _dr_stage(job_id, text), store=picture_store)
+                    found = []
+                    standard_md = standard_check.analyze(report_inputs, kcsc_live.known_names(), project_name, extracted_text_combined, progress=lambda text: _dr_stage(job_id, text), store=picture_store, finds=found)
+                    finds += found
                 except Exception as e:
                     print(f"[Design Review] 기준값 대조 실패: {type(e).__name__}")
                     standard_md = '- ⚠️ 기준값과 설계값을 맞춰 보는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
@@ -2608,8 +2625,9 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                                 r['cad'] = '\n'.join(lines)
                                 break
                     kinds = {'file_estimate': '내역서', 'file_quantity': '산출서', 'file_drawing': '도면'}
-                    actions_md = review_actions.analyze(report_inputs + action_inputs, [{'name': d['name'], 'kind': kinds[d['category']], 'text': d.get('cad') or d['text']} for d in review_docs if d['category'] in kinds],
-                                                        progress=lambda text: _dr_stage(job_id, text), store=picture_store)['markdown']
+                    raw['actions'] = review_actions.analyze(report_inputs + action_inputs, [{'name': d['name'], 'kind': kinds[d['category']], 'text': d.get('cad') or d['text']} for d in review_docs if d['category'] in kinds],
+                                                        progress=lambda text: _dr_stage(job_id, text), store=picture_store)
+                    actions_md = raw['actions']['markdown']
                     acted = True
                 except Exception as e:
                     print(f"[Design Review] 의견 반영 확인 실패: {type(e).__name__}: {e}")
@@ -2866,7 +2884,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         final_text = '\n\n'.join(x for x in (evidence_md, final_text) if x)
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
-        scope_table = ''
+        scope_table, scope_rows = '', []
         try:
             for d in review_docs:
                 d['used'] = {k: v for p in {'file_estimate': estimate_inputs, 'file_quantity': quantity_inputs}.get(d['category'], ()) if p['name'] == d['name'] for k, v in (p.get('used') or {}).items()}
@@ -2877,6 +2895,24 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         except Exception as e:
             print(f"[Design Review] 읽은 범위 정리 실패: {type(e).__name__}: {e}")
             front.append("## 📂 서류를 어디까지 읽었나\n\n- ⚠️ 읽은 범위를 정리하는 중 오류가 나 적지 못했습니다. 빠진 부분이 있을 수 있습니다.")
+        try:
+            missed = []
+            if not priced:                                                     # 원가계산서를 다시 계산하지 않았거나 못 했어도 수량 차이의 직접비는 적는다
+                try:
+                    found = []
+                    cost_sheet.collect(found, [], code_check.get('compare'), cost_changes)
+                    finds += found
+                except Exception as e:
+                    print(f"[Design Review] 수량 차이 모으기 실패: {type(e).__name__}: {e}")
+                    missed = ['🧮 수량 차이의 금액']
+            broken = missed + findings.gather(finds, {'estimate': code_check, 'drawing': drawing_check, 'earthwork': earthwork_results, **raw})
+            broken += findings.skipped({'🧮': code_check.get('markdown'), '💰': overhead['markdown'], '👷': unit_prices['markdown'], '🧾': unit_costs['markdown'], '🏗️': earthwork_md,
+                                        '📐': f"{xsection_md}{drawing_check.get('markdown') or ''}", '📖': consistency_md, '📏': standard_md, '🗂️': actions_md})
+            failed = ai_result.startswith("🔴 [오류]")
+            front.insert(0, "## 📌 먼저 볼 것\n\n" + findings.report(finds, [] if failed else findings.ai_titles(ai_result), sum(bool(x['bad']) for x in scope_rows), list(dict.fromkeys(broken)), not failed))
+        except Exception as e:
+            print(f"[Design Review] 먼저 볼 것 정리 실패: {type(e).__name__}: {e}")
+            front.insert(0, "## 📌 먼저 볼 것\n\n- ⚠️ 지적을 모으는 중 오류가 나 정리하지 못했습니다. 아래 점검 결과를 차례로 봐 주세요.")
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if overhead['markdown']:
