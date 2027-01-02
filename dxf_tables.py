@@ -822,7 +822,7 @@ def take_specs(path):
 _LINES = {}
 
 
-def text_lines(texts, most=6000):
+def text_lines(texts, most=20000):
     """도면 글자를 같은 높이에서 가까이 있는 것끼리 이어 줄로 만든다(같은 줄은 한 번만)."""
     rows, out = [], {}
     for t in sorted(texts, key=lambda t: (-t['y'], t['x'])):
@@ -834,15 +834,15 @@ def text_lines(texts, most=6000):
         cur, end = '', None
         for t in sorted(r, key=lambda t: t['x']):
             left = t['x'] - t['w'] / 2
-            if end is not None and left - end > 4 * t['h']:
+            if end is not None and left - end > 10 * t['h']:
                 out[cur] = 1
                 cur = ''
             cur = (cur + ' ' + t['text'].replace('\n', ' ')).strip()
             end = t['x'] + t['w'] / 2
         out[cur] = 1
         if len(out) > most:
-            break
-    return list(out)[:most]
+            return list(out)[:most] + ['(도면 글자가 많아 일부만 읽었습니다)']
+    return list(out)
 
 
 def take_lines(path):

@@ -23,6 +23,15 @@ class FindTest(unittest.TestCase):
         self.assertEqual(ra.passages([s(1, '수급인은 검토의견을 제출하여야 한다.')])[0], [])        # 시방서의 일반 규정
         self.assertEqual(len(ra.passages([s(1, '가 | 나', '심의 조치계획서.xlsx')])[0]), 1)
 
+    def test_long_table_is_followed(self):
+        s = lambda no, t: {'file': '설계보고서.pdf', 'no': no, 'loc': '', 'text': t}
+        secs = [s(80, '심의 의견 조치계획서\n반영여부')] + [s(k, '가 | 반영함\n나 | 미반영') for k in range(81, 90)] + [s(k, '보통 글') for k in range(90, 99)]
+        self.assertEqual([x['no'] for x in ra.passages(secs)[0]], list(range(80, 90)))
+
+    def test_similar_sentence_is_not_the_original(self):
+        sec = {'file': 'r', 'no': 1, 'loc': '', 'text': '가상배수관 부설 규격 간격 300 검토 바람 요청'}
+        self.assertEqual(ra.clean([{'p': 1, 'q': '가상배수관 부설 규격 간격 300 변경 바람 요청'}], [sec]), ([], 1))
+
     def test_lines_know_their_title(self):
         L = ra.Lines()
         L.add('내역서.xlsx', '내역서', '', EST)
@@ -39,7 +48,7 @@ class FindTest(unittest.TestCase):
         got, bad = ra.clean([{'p': 9, 'q': '경관등 3개소를 2개소로 수량을 변경한다.', 'act': '반영하였음을 확인', 'said': '반영', 'kind': '변경', 'old': '3개소', 'new': '5개소', 'key': ['경관등']},
                              {'p': 2, 'q': '터널을 300 m 로 늘릴 것'}, '글', {'p': 2, 'q': '난간 높이를 1.0m에서 1.2m로 높일 것', 'act': '반영함', 'said': '반영'}], [sec])
         self.assertEqual((len(got), bad), (2, 2))
-        self.assertEqual((got[0]['act'], got[0]['said'], got[0]['old'], got[0]['new']), ('', ra.SAID[3], '3개소', ''))      # 지어낸 조치와 값은 지운다
+        self.assertEqual((got[0]['act'], got[0]['said'], got[0]['old'], got[0]['new']), ('', ra.LOST, '3개소', ''))      # 지어낸 조치와 값은 지운다
         self.assertEqual(got[1]['said'], '반영')
 
 
@@ -75,9 +84,37 @@ class SettleTest(unittest.TestCase):
         self.assertIn('확정할 수 없음', ra.label({**it, 'full': False})[1])
         self.assertIn('✅', ra.label({**it, 'full': True})[1])
 
+    def test_units(self):
+        it = item(key=['옹벽'], old='100m', new='125m')
+        self.assertEqual(self.go(it, '반영', '옹벽 | 90 | m | 125,000'), '모름')               # 단가는 길이가 아니다
+        self.assertEqual(self.go(it, '반영', '옹벽 | 125 | ㎡'), '모름')
+        self.assertEqual(self.go(it, '반영', '옹벽 | 125 | m | 30,000'), '반영')
+        t = item(key=['포장'], old='100mm', new='150mm')
+        for s in ('포장 T=0.15m', '포장 T=15cm', '포장 T=150', '포장 150 mm'):
+            self.assertEqual(self.go(t, '반영', s), '반영', s)
+        self.assertEqual(self.go(t, '남음', '포장 T=0.1m'), '남음')
+        both = item(key=['가설도로'], new='폭 4m, 연장 80m')
+        self.assertEqual(self.go(both, '반영', '가설도로 폭 4m'), '모름')                      # 둘 중 하나만 맞다
+        self.assertEqual(self.go(both, '반영', '가설도로 폭 4m, 연장 80m'), '반영')
+
+    def test_a_line_the_ai_did_not_pick(self):
+        it = item(key=['배수관'], old='300mm', new='450mm')
+        rows = [self.row('배수관 | 450mm'), self.row('배수관 | 300mm')]
+        self.assertEqual(ra.settle(it, {'s': '반영', 'n': [1]}, rows)[0], '섞임')
+        self.assertEqual(ra.settle(it, {'s': '남음', 'n': [2]}, rows)[0], '섞임')
+
+    def test_words_deletion_and_labels(self):
+        w = item(key=['포장'], old='아스콘', new='투수콘크리트')
+        self.assertEqual(self.go(w, '반영', '아스콘을 투수콘크리트로 변경 검토'), '모름')
+        d = item(key=['오탁방지막 설치'], used=['오탁방지막'], kind='삭제')
+        self.assertEqual(self.go(d, '남음', '오탁방지막(부유식)'), '남음')
+        self.assertIn('✅', ra.label({**d, 'said': '반영', 'state': '없음', 'full': True})[1])      # 삭제했다고 적혔고 정말 없다
+        self.assertIn('보고서에만', ra.label({**w, 'state': '반영', 'proof': [{'kind': '보고서'}]})[1])
+        self.assertIn('나머지를 확인', ra.label({**w, 'said': '일부 반영', 'state': '반영', 'proof': [{'kind': '내역서'}]})[1])
+
     def test_bad_line_numbers(self):
         it = item(key=['경관등'], old='3개소', new='2개소')
-        for v in (None, '글', {'s': '반영', 'n': 'x'}, {'s': '반영', 'n': [None, '1a', 0, -1]}):
+        for v in (None, '글', {'s': '반영', 'n': 'x'}, {'s': '반영', 'n': [None, '1a', '①', 0, -1]}):
             self.assertEqual(ra.settle(it, v, [self.row('경관등 2')])[0], '모름')
 
 
@@ -109,12 +146,32 @@ class FlowTest(unittest.TestCase):
         self.assertLess(md.index('난간 높이를'), md.index('경관등 3개소'))                 # 확인할 것부터
         self.assertNotIn('반영함 |', seen[1].split('관련 줄:')[1].split('\n\n')[0])         # 의견이 적힌 자리는 근거가 아니다
 
+    def test_second_round_findings(self):
+        q = '난간 높이를 1.0m에서 1.2m로 높일 것'
+        text = VE + '요약\n- ' + q + '\n'
+        e = {'items': [{'p': 1, 'q': q, 'key': ['난간']}, {'p': 1, 'q': q, 'act': '반영함', 'said': '반영', 'key': ['난간']}]}
+        items = self.run_it([e, None], text=text)[0]['items']
+        self.assertEqual([(i['act'], i['said']) for i in items], [('반영함', '반영')])          # 조치가 적힌 쪽을 남긴다
+        row = SettleTest().row
+        rows = [row(f'막 연장 120m ({n})') for n in range(3)] + [row('막 연장 100m')]
+        self.assertEqual(ra.settle(item(key=['막'], old='100m', new='120m'), {'s': '섞임', 'n': [1, 2, 3, 4]}, rows)[0], '섞임')
+        L = ra.Lines()
+        L.add('e', '내역서', '', '[엑셀 시트: 가]\n1. 가상 포장(표층)[㎡]\nt = 0.2\n오탁방지막(부유식)\n가시설 공법')
+        it = item(key=['오탁방지막 설치', '가시설'])
+        self.assertIn('오탁방지막(부유식)', [r['text'] for r in L.find(it)[0]])
+        self.assertIn('t = 0.2', [r['text'] for r in L.find(item(key=['표층']))[0]])
+
     def test_ai_failure_and_nothing_to_read(self):
         res, _ = self.run_it([None, None])
         self.assertIn('읽지 못한 곳이 있습니다', res['markdown'])
         self.assertIn('구체적인 의견을 찾지 못했습니다', self.run_it([{'items': []}, None])[0]['markdown'])
         res, seen = self.run_it([{'items': []}, None], text='보통 글\n')
         self.assertEqual((res['markdown'], seen), ('', []))
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'x.xlsx')
+            with open(p, 'w') as f:
+                f.write('깨진 파일')
+            self.assertIn('조치계획.xlsx', ra.analyze([{'path': p, 'name': '조치계획.xlsx'}], [])['markdown'])
 
 
 class DrawingTextTest(unittest.TestCase):

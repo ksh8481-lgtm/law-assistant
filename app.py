@@ -2487,7 +2487,11 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                         label = f'{fname} ({n}번째)'
                     report_inputs.append({'path': path, 'name': label})
                 elif category == 'file_report' and fname.lower().endswith(('.xlsx', '.xlsm')):
-                    action_inputs.append({'path': path, 'name': fname})
+                    n, label, used = 1, fname, {x['name'] for x in report_inputs + action_inputs}
+                    while label in used:
+                        n += 1
+                        label = f'{fname} ({n}번째)'
+                    action_inputs.append({'path': path, 'name': label})
                 else:
                     try:
                         os.remove(path)
@@ -2586,7 +2590,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     for d in drawing_inputs:
                         lines = dxf_tables.take_lines(d['path'])
                         for r in review_docs:
-                            if lines and r['category'] == 'file_drawing' and r['name'] == d['name'] and not r['text']:
+                            if lines and r['category'] == 'file_drawing' and r['name'] == d['name'] and not r['text'].strip() and 'cad' not in r:
                                 r['cad'] = '\n'.join(lines)
                                 break
                     kinds = {'file_estimate': '내역서', 'file_quantity': '산출서', 'file_drawing': '도면'}

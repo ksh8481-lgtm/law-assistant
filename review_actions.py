@@ -10,15 +10,18 @@
 import json
 import math
 import re
+import unicodedata
 
 import doc_consistency as dc
 import evidence as ev
 
-STRONG = re.compile(r'설계\s*V\.?E|설계\s*경제성\s*검토|VE\s*(?:제안|워크[숍샵]|아이디어)|(?:심의|자문|검토|협의|평가)\s*(?:위원회?)?\s*(?:의견|의결|결과)[^\n]{0,15}(?:조치|반영|답변|회신)|의결\s*사항|조건부\s*(?:채택|의결|가결)|조치\s*(?:계획|결과)\s*(?:서|표)|반영\s*여부|미반영\s*사유')
+STRONG = re.compile(r'설계\s*V\.?E|설계\s*경제성\s*검토|VE\s*(?:제안|워크[숍샵]|아이디어)|(?:심의|자문|검토|협의|평가)\s*(?:위원회?)?\s*(?:의견|의결|결과)[^\n]{0,15}(?:조치|반영|답변|회신)|의결\s*사항|조건부\s*(?:채택|의결|가결)|조치\s*(?:계획|결과)\s*(?:서|표)|반영\s*여부|미반영\s*사유|(?:심의|자문|검토|위원|기관)\s*의견\s*[|\n]\s*조치')
 WEAK = re.compile(r'(?:심의|자문|검토|위원|기관|부서)\s*의견|조치\s*(?:계획|결과|사항|내용)|미반영|반영\s*(?:함|하였|했|완료|예정)|제안명|지적\s*사항|보완\s*사항')
 NAME = re.compile(r'VE|조치|심의|자문|의견|경제성', re.I)
 MAX_SECS, MAX_CHUNK, MAX_ITEMS, BATCH, LINES = 60, 9_000, 120, 8, 14
+CUT = '(도면 글자가 많아 일부만 읽었습니다)'
 SAID = ('반영', '일부 반영', '미반영', '적혀 있지 않음')
+LOST = '확인 못 함'                                      # AI 가 옮긴 조치가 원문에 없다
 
 EXTRACT = """너는 건설공사 설계 서류에서 글을 그대로 옮겨 적는 사람이다. 아래 글에서 설계VE 제안, 심의·자문·검토·협의 의견(지적, 조건, 권고)을 한 건씩 옮겨 적어라.
 - 이 공사의 설계를 고치거나 살피라는 구체적인 의견만 적는다. 회의 일정, 일반 설명, 법령·시방서의 일반 규정, 목차, 이 공사와 상관없는 글은 적지 않는다. 없으면 빈 목록을 낸다.
@@ -47,7 +50,7 @@ JSON 으로만 답하라: {"r": [{"id": 1, "s": "모름", "n": [], "why": ""}]}
 
 
 def passages(secs):
-    """의견이 적혀 있을 만한 구역 -> (구역들, 넘쳐서 뺀 수). 표가 다음 쪽으로 이어지므로 뒤의 두 구역까지 본다."""
+    """의견이 적혀 있을 만한 구역 -> (구역들, 넘쳐서 뺀 수). 표가 다음 쪽으로 이어지므로 뒤도 함께 본다."""
     by = {}
     for s in secs:
         by.setdefault(s['file'], []).append(s)
@@ -59,23 +62,57 @@ def passages(secs):
                 score += 3
             if score < 3 or len(re.findall(r'[·.…]{6,}', s['text'])) > 5:               # 목차
                 continue
-            for k in range(3):
-                if i + k < len(ss):
-                    key = (f, ss[i + k]['no'])
-                    pick[key] = max(pick.get(key, (0, None))[0], score - k * .5), ss[i + k]
+            k = 0
+            while i + k < len(ss) and (k < 3 or len(WEAK.findall(ss[i + k]['text'])) >= 2):        # 두 쪽은 그냥, 그 뒤는 조치·반영 말이 이어지는 동안
+                key = (f, ss[i + k]['no'])
+                pick[key] = max(pick.get(key, (0, None))[0], score - min(k, 4) * .5), ss[i + k]
+                k += 1
     best = sorted(pick.values(), key=lambda x: -x[0])
     keep = {(s['file'], s['no']) for _, s in best[:MAX_SECS]}
     return [s for s in secs if (s['file'], s['no']) in keep], max(0, len(best) - MAX_SECS)
 
 
-def _nums(s):
-    return [float(x) for x in ev._numbers(s)]
+_LEN = {'mm': .001, 'cm': .01, 'm': 1., 'km': 1000.}
+_QTY = re.compile(r'(?P<pre>[=@φ∅×x*]|(?<![a-z])[dhbtlw])?\s*(?P<n>\d+(?:\.\d+)?)\s*\|?\s*(?P<u>(?:mm|cm|km|m)(?![a-z0-9²³])|m[23]|[a-z]+|[가-힣]{1,2})?')
 
 
-def _has(text, wanted):
-    """wanted 의 수가 줄에 하나라도 있는가. 21.178 m 와 21,178 mm 는 같은 수로 본다."""
-    have = _nums(text)
-    return any(abs(h - w * k) <= 1e-6 * max(1, abs(h)) for w in wanted for h in have for k in ((1, 1000, .001) if w % 1 or len(str(w).replace('.', '').strip('0')) >= 3 else (1,)))
+def _qty(text):
+    """글 속의 수 -> [(값, 길이면 m 로 바꾼 값, 단위, 규격 기호가 앞에 있는가)]"""
+    t = unicodedata.normalize('NFKC', str(text)).lower().replace('φ', 'φ')
+    t = ev._COMMA.sub(lambda m: m.group().replace(',', ''), t)
+    out = []
+    for m in _QTY.finditer(t):
+        v, u = float(m['n']), re.sub(r'(?<=[가-힣])[를을로으은는이가의에]$', '', m['u'] or '')
+        out.append((v, v * _LEN[u] if u in _LEN else None, u, bool(m['pre'])))
+    return out
+
+
+_OTHER = {'m2', 'm3', '개', '개소', '본', '식', 'ea', 'span', '원', '기', '매', '톤', 'ton', 't', 'kg', 'set', '조', '회', '명', '일', '월', '년', '호', '호표'}
+
+
+def _eq(want, have, free):
+    """want 가 길이면 단위를 맞춰 견준다. 단위 없는 수의 mm/m 환산은 규격 기호(T=, D, ×)가 앞에 있거나 도면(free)일 때만 한다.
+    그러지 않으면 125 m 가 단가 125,000 과 같아진다."""
+    near = lambda a, b: abs(a - b) <= 1e-6 * max(1, abs(b))
+    if want[1] is None:
+        return near(want[0], have[0])
+    if have[1] is not None:
+        return near(want[1], have[1])
+    if have[2] in _OTHER:
+        return False
+    return near(want[0], have[0]) or (have[3] or free) and any(near(want[1], have[0] * k) for k in (.001, 1.))
+
+
+def _which(row, wanted):
+    """wanted 중 그 줄에 있는 것의 번호"""
+    have, free = _qty(row['text']), row['kind'] == '도면'
+    return {n for n, w in enumerate(wanted) if any(_eq(w, h, free) for h in have)}
+
+
+def _only(a, b):
+    """a 에는 있고 b 에는 없는 수"""
+    same = lambda x, y: abs(x[1] - y[1]) < 1e-9 if x[1] is not None and y[1] is not None else x[0] == y[0]
+    return [x for x in _qty(a) if not any(same(x, y) for y in _qty(b))]
 
 
 COMMON = set('두께 높이 간격 수량 규격 계획 설치 운영 운영비 적용 변경 삭제 추가 조정 비용 단가 금액 품명 길이 연장 강도 재료 자재 공사 작업 시공 현장 설계 검토 반영 계상'.split())
@@ -99,16 +136,20 @@ class Lines:
             if sheet and HEAD.match(line):                                            # 'L1 = 0.3' 같은 줄이 어느 공종의 것인지 알 수 있게 제목을 기억한다
                 head = line.split(' | ')[0][:60] if not line.startswith('제') else ' '.join(line.split(' | ')[:3])[:60]
             n = ev._norm(line)
-            if len(n) >= 4 and re.search('[가-힣a-z]', n) and (file, sheet, head, n) not in self.seen:
+            if (len(n) >= 4 or head and re.search(r'\d', n)) and re.search('[가-힣a-z]', n) and (file, sheet, head, n) not in self.seen:
                 self.seen.add((file, sheet, head, n))
-                self.rows.append({'file': file, 'kind': kind, 'loc': f'시트 "{sheet}"' if sheet else loc, 'text': line[:260], 'norm': n, 'head': '' if line.startswith(head[:20]) else head, 'up': ev._norm(head)})
+                self.rows.append({'file': file, 'kind': kind, 'loc': f'시트 "{sheet}"' if sheet else loc, 'text': line[:600], 'norm': n, 'head': '' if line.startswith(head[:20]) else head, 'up': ev._norm(head)})
 
     def find(self, item):
         """관련 있는 줄. 드물게 나오는 낱말일수록 크게 친다. 서류 종류가 한쪽으로 쏠리지 않게 고른다."""
         keys = list(dict.fromkeys(n for k in item['key'] for n in [ev._norm(k)] if len(n) >= 2))
         whole = lambda w: [i for i, r in enumerate(self.rows) if w in r['norm'] or w in r['up']]
-        if not any(whole(w) for w in keys):                                     # '포장 두께'처럼 묶인 말이 없으면 낱말로 나눠 다시 찾는다
-            keys = [n for n in dict.fromkeys(ev._norm(w) for k in item['key'] for w in re.findall(r'[가-힣A-Za-z]{2,}', k)) if len(n) >= 2 and n not in COMMON] or keys
+        split = []
+        for k in item['key']:                                                          # '포장 두께'처럼 묶인 말이 없으면 그 말만 낱말로 나눠 다시 찾는다
+            n = ev._norm(k)
+            parts = [x for x in (ev._norm(w) for w in re.findall(r'[가-힣A-Za-z]{2,}', k)) if len(x) >= 2 and x not in COMMON]
+            split += [n] if len(n) >= 2 and whole(n) or not parts else parts
+        keys = [n for n in dict.fromkeys(split) if len(n) >= 2] or keys
         item['used'] = keys
         more = [n for n in dict.fromkeys(ev._norm(w) for w in re.findall(r'[가-힣A-Za-z]{2,}', item['old'] + ' ' + item['new'])) if len(n) >= 2 and n not in keys]
         hit = {w: whole(w) for w in keys + more}
@@ -119,8 +160,9 @@ class Lines:
                 score[i] = score.get(i, 0) + (v if w in self.rows[i]['norm'] else v * .7)
             if w in keys:
                 main |= set(ids)
-        nums = _nums(item['old'] + ' ' + item['new'])
-        top = sorted(main, key=lambda i: -(score[i] + (3 if nums and _has(self.rows[i]['text'], nums) else 0)))
+        nums = _qty(item['old'] + ' ' + item['new'])
+        near = sorted(main, key=lambda i: -score[i])[:2000]                          # 흔한 품명이면 수만 줄이 걸린다
+        top = sorted(near, key=lambda i: -(score[i] + (3 if nums and _which(self.rows[i], nums) else 0)))
         room, out = {'내역서': 6, '산출서': 4, '도면': 3, '보고서': 3}, []
         for i in top:
             k = self.rows[i]['kind']
@@ -128,6 +170,12 @@ class Lines:
                 room[k] = room.get(k, 2) - 1
                 out.append(self.rows[i])
         return out, len(main)
+
+
+def _real(text, quote):
+    """원문에 그대로 있는가. '비슷한 줄'은 아니다."""
+    hit = ev.Source('', text).find(quote.rstrip('.…')) if quote else None
+    return bool(hit) and hit[0] != ev.SIMILAR
 
 
 def clean(raw, chunk):
@@ -140,20 +188,23 @@ def clean(raw, chunk):
         txt = lambda k, n: re.sub(r'\s+', ' ', str(x.get(k) or '')).strip()[:n]
         q = txt('q', 160)
         order = sorted(chunk, key=lambda s: str(s['no']) != str(x.get('p')))
-        sec = next((s for s in order if len(ev._norm(q)) >= 8 and ev.Source('', s['text']).find(q.rstrip('.…'))), None)
+        sec = next((s for s in order if len(ev._norm(q)) >= 8 and _real(s['text'], q)), None)
         if sec is None:
             bad += 1
             continue
-        act = txt('act', 160)
-        if act and not any(ev.Source('', s['text']).find(act.rstrip('.…')) for s in chunk if s['file'] == sec['file'] and s['no'] in (sec['no'], sec['no'] + 1)):
-            act = ''
-        said = txt('said', 20)
-        said = said if said in SAID and act else SAID[3]                             # 조치 글이 원문에 없으면 '반영'이라고 믿지 않는다
-        both = ev._norm(q + ' ' + act + ' ' + sec['text'])
-        old, new = (v if ev._norm(v) in both else '' for v in (txt('old', 60), txt('new', 60)))
+        act, said = txt('act', 160), txt('said', 20)
+        home = next((s for s in chunk if act and s['file'] == sec['file'] and s['no'] in (sec['no'], sec['no'] + 1) and _real(s['text'], act)), None)
+        if act and home is None:
+            act, said = '', LOST                                                        # 조치 글이 원문에 없으면 '반영'이라고 믿지 않는다
+        elif not act or said not in SAID:
+            said = SAID[3]
+        body = sec['text'] + '\n' + (home['text'] if home else '')
+        src, qs = ev._norm(body), _qty(body)
+        has = lambda v: bool(v) and all(ev._norm(w) in src for w in re.findall(r'[가-힣A-Za-z]{2,}', v)) and all(any(w[0] == h[0] and (not w[2] or h[2] == w[2]) for h in qs) for w in _qty(v))
+        old, new = (v if has(v) else '' for v in (txt('old', 60), txt('new', 60)))
         kind = txt('kind', 4)
         keys = [str(k)[:30] for k in x.get('key') if str(k).strip()][:5] if isinstance(x.get('key'), list) else []
-        out.append({'q': q, 'act': act, 'said': said, 'src': txt('src', 10) or '기타', 'kind': kind if kind in ('변경', '삭제', '추가') else '기타', 'old': old, 'new': new, 'key': keys, 'sec': sec})
+        out.append({'q': q, 'act': act, 'said': said, 'src': txt('src', 10) or '기타', 'kind': kind if kind in ('변경', '삭제', '추가') else '기타', 'old': old, 'new': new, 'key': keys, 'sec': sec, 'home': home or sec})
     return out, bad
 
 
@@ -164,38 +215,44 @@ def settle(item, verdict, lines):
         return '없음', [], f'찾아본 낱말: {", ".join(used)}' if used else '찾아볼 낱말을 정하지 못함'
     v = verdict if isinstance(verdict, dict) else {}
     ids = v.get('n') if isinstance(v.get('n'), list) else []
-    rows = [lines[int(i) - 1] for i in ids if str(i).isdigit() and 0 < int(i) <= len(lines)][:3]
+    rows = [lines[int(i) - 1] for i in ids if re.fullmatch(r'[0-9]{1,3}', str(i)) and 0 < int(i) <= len(lines)]
     why = re.sub(r'\s+', ' ', str(v.get('why') or ''))[:60]
     s = v.get('s')
     if s not in ('반영', '남음', '섞임') or not rows:
         return '모름', rows or lines[:1], why or 'AI가 판단하지 못함'
-    old, new = set(_nums(item['old'])), set(_nums(item['new']))
-    if s == '섞임':
-        words = lambda t: {ev._norm(w) for w in re.findall(r'[가-힣A-Za-z]{2,}', t)}
-        nw, ow = words(item['new']) - words(item['old']), words(item['old']) - words(item['new'])
-        test = (lambda r, n, w: _has(r['text'], n)) if new - old and old - new else (lambda r, n, w: any(x in r['norm'] for x in w))
-        a = [r for r in rows if test(r, new - old, nw) and not test(r, old - new, ow)]
-        b = [r for r in rows if test(r, old - new, ow) and not test(r, new - old, nw)]
-        return ('섞임', [a[0], b[0]], why) if a and b else ('모름', rows, '바뀐 줄과 옛 줄을 프로그램이 확인하지 못함')
-    want = (new - old) if s == '반영' else (old - new)
-    if want:
-        good = [r for r in rows if _has(r['text'], want)]
-        if not good:
-            return '모름', rows, f'{"바꾼 뒤" if s == "반영" else "바꾸기 전"}의 수가 그 줄에 없음'
-        other = (old - new) if s == '반영' else (new - old)
-        clear = [r for r in good if not (other and _has(r['text'], other))]
-        return (s, clear, why) if clear else ('모름', good, '바꾸기 전과 뒤의 수가 한 줄에 함께 있음')
-    if s == '남음' and item['kind'] == '삭제':
-        good = [r for r in rows if any(ev._norm(k) in r['norm'] for k in item['key'])]
-        return ('남음', good, why) if good else ('모름', rows, '삭제하라고 한 품목의 줄이 아님')
+    keys = [ev._norm(k) for k in (item.get('used') or item['key'])]
+    if item['kind'] == '삭제' and not item['new']:
+        good = [r for r in rows if any(k in r['norm'] or k in r['up'] for k in keys)]
+        return ('남음', good, why) if good and s != '반영' else ('모름', rows, '삭제됐는지 눈으로 확인해야 함')
+    new, old = _only(item['new'], item['old']), _only(item['old'], item['new'])
+    if new or old:
+        fresh = [r for r in rows if _which(r, new) and not _which(r, old)]
+        stale = [r for r in rows if _which(r, old) and not _which(r, new)]
+        if s != '남음' and new and len(set().union(*[_which(r, new) for r in fresh])) < len(new):
+            return '모름', rows, '바꾼 뒤의 수가 그 줄에 모두 있지는 않음' if fresh else '바꾼 뒤의 수가 그 줄에 없거나 옛 수와 함께 있음'
+        # AI 가 고르지 않은 줄에도 반대되는 값이 있는지 본다(내역서만 바뀌고 산출서는 그대로인 경우). 2, 3 처럼 흔한 수는 우연히 맞으므로 보지 않는다
+        sure = lambda ws: [w for w in ws if w[1] is not None or w[0] >= 10]
+        rest = [r for r in lines if r not in rows and r['kind'] != '보고서' and any(k in r['norm'] for k in keys)]
+        if s == '반영' and fresh and not stale:
+            stale = [r for r in rest if _which(r, sure(old)) and not _which(r, new)]
+        elif s == '남음' and stale and not fresh:
+            fresh = [r for r in rest if _which(r, sure(new)) and not _which(r, old)]
+        if fresh and stale:
+            return '섞임', [fresh[0], stale[0]], why
+        if fresh and s == '반영' or stale and s == '남음':
+            return s, fresh or stale, why
+        return '모름', rows, f'{"바꾸기 전" if s == "남음" else "바꾼 뒤"}의 수가 그 줄에 없거나 둘이 함께 있음'
     words = lambda t: {ev._norm(w) for w in re.findall(r'[가-힣A-Za-z]{2,}', t)}
-    only = (words(item['new']) - words(item['old'])) if s == '반영' else (words(item['old']) - words(item['new']))
-    good = [r for r in rows if any(w and w in r['norm'] for w in only)]
-    if only and not good:
-        return '모름', rows, f'{"바꾼 뒤" if s == "반영" else "바꾸기 전"}의 말이 그 줄에 없음'
-    if not only:
+    nw, ow = words(item['new']) - words(item['old']), words(item['old']) - words(item['new'])
+    if not nw and not ow:
         return '모름', rows, '무엇이 어떻게 바뀌는지 적혀 있지 않아 눈으로 확인해야 함'
-    return s, good, why
+    fresh = [r for r in rows if any(w in r['norm'] for w in nw) and not any(w in r['norm'] for w in ow)]
+    stale = [r for r in rows if any(w in r['norm'] for w in ow) and not any(w in r['norm'] for w in nw)]
+    if fresh and stale:
+        return '섞임', [fresh[0], stale[0]], why
+    if fresh and s == '반영' or stale and s == '남음':
+        return s, fresh or stale, why
+    return '모름', rows, f'{"바꾸기 전" if s == "남음" else "바꾼 뒤"}의 말이 그 줄에 없거나 둘이 함께 있음'
 
 
 def analyze(docs, others, progress=None, store=None):
@@ -208,6 +265,10 @@ def analyze(docs, others, progress=None, store=None):
             secs += dc.sections(d['path'], d['name'])
         except Exception as e:
             notes.append(f'"{d["name"]}": 글을 뽑지 못했습니다({type(e).__name__}).')
+    for d in docs:
+        if not any(s['file'] == d['name'] and s['text'].strip() for s in secs) and not any(k[0] == d['name'] for k in store or {}) and not any(f'"{d["name"]}"' in n for n in notes):
+            notes.append(f'"{d["name"]}": 읽을 수 있는 글이 없습니다.')
+    lost = len(notes)                                                                    # 읽지 못한 파일이 있으면 의견이 없어도 알린다
     for (name, loc), items in (store or {}).items():
         text = '\n'.join(x if isinstance(x, str) else ' | '.join(c for c in x if c) for x in items or [])
         m = re.match(r'(\d+)쪽', loc)
@@ -218,19 +279,24 @@ def analyze(docs, others, progress=None, store=None):
             secs.append({'file': name, 'no': 1 + max((s['no'] for s in secs if s['file'] == name), default=0), 'loc': loc, 'text': text})
     found, over = passages(secs)
     if not found:
-        return {'markdown': '', 'items': []}
+        return {'markdown': '\n'.join(f'- ⚠️ {n}' for n in notes), 'items': []}
     ai = dc._Asker()
     size, chunks = 0, []
     for s in found:
-        for a in range(0, max(1, len(s['text'])), MAX_CHUNK):
-            part = dict(s, text=s['text'][a:a + MAX_CHUNK])
+        pieces = ['']
+        for line in s['text'].split('\n'):                                              # 한 의견이 둘로 찢어지지 않게 줄 끝에서 나눈다
+            if pieces[-1] and len(pieces[-1]) + len(line) > MAX_CHUNK:
+                pieces.append('')
+            pieces[-1] += line[:MAX_CHUNK] + '\n'
+        for text in pieces:
+            part = dict(s, text=text)
             if not chunks or size + len(part['text']) > MAX_CHUNK or chunks[-1][0]['file'] != s['file']:
                 chunks.append([])
                 size = 0
             chunks[-1].append(part)
             size += len(part['text'])
     say('VE·심의·자문 의견이 적힌 곳을 읽는 중입니다')
-    items, bad, missed = [], 0, []
+    items, bad, missed, at, said = [], 0, [], set(), set()
     ask = lambda ch: ai.ask(EXTRACT % (ch[0]['file'], '\n'.join(f'<<<쪽 {s["no"]}>>>\n{s["text"]}' for s in ch)), 'VE·심의 의견 옮겨 적기', 'low')
     for ch, got in ai.map(ask, chunks):
         if got is None:
@@ -240,11 +306,16 @@ def analyze(docs, others, progress=None, store=None):
         bad += b
         for it in its:
             n = ev._norm(it['q'])
-            if not any(n == ev._norm(o['q']) for o in items):
+            at |= {(x['file'], x['no']) for x in (it['sec'], it['home'])}
+            said.add(n)
+            twin = next((k for k, o in enumerate(items) if n == ev._norm(o['q']) and (not o['act'] or not it['act'] or ev._norm(o['act']) == ev._norm(it['act']))), None)
+            if twin is None:
                 items.append(it)
+            elif it['act'] and not items[twin]['act']:                                  # 요약표와 조치계획표에 같은 의견이 있으면 조치가 적힌 쪽을 쓴다
+                items[twin] = it
     extra = len(items) - MAX_ITEMS
     items = items[:MAX_ITEMS]
-    at = {(i['sec']['file'], i['sec']['no']) for i in items}                          # 의견이 적힌 자리는 근거로 쓰지 않는다
+    at |= {(s['file'], s['no']) for s in found if STRONG.search(s['text']) or NAME.search(s['file'])}      # 의견·조치가 적힌 자리는 반영된 근거가 아니다
     L = Lines()
     blind = [o['name'] for o in others if len(o['text'].strip()) < 10]
     if blind:
@@ -256,6 +327,7 @@ def analyze(docs, others, progress=None, store=None):
     for s in secs:
         if (s['file'], s['no']) not in at:
             L.add(s['file'], '보고서', s['loc'], s['text'])
+    L.rows = [r for r in L.rows if not (r['kind'] == '보고서' and any(q in r['norm'] for q in said))]
     for it in items:
         it['lines'], it['count'] = L.find(it)
     todo = [it for it in items if it['lines']]
@@ -263,7 +335,7 @@ def analyze(docs, others, progress=None, store=None):
 
     def judge(batch):
         body = '\n\n'.join(f'## 의견 {n}\n{it["q"]}' + (f'\n조치: {it["act"]}' if it['act'] else '') + (f'\n바꾸기 전: {it["old"]}' if it['old'] else '') + (f'\n바꾼 뒤: {it["new"]}' if it['new'] else '')
-                           + '\n관련 줄:\n' + '\n'.join(f'{k}. [{r["kind"]}] ' + (f'(제목: {r["head"]}) ' if r['head'] else '') + r['text'] for k, r in enumerate(it['lines'], 1)) for n, it in enumerate(batch, 1))
+                           + '\n관련 줄:\n' + '\n'.join(f'{k}. [{r["kind"]}] ' + (f'(제목: {r["head"]}) ' if r['head'] else '') + r['text'][:360] for k, r in enumerate(it['lines'], 1)) for n, it in enumerate(batch, 1))
         return ai.ask(JUDGE % body, 'VE·심의 의견 반영 확인', 'low')
     failed = 0
     for batch, got in ai.map(judge, [todo[i:i + BATCH] for i in range(0, len(todo), BATCH)]):
@@ -273,9 +345,12 @@ def analyze(docs, others, progress=None, store=None):
             it['verdict'] = r.get(str(n))
     for it in items:
         it['state'], it['proof'], it['why'] = settle(it, it.get('verdict'), it['lines'])
-    full = not blind and any(o['kind'] == '내역서' for o in others)
+    cut = [o['name'] for o in others if CUT in o['text'] or '줄만 읽었습니다)' in o['text']]
+    if cut:
+        notes.append('글이 많아 일부만 찾아본 서류: ' + ev._cell(', '.join(cut), 200))
+    full = not blind and not cut and {'내역서', '산출서'} <= {o['kind'] for o in others}
     for it in items:
-        it['full'] = full                                                             # 내역서까지 모두 읽었을 때만 '없다'를 삭제로 본다
+        it['full'] = full                                                             # 내역서와 산출서를 모두 읽었을 때만 '없다'를 삭제로 본다
     if over:
         notes.append(f'의견이 있을 만한 곳이 많아 {over}곳은 읽지 못했습니다.')
     if missed:
@@ -289,7 +364,7 @@ def analyze(docs, others, progress=None, store=None):
     if ai.stop:
         notes.append(f'AI 호출이 중간에 멈췄습니다: {ai.stop}')
     print(f'[review_actions] 구역 {len(found)} 호출 {ai.calls} 입력 {ai.tin} 출력 {ai.tout} 의견 {len(items)} 버림 {bad}')
-    return {'markdown': _markdown(items, notes, found, bool(missed or bad)), 'items': items, 'calls': ai.calls, 'tokens': (ai.tin, ai.tout)}
+    return {'markdown': _markdown(items, notes, found, bool(missed or bad or lost)), 'items': items, 'calls': ai.calls, 'tokens': (ai.tin, ai.tout)}
 
 
 def label(it):
@@ -297,13 +372,19 @@ def label(it):
     s, said = it['state'], it['said']
     if s == '섞임':
         return 0, '🟡 바뀐 곳과 옛 내용이 남은 곳이 함께 있음'
+    if it['kind'] == '삭제' and s == '없음' and it['key'] and said != '미반영':
+        if it.get('full'):
+            return 6, '✅ 삭제하라고 한 말이 내역서·산출서 등에 없음. 다른 이름으로 남았는지만 확인'
+        return 4, '🔎 다른 서류에 없지만, 내역서·산출서가 없거나 다 읽지 못한 서류가 있어 확정할 수 없음'
+    if s == '반영' and it['proof'] and all(r['kind'] == '보고서' for r in it['proof']):
+        return 4, '🔎 보고서에만 바뀐 내용이 있음. 내역서·산출서·도면에서는 확인하지 못함'
+    if said == '일부 반영' and s in ('반영', '남음'):
+        return (4, '🔎 "일부 반영"이라고 적힘. 바뀐 내용은 있으니 나머지를 확인') if s == '반영' else (2, '🟡 "일부 반영"이라고 적혔고 옛 내용이 남은 곳이 있음')
     if said in ('반영', '일부 반영'):
         return {'남음': (0, f'🟡 "{said}"이라고 적혔지만 옛 내용이 남아 있음'), '없음': (1, f'🟡 "{said}"이라고 적혔지만 관련 내용을 찾지 못함'),
                 '모름': (3, f'🔎 "{said}"이라고 적혔지만 확인하지 못함'), '반영': (6, '✅ 반영된 내용이 있음')}[s]
     if said == '미반영':
         return (4, '🔎 "미반영"이라고 적힘. 이유가 타당한지 확인') if s != '반영' else (2, '🟡 "미반영"이라고 적혔지만 반영된 내용이 있음')
-    if it['kind'] == '삭제' and s == '없음' and it['key']:
-        return (6, '✅ 삭제하라고 한 말이 다른 서류에 없음') if it.get('full') else (4, '🔎 다른 서류에 없지만, 내역서가 없거나 읽지 못한 서류가 있어 확정할 수 없음')
     return {'남음': (2, '🟡 옛 내용이 남아 있음. 채택하지 않은 것인지 확인'), '없음': (3, '🔎 관련 내용을 찾지 못함'),
             '모름': (4, '🔎 확인하지 못함'), '반영': (6, '✅ 의견대로 바뀐 내용이 있음')}[s]
 
@@ -328,5 +409,5 @@ def _markdown(items, notes, found, missing=False):
     for (_, text), n, it in rows:
         proof = ' / '.join(f'{ev._cell(r["file"], 30)} {ev._cell(r["loc"], 30)}: {ev._cell(r["head"], 30) + " " if r["head"] else ""}"{ev._cell(r["text"], 90)}"' for r in it['proof'][:2]) if it['state'] in ('반영', '남음', '섞임') else ev._cell(it['why'], 60)
         change = f' ({ev._cell(it["old"], 30)} → {ev._cell(it["new"], 30)})' if it['old'] and it['new'] else ''
-        L.append(f'| {n} | [{ev._cell(it["src"], 10)}] {ev._cell(it["q"], 110)}{change} ({ev._cell(it["sec"]["loc"], 20)}) | {ev._cell(it["act"], 70) or "적혀 있지 않음"} | {text} | {proof} |')
+        L.append(f'| {n} | [{ev._cell(it["src"], 10)}] {ev._cell(it["q"], 110)}{change} ({ev._cell(it["sec"]["loc"], 20)}) | {ev._cell(it["act"], 70) or ("AI가 옮긴 조치를 원문에서 찾지 못함. 원본 확인" if it["said"] == LOST else "적혀 있지 않음")} | {text} | {proof} |')
     return '\n'.join(L)
