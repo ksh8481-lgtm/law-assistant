@@ -133,7 +133,7 @@ def get_client():
 # ---------------------------------------------------------------- 오류를 사용자가 알아볼 수 있는 말로
 class GeminiError(Exception):
     """Gemini 호출 실패. str(e)는 사용자에게 그대로 보여 줘도 되는 문장이다(원인과 해야 할 일 + 짧은 오류 코드).
-    kind: 'credits'(선불 크레딧 소진) | 'rate'(호출 한도·몰림) | 'key'(인증·권한) | 'overloaded'(서버 일시 장애) | 'model'(모델을 찾을 수 없음: 이름 오류·폐기) | 'bad_request'(입력 문제) | 'other'"""
+    kind: 'credits'(선불 크레딧 소진) | 'rate'(호출 한도·몰림) | 'key'(인증·권한) | 'overloaded'(서버 일시 장애) | 'model'(모델을 찾을 수 없음: 이름 오류·폐기) | 'too_long'(한 번에 읽을 수 있는 분량을 넘음) | 'bad_request'(입력 문제) | 'other'"""
 
     def __init__(self, kind, user_message, cause=""):
         super().__init__(user_message)
@@ -167,6 +167,9 @@ def classify_error(e):
     if code == 404 or "not_found" in low or "is not found" in low:
         return "model", ("설정된 AI 모델을 찾을 수 없습니다(모델 이름이 잘못됐거나 구글이 폐기했을 수 있습니다). 관리자가 모델 설정(GEMINI_MAIN_MODEL, GEMINI_FAST_MODEL, GEMINI_LIGHT_MODEL)과 "
                          "구글의 모델 폐기 공지를 확인해야 합니다." + tag)
+    if "exceeds the maximum number of tokens" in low:                         # 2027-01-02 실제 응답: 'The input token count exceeds the maximum number of tokens allowed (1048576).'
+        return "too_long", ("서류가 너무 많아 AI가 한 번에 읽을 수 있는 분량 한도를 넘었습니다. 그래서 실패했습니다. 프로그램 고장이 아니니, "
+                            "파일을 나눠 올리거나 필요한 쪽만 남겨 다시 시도해 주세요." + tag)
     if code == 400 or "invalid_argument" in low:
         return "bad_request", ("AI가 요청을 처리하지 못했습니다(입력 내용이나 형식 문제). 입력을 줄이거나 다른 파일로 다시 시도해 주세요." + tag)
     # 원문(요청 주소·세부 정보가 섞일 수 있다)은 사용자 화면에 보이지 않고 GeminiError.cause 로 서버 로그에만 남긴다.
@@ -284,7 +287,7 @@ def count_tokens(contents, model=None):
 
 def generate_with_fallback(contents, models=None, temperature=None, label="", **kwargs):
     """models를 순서대로 시도해 처음 성공한 (응답, 사용한 모델)을 돌려준다. 전부 실패하면 마지막 예외를 올린다."""
-    last = None
+    last = too_long = None
     models = list(dict.fromkeys(m.strip().replace("models/", "") for m in (models or main_fallbacks()) if m and m.strip()))   # 접두사·공백을 맞춘 뒤 중복 제거: 같은 모델을 두 번 부르지 않는다
     if len(models) == 1 and models[0] != RESERVE_MODEL:
         models.append(RESERVE_MODEL)                               # 한 모델뿐이면 이전 세대를 마지막 예비로 둔다
@@ -293,7 +296,10 @@ def generate_with_fallback(contents, models=None, temperature=None, label="", **
             return generate(contents, model=m, temperature=temperature, label=label, **kwargs), m
         except Exception as e:
             last = as_gemini_error(e)
+            too_long = too_long or (last if last.kind == "too_long" else None)
             print(f"[gemini] {label or '-'} model={m} 실패: kind={last.kind} {last.cause[:200]}")
             if last.kind in FAIL_FAST_KINDS:
                 break                                         # 크레딧 소진·인증 오류는 모델을 바꿔도 똑같이 실패한다
+    if too_long and last.kind not in FAIL_FAST_KINDS:
+        raise too_long                                            # 다음 모델이 다른 까닭으로 실패해도 진짜 원인(분량)을 알린다
     raise last if last else RuntimeError("시도할 모델이 없습니다")
