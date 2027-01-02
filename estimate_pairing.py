@@ -313,12 +313,27 @@ def _nm(it):
     return re.sub(r'(?<![가-힣])([가-힣])(?= [가-힣](?![가-힣])) ', r'\1', it['name'].strip()) + (f' ({spec})' if spec else '')
 
 
+_SIZE = re.compile(r'(?:[φΦøØ∅]|(?<![A-Za-z])HD|(?<![A-Za-z])[DHT]\s*=?|t\s*=)\s*(\d+(?:\.\d+)?)(?!\s*[~∼]|\.?\d)', re.I)
+
+
+def _other_size(e, q):
+    """지름·두께(Φ40, D100, T=20)를 양쪽에 하나씩 적었는데 서로 다른가. 범위나 여러 치수를 적은 것은 보지 않는다."""
+    a, b = (set(map(float, _SIZE.findall(str(l.it['spec'] or '')))) for l in (e, q))
+    return len(a) == len(b) == 1 and a != b
+
+
 def refine(c):
     """compare_quantities 의 결과에서 '한쪽에만 있음' 목록을 다시 맞춰 본 것으로 바꾼다."""
     matched = [{'name': p['name_qty'], 'spec': p['spec_qty'], 'unit': p['unit_qty'], 'qty': p['qty_qty'], 'where': p['where_qty']}
                for k in ('equal', 'diff', 'rounding', 'unit_diff', 'spec_diff', 'similar', 'same_qty') for p in c[k]]
     r = pair_rest(c['only_estimate'], c['only_quantity'], matched)
     _fill_known(c, r)
+    for p in list(c['same_qty']):                            # 먼저 짝지은 것도 규격 숫자가 다르면 따로 보인다
+        e = _Line({'name': p['name'], 'spec': p['spec'], 'unit': p['unit_est'], 'qty': p['qty_est'], 'where': p['where_est']})
+        q = _Line({'name': p['name_qty'], 'spec': p['spec_qty'], 'unit': p['unit_qty'], 'qty': p['qty_qty'], 'where': p['where_qty']})
+        if _other_size(e, q):
+            r['spec'].append(([e], [q]))
+            c['same_qty'].remove(p)
     r['status'] = status_table(*c['items'])
     c['only_estimate'] = sorted(r.pop('only_estimate'), key=lambda it: -abs(it.get('amount') or 0))
     c['only_quantity'] = r.pop('only_quantity')

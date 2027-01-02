@@ -19,6 +19,7 @@ import guides
 import price_check
 import report_date
 import unit_cost_check
+import volume_check
 import qa_grounding
 import duty_text
 import law_key as law_key_store
@@ -2516,6 +2517,13 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 산근 점검 실패: {type(e).__name__}")
                     unit_costs = {'markdown': '- ⚠️ 단가산출서(산근) 점검 중 오류가 나 건너뛰었습니다.', 'ai': '(산근 점검 실패. 품셈 번호와 품을 기억으로 쓰지 마십시오)'}
+                try:
+                    volume_md = volume_check.analyze(estimate_inputs, quantity_inputs)
+                except Exception as e:
+                    print(f"[Design Review] 부피 환산 점검 실패: {type(e).__name__}")
+                    volume_md = '- ⚠️ 부피 환산을 두 번 한 곳을 찾는 중 오류가 나 건너뛰었습니다.'
+                if volume_md:
+                    unit_costs = {'markdown': '\n\n'.join(x for x in (unit_costs['markdown'], volume_md) if x), 'ai': '\n\n'.join(x for x in (unit_costs['ai'], volume_md) if x)}
             if drawing_inputs or quantity_inputs:
                 try:
                     drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
@@ -2770,7 +2778,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if unit_prices['markdown']:
             front.append("## 👷 노임단가·표준시장단가 대조 (프로그램 계산)\n\n" + unit_prices['markdown'])
         if unit_costs['markdown']:
-            front.append("## 🧾 단가산출서(산근) 점검: 계산, 소규모 공사, 품셈 번호 (프로그램 계산)\n\n" + unit_costs['markdown'])
+            front.append("## 🧾 단가산출서(산근) 점검: 계산, 소규모 공사, 품셈 번호, 부피 환산 (프로그램 계산)\n\n" + unit_costs['markdown'])
         if earthwork_md:
             front.append(earthwork_md)
         if xsection_md:
