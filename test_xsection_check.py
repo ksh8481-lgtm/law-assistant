@@ -235,5 +235,18 @@ class SkipTests(unittest.TestCase):
             self.assertIn('여러 개', r['markdown'])
 
 
+class NothingComparedTest(unittest.TestCase):
+    def test_zero_compared_cells_is_not_reported_as_fine(self):
+        import xsection_check
+        r = {'stats': {'frames': 2, 'read': 2, 'confirmed': 2, 'same': 0, 'diff': 0}, 'unsure_cells': 0, 'unconfirmed_tables': [], 'per_file': {}, 'differences': [], 'missing': [], 'unread': [], 'notes': []}
+        md = xsection_check.markdown(r)
+        self.assertIn('견준 칸이 하나도 없습니다', md)
+        self.assertNotIn('✅', md)
+        r['stats']['same'] = 3
+        self.assertIn('✅', xsection_check.markdown(r))
+        r['per_file'] = {'가.pdf': {'tables': 1, 'found': 1, 'cells': 3, 'foreign': False}, '나.pdf': {'tables': 1, 'found': 1, 'cells': 0, 'foreign': False}}
+        self.assertIn('한 칸도 견주지 못한 도면**: 나.pdf', xsection_check.markdown(r))
+
+
 if __name__ == '__main__':
     unittest.main()

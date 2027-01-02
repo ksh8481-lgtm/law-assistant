@@ -39,6 +39,10 @@ def _num(tok):
 
 
 # ------------------------------------------------------------------ 글자 읽기
+# 글꼴에 따라 빈칸·줄표가 모양만 같은 다른 글자로 읽힌다. 줄표를 놓치면 '---- 토사 ----' 같은 묶음 이름과 음수를 못 읽는다(글자 수는 그대로 둔다)
+_LOOKALIKE = str.maketrans({'\xa0': ' ', '\xad': '-', '\u2010': '-', '\u2011': '-', '\u2212': '-'})
+
+
 def read_pdf_pages(path):
     """PDF -> (쪽별 글자 목록, 전체 쪽 수). 글자가 없는 쪽은 빈 문자열. 쪽 수가 한도(MAX_PAGES)를 넘으면 앞부분만 읽는다."""
     import pymupdf
@@ -48,7 +52,7 @@ def read_pdf_pages(path):
         for i, pg in enumerate(doc):
             if i >= MAX_PAGES:
                 break
-            pages.append(pg.get_text() or '')
+            pages.append((pg.get_text() or '').translate(_LOOKALIKE))
     return pages, total
 
 

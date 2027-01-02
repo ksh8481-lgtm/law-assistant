@@ -19,6 +19,7 @@ import overhead_rates
 import guides
 import price_check
 import report_date
+import review_actions
 import review_input
 import unit_cost_check
 import volume_check
@@ -38,6 +39,7 @@ import evidence
 import doc_consistency
 import standard_check
 import drawing_pipeline
+import dxf_tables
 
 app = Flask(__name__)
 CORS(app)
@@ -2442,6 +2444,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         review_docs = []                                                       # AI 에 줄 서류(파일째 첨부 또는 글) - review_input 참고
         estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
         xsection_inputs = []                                                   # 도면 칸의 횡단면도 PDF(측점별 수량 표가 있는 것) - 토공량계산서와 대조한다
+        action_inputs = []                                                     # 설계보고서 칸의 엑셀(심의 조치계획표 등) - 의견 반영 확인에만 쓴다
         report_inputs = []                                                     # 설계보고서·시방서 - 끝까지 나눠 읽어 서로 다른 값을 찾는다(doc_consistency)
         earthwork_inputs = []                                                  # 물량산출서 칸에 올라온 PDF(토공량계산서일 수 있음) - 글자를 읽어 프로그램이 검산한다
 
@@ -2464,7 +2467,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 texts_by_category[category] = texts_by_category.get(category, "") + text
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
-                review_docs.append({'name': fname, 'label': DESIGN_DOC_LABELS.get(category, category), 'text': text, 'file': gfile})
+                review_docs.append({'name': fname, 'label': DESIGN_DOC_LABELS.get(category, category), 'text': text, 'file': gfile, 'category': category})
 
                 if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xlsm', '.xls')):
                     estimate_inputs.append({'path': path, 'name': fname})
@@ -2483,6 +2486,12 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                         n += 1
                         label = f'{fname} ({n}번째)'
                     report_inputs.append({'path': path, 'name': label})
+                elif category == 'file_report' and fname.lower().endswith(('.xlsx', '.xlsm')):
+                    n, label, used = 1, fname, {x['name'] for x in report_inputs + action_inputs}
+                    while label in used:
+                        n += 1
+                        label = f'{fname} ({n}번째)'
+                    action_inputs.append({'path': path, 'name': label})
                 else:
                     try:
                         os.remove(path)
@@ -2495,6 +2504,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         earthwork_md, xsection_md, earthwork_results = '', '', []
         consistency_md = ''
         standard_md = ''
+        actions_md = ''
         overhead = {'markdown': '', 'ai': ''}
         unit_prices = {'markdown': '', 'ai': ''}
         unit_costs = {'markdown': '', 'ai': ''}
@@ -2560,6 +2570,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 횡단면도 대조 실패: {type(e).__name__}: {e}")
                     xsection_md = '## 📐 횡단면도 수량 표 ↔ 토공량계산서 단면적 대조\n- ⚠️ 횡단면도 대조 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
+            picture_store = {}
             if report_inputs:
                 picture_store = {}                            # 그림에서 옮겨 적은 글. 두 대조가 나눠 써서 같은 쪽을 AI 에 두 번 보내지 않는다
                 try:
@@ -2574,8 +2585,24 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 except Exception as e:
                     print(f"[Design Review] 기준값 대조 실패: {type(e).__name__}")
                     standard_md = '- ⚠️ 기준값과 설계값을 맞춰 보는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
+            if report_inputs or action_inputs:
+                try:
+                    for d in drawing_inputs:
+                        lines = dxf_tables.take_lines(d['path'])
+                        for r in review_docs:
+                            if lines and r['category'] == 'file_drawing' and r['name'] == d['name'] and not r['text'].strip() and 'cad' not in r:
+                                r['cad'] = '\n'.join(lines)
+                                break
+                    kinds = {'file_estimate': '내역서', 'file_quantity': '산출서', 'file_drawing': '도면'}
+                    actions_md = review_actions.analyze(report_inputs + action_inputs, [{'name': d['name'], 'kind': kinds[d['category']], 'text': d.get('cad') or d['text']} for d in review_docs if d['category'] in kinds],
+                                                        progress=lambda text: _dr_stage(job_id, text), store=picture_store)['markdown']
+                except Exception as e:
+                    print(f"[Design Review] 의견 반영 확인 실패: {type(e).__name__}: {e}")
+                    actions_md = '- ⚠️ VE·심의 의견이 반영됐는지 확인하는 중 오류가 나 건너뛰었습니다. 다른 검토 결과만 제공합니다.'
         finally:
-            for it in report_inputs + estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
+            for it in drawing_inputs:
+                dxf_tables.take_lines(it['path'])
+            for it in report_inputs + action_inputs + estimate_inputs + quantity_inputs + drawing_inputs + earthwork_inputs + xsection_inputs:
                 try:
                     os.remove(it['path'])
                 except Exception:
@@ -2716,6 +2743,15 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         위 표의 '서로 다르게 적힌 값'은 🟡 판정에 값과 위치를 그대로 인용해 반영하십시오. 어느 쪽이 맞는지, 왜 다른지는 쓰지 마십시오. '확실하지 않은 값'은 지적으로 쓰지 마십시오.
         """
 
+        actions_block = ""
+        if '|' in actions_md:
+            actions_block = f"""
+        [설계VE·심의·자문 의견이 반영됐는지 - 관련 줄과 바뀐 값은 프로그램이 확인함]
+        {review_input.clip(actions_md)}
+
+        위 표의 🟡는 🟡 판정에 의견과 근거를 그대로 인용해 반영하십시오. 채택 여부가 적혀 있지 않은 의견을 '미반영'이나 오류로 단정하지 말고, 채택·불채택 결과를 확인해야 한다고 쓰십시오. 🔎는 지적으로 쓰지 마십시오.
+        """
+
         standard_block = ""
         if '|' in standard_md:                                        # 표가 있을 때만(오류 안내문만 있으면 주지 않는다)
             standard_block = f"""
@@ -2741,6 +2777,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         {doc_summary}
         {code_check_block}
         {consistency_block}
+        {actions_block}
         {standard_block}
         {drawing_check_block}
         {kcsc_context}
@@ -2782,7 +2819,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             try:
                 _dr_stage(job_id, "AI가 든 근거 문장을 서류에서 찾아 확인하는 중입니다")
                 ai_result, claims = evidence.split(ai_result)
-                made = '\n'.join(x or '' for x in (code_check.get('markdown'), overhead['markdown'], unit_prices['markdown'], unit_costs['markdown'], drawing_check.get('markdown'), earthwork_md, xsection_md, consistency_md, standard_md))
+                made = '\n'.join(x or '' for x in (code_check.get('markdown'), overhead['markdown'], unit_prices['markdown'], unit_costs['markdown'], drawing_check.get('markdown'), earthwork_md, xsection_md, consistency_md, standard_md, actions_md))
                 sources = [evidence.Source(d['name'], d['text']) for d in review_docs if d['text'].strip()] + [evidence.Source('프로그램 결과', made, True)]
                 proofs = None if claims is None else evidence.check(claims, sources)
                 evidence_md = '' if proofs is None and not any(c in ai_result for c in '🔴🟡') else evidence.report(proofs, [d['name'] for d in review_docs if d.get('file') and len(d['text'].strip()) < 10])
@@ -2833,6 +2870,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             front.append("## 📖 서류끼리 다르게 적힌 값 (옮겨 적기는 AI, 원문 확인·비교는 프로그램)\n\n" + consistency_md)
         if standard_md:
             front.append("## 📏 기준값 ↔ 설계값, 옛 기준 찾기 (대조는 프로그램, 그림으로 된 표만 AI가 옮겨 적음)\n\n" + standard_md)
+        if actions_md:
+            front.append("## 🗂️ VE·심의·자문 의견이 반영됐는지 (의견 옮겨 적기와 줄 고르기는 AI, 바뀐 값 확인은 프로그램)\n\n" + actions_md)
         if front:
             clash = standard_check.conflicts(standard_md, ai_result)
             warning = f"> ⚠️ **앞의 📏 대조표와 다릅니다: {', '.join(clash)}.** 대조표는 \"확인 필요\"인데 아래 AI 의견은 🟢(적정)로 적었습니다. 📏 대조표를 먼저 보고 원본을 확인하세요.\n\n" if clash else ""

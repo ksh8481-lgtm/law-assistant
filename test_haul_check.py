@@ -5,6 +5,8 @@ import os
 import tempfile
 import unittest
 
+from test_font import KOREAN
+
 import earthwork_check as ew
 import haul_check as hc
 
@@ -204,7 +206,7 @@ class CrossTests(unittest.TestCase):
 
 class PdfTests(unittest.TestCase):
     def test_real_pdf_roundtrip(self):
-        font = 'C:/Windows/Fonts/malgun.ttf'
+        font = KOREAN
         if not os.path.exists(font):
             self.skipTest('한글 글꼴 없음')
         import pymupdf
