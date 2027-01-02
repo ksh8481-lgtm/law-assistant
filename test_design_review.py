@@ -201,16 +201,29 @@ class DesignReviewFlowTests(FlowBase):
 
     def test_volume_check_goes_to_report_and_prompt(self):
         orig = appmod.volume_check.analyze
-        appmod.volume_check.analyze = lambda est, qty: '시험 부피 표'
+        appmod.volume_check.analyze = lambda est, qty, changes=None: '시험 부피 표'
         try:
             self.assertIn('시험 부피 표', self.run_review(self.files(), modes='["cost"]')['result'])
             self.assertIn('시험 부피 표', self.prompts[-1])
-            appmod.volume_check.analyze = lambda est, qty: 1 / 0
+            appmod.volume_check.analyze = lambda est, qty, changes=None: 1 / 0
             d = self.run_review(self.files(), modes='["cost"]')
             self.assertEqual(d['status'], 'completed')
             self.assertIn('부피 환산을 두 번 한 곳을 찾는 중 오류', d['result'])
         finally:
             appmod.volume_check.analyze = orig
+
+    def test_cost_sheet_goes_to_report_and_prompt(self):
+        orig = appmod.cost_sheet.analyze
+        appmod.cost_sheet.analyze = lambda est, compare=None, extra=(): '시험 원가 표'
+        try:
+            self.assertIn('시험 원가 표', self.run_review(self.files(), modes='["cost"]')['result'])
+            self.assertIn('시험 원가 표', self.prompts[-1])
+            appmod.cost_sheet.analyze = lambda est, compare=None, extra=(): 1 / 0
+            d = self.run_review(self.files(), modes='["cost"]')
+            self.assertEqual(d['status'], 'completed')
+            self.assertIn('원가계산서를 다시 계산하는 중 오류', d['result'])
+        finally:
+            appmod.cost_sheet.analyze = orig
 
     def test_review_continues_when_standards_crash(self):
         def boom(*a, **k):
