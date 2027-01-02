@@ -4,6 +4,7 @@
 진행 단계가 실제 단계로 보고되는지, 업로드한 임시 파일이 모두 지워지는지, 엑셀을 openpyxl 없이 읽는지(운영 서버에는 openpyxl 이 없다).
 """
 import io
+import json
 import os
 import tempfile
 import time
@@ -303,6 +304,21 @@ class DesignReviewFlowTests(FlowBase):
         d = self.run_review([('file_report', txt, '보고서.txt')])
         self.assertEqual(d['result'].split('\n\n### 📚')[0].split('끝까지 읽었습니다.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('프로그램이 직접 계산', self.prompts[0])
+
+    def test_evidence_of_the_ai_is_checked_against_the_documents(self):
+        txt = os.path.join(self.dir, 'ev.txt')
+        with open(txt, 'w', encoding='utf-8') as f:
+            f.write('가상 비탈면 면적은 12.5 m × 8.0 m = 110.0 ㎡ 이다.')
+        items = [{'번호': 1, '지적': '면적', '원문': ['비탈면 면적은 12.5 m × 8.0 m = 110.0 ㎡'], '계산': [{'식': '12.5*8', '적힌값': '110.0'}]},
+                 {'번호': 2, '지적': '지어낸 것', '원문': ['터널 길이는 300 m 이다'], '계산': []}]
+        self.ai_text = '## 의견\n- 🔴 면적 [근거 1]\n- 🟡 터널 [근거 2]\n```json\n' + json.dumps(items, ensure_ascii=False) + '\n```'
+        res = self.run_review([('file_report', txt, '보고서.txt')])['result']
+        self.assertIn('지적의 근거', self.prompts[0])
+        self.assertIn('면적 [근거 1: ✅ 원문 확인, 계산도 다름 확인]', res)
+        self.assertIn('터널 [근거 2: ⚠️ 원문에서 찾지 못함]', res)
+        self.assertNotIn('```json', res)
+        self.ai_text = '## 의견\n- 🔴 면적'
+        self.assertIn('근거 목록을 내지 않아', self.run_review([('file_report', txt, '보고서.txt')])['result'])
 
     def test_standard_check_runs_with_report_only(self):
         txt = os.path.join(self.dir, 's.txt')
