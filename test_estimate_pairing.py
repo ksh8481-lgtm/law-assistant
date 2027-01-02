@@ -99,9 +99,10 @@ class ReportTest(unittest.TestCase):
     def analyze(self):
         head = ['품명', '규격', '단위', '수량', '합계 단가', '합계 금액']
         est = [head, ['터파기', '토사', '㎥', 100, 1000, 100000], ['가상부표 제작(신규)', 'K-1', '기', 2, 5000000, 10000000], ['가상부표 이설', 'K-1', '기', 2, 1000, 2000],
-               ['필터매트부설', '5t/m', '㎡', 300, 1000, 300000], ['가설사무소', '30개월', '㎡', 50, 1000, 50000], ['가상난간', 'H=1', 'm', 77, 10000, 770000]]
+               ['필터매트부설', '5t/m', '㎡', 300, 1000, 300000], ['가설사무소', '30개월', '㎡', 50, 1000, 50000], ['가상난간', 'H=1', 'm', 77, 10000, 770000],
+               ['쇄석깔기', 'Φ40mm', '㎥', 17, 1000, 17000], ['잡석깔기', 'D50mm', '㎥', 23, 1000, 23000]]
         qty = [['품명', '규격', '단위', '수량'], ['터파기', '토사', '㎥', 100], ['공사용가상부표(신규제작)', 'K-1', 'EA', 1], ['공사용가상부표(가상군 보유)', 'K-1', 'EA', 1], ['공사용가상부표(이설)', 'K-1', 'EA', 2],
-               ['필터매트', '5 tonf/m', '㎡', 330], ['가상배수판', '', '㎡', 41]]
+               ['필터매트', '5 tonf/m', '㎡', 330], ['가상배수판', '', '㎡', 41], ['쇄석', 'Ø100mm', '㎥', 17], ['잡석', 'Ø50mm', '㎥', 23]]
         with tempfile.TemporaryDirectory() as d:
             a, b = os.path.join(d, 'a.xlsx'), os.path.join(d, 'b.xlsx')
             make_xlsx(a, {'내역서': est})
@@ -116,7 +117,9 @@ class ReportTest(unittest.TestCase):
         self.assertIn('| 가상난간 (H=1) | 77 m | 770,000 |', md)
         self.assertLess(md.index('가상난간'), md.index('가설사무소'))
         self.assertIn('- 가상배수판 - 41 ㎡', md)
-        self.assertNotIn('내역서 내역서', md.split('새로 만드는')[1].split('수량 차이(')[0])
+        self.assertIn('**규격의 숫자가 다른 것**(1개', md)
+        self.assertIn('| 쇄석깔기 (Φ40mm) 17 ㎥ | 쇄석 (Ø100mm) 17 ㎥ |', md)
+        self.assertNotIn('내역서 내역서', md.split('새로 만드는')[1].split('이름은 다르지만')[0])
 
     def test_failure_keeps_the_first_result(self):
         with mock.patch.object(ep, 'pair_rest', side_effect=RuntimeError('비밀')):
