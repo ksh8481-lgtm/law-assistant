@@ -389,6 +389,7 @@ def analyze(estimate_inputs, compare=None, extra=()):
             for n, rows in grids:
                 s = read_sheet(n, rows)
                 if s:
+                    p.setdefault('used', {}).setdefault(n, '원가계산서 재계산')
                     s['grids'] = other_sheets(s, grids)
                     key = tuple((i, x['name'], x['amount'], x['text']) for i, x in s['lines'].items())
                     if key not in seen:

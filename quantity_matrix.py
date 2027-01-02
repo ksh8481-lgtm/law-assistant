@@ -303,7 +303,7 @@ def analyze(grids):
         checked += n
     cf, compared, missing = check_carryover(sheets)
     findings += cf
-    return {'sheets': [s['sheet'] for s in sheets], 'checked': checked, 'carry_compared': compared, 'findings': findings, 'missing': missing, 'unread': unread, 'truncated': truncated}
+    return {'sheets': [s['sheet'] for s in sheets], 'where': [(s['file'], s['sheet']) for s in sheets], 'checked': checked, 'carry_compared': compared, 'findings': findings, 'missing': missing, 'unread': unread, 'truncated': truncated}
 
 
 def markdown(res, limit=ec.LIST_LIMIT):

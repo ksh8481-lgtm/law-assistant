@@ -216,6 +216,8 @@ def scan(estimate_inputs, wage_rows, codes):
             continue
         try:
             for sheet, rows, _cut in ec.iter_grid(p['path']):
+                before = sum(map(len, jobs.values())) + sum(map(len, prices.values())) + len(techs)
+                rows = list(rows)
                 for rn, row in rows:
                     cells = [row[c] for c in sorted(row) if row[c] not in (None, '')]
                     texts = [re.sub(r'\s+', '', v) for v in cells if isinstance(v, str)]
@@ -238,6 +240,8 @@ def scan(estimate_inputs, wage_rows, codes):
                     if code and nums:
                         price = next((x[2] for x in codes[code] if any(abs(n - x[2]) <= 1 for n in nums)), None)
                         prices.setdefault((code, price), []).append(where)
+                if (sum(map(len, jobs.values())) + sum(map(len, prices.values())) + len(techs) - before) * 3 >= len(rows) > 0:      # 몇 줄만 걸린 시트를 '읽었다'고 하지 않는다
+                    p.setdefault('used', {}).setdefault(sheet, '노임·시장단가 대조')
         except Exception as e:
             notes.append(f'내역서 "{name}"에서 단가를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
     return jobs, prices, techs, notes
