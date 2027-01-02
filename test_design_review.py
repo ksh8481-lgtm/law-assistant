@@ -8,6 +8,7 @@ import os
 import tempfile
 import time
 import unittest
+import zipfile
 
 import requests
 
@@ -75,8 +76,11 @@ class FlowBase(unittest.TestCase):
                 raise self.ai_error
             return FakeResp(self.ai_text), 'fake-model'
         gc.generate_with_fallback = fake_generate
+        self._count, self.tokens = gc.count_tokens, None
+        gc.count_tokens = lambda *x, **k: self.tokens
 
     def tearDown(self):
+        gc.count_tokens = self._count
         for k, v in self._orig.items():
             setattr(appmod, k, v)
         gc.generate_with_fallback = self._gen
@@ -225,6 +229,38 @@ class DesignReviewFlowTests(FlowBase):
         finally:
             appmod.cost_sheet.analyze = orig
 
+    def test_hangul_report_is_given_to_the_end(self):
+        body = ''.join(f'{i}. 가상 사면 정비 계획을 검토하였다.\n' for i in range(3000)) + '마지막 줄 표시 7.77'
+        name = os.path.join(self.dir, 'x.hwpx')
+        with zipfile.ZipFile(name, 'w') as z:
+            z.writestr('Contents/section0.xml', '<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">' + ''.join(f'<hp:p><hp:run><hp:t>{t}</hp:t></hp:run></hp:p>' for t in body.split('\n')) + '</hs:sec>')
+        orig = appmod.doc_consistency.analyze
+        appmod.doc_consistency.analyze = lambda *a, **k: {'markdown': ''}
+        try:
+            send = lambda: self.run_review([('file_report', name, '보고서.hwpx')])['result']
+            res = send()
+            self.assertIn('마지막 줄 표시 7.77', self.prompts[-1])
+            self.assertIn('끝까지 읽었습니다. 그림과 사진은 보지 못했습니다', res)
+            self.tokens = 2_000_000                                          # 한도를 넘으면 줄여서 부른다
+            n = len(self.prompts)
+            self.assertIn('AI가 읽은 범위', send())
+            self.assertEqual(len(self.prompts), n + 1)
+            self.tokens, self.ai_error = None, gc.GeminiError('bad_request', '거절')
+            n = len(self.prompts)
+            self.assertNotIn('AI가 읽은 범위', send())
+            self.assertEqual(len(self.prompts), n + 3)                       # 거절되면 줄여서 두 번 더
+            self.ai_error = gc.GeminiError('credits', '잔액 없음')
+            n = len(self.prompts)
+            self.assertIn('잔액 없음', send())
+            self.assertEqual(len(self.prompts), n + 1)
+        finally:
+            appmod.doc_consistency.analyze = orig
+
+    def test_formats_the_ai_refuses_are_not_uploaded(self):
+        for n in ('a.hwp', 'a.HWPX', 'a.xlsm'):
+            with self.assertRaises(ValueError):
+                self._orig['upload_file_for_gemini'](n)
+
     def test_review_continues_when_standards_crash(self):
         def boom(*a, **k):
             raise RuntimeError('x')
@@ -265,7 +301,7 @@ class DesignReviewFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서 본문')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'].split('\n\n### 📚')[0], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
+        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('끝까지 읽었습니다.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('프로그램이 직접 계산', self.prompts[0])
 
     def test_standard_check_runs_with_report_only(self):
@@ -421,7 +457,7 @@ class DrawingFlowTests(FlowBase):
         with open(txt, 'w', encoding='utf-8') as f:
             f.write('설계보고서')
         d = self.run_review([('file_report', txt, '보고서.txt')])
-        self.assertEqual(d['result'].split('\n\n### 📚')[0], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
+        self.assertEqual(d['result'].split('\n\n### 📚')[0].split('끝까지 읽었습니다.\n\n')[1], self.ai_text)              # 맨 뒤에는 쓴 국가건설기준 목록이 붙는다
         self.assertNotIn('도면 대조 결과', self.prompts[0])
 
 
