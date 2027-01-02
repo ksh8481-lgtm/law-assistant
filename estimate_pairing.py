@@ -138,11 +138,13 @@ def _merge(lines):
     """남은 줄 가운데 이름·규격·단위가 같은 것을 한 줄로 모은다."""
     out = {}
     for l in lines:
-        a = out.setdefault(ec.norm_key(l.it), dict(l.it, qty=0.0, lines=0, amount=None))
+        a = out.setdefault(ec.norm_key(l.it), dict(l.it, qty=0.0, lines=0, amount=None, split={}))
         a['qty'] += l.qty
         a['lines'] += 1
         if l.it.get('amount') is not None:
             a['amount'] = (a['amount'] or 0) + l.it['amount']
+        for g, v in (l.it.get('split') or {}).items():
+            a['split'][g] = (a['split'].get(g) or 0) + (v or 0)
     return list(out.values())
 
 

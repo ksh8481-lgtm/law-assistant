@@ -14,6 +14,7 @@ from rule_engine import evaluate_knowledge_base, get_all_variables
 from job_store import JobStore
 import gemini_client
 import kcsc_live
+import cost_sheet
 import overhead_rates
 import guides
 import price_check
@@ -2518,12 +2519,22 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                     print(f"[Design Review] 산근 점검 실패: {type(e).__name__}")
                     unit_costs = {'markdown': '- ⚠️ 단가산출서(산근) 점검 중 오류가 나 건너뛰었습니다.', 'ai': '(산근 점검 실패. 품셈 번호와 품을 기억으로 쓰지 마십시오)'}
                 try:
-                    volume_md = volume_check.analyze(estimate_inputs, quantity_inputs)
+                    cost_changes = []
+                    volume_md = volume_check.analyze(estimate_inputs, quantity_inputs, cost_changes)
                 except Exception as e:
                     print(f"[Design Review] 부피 환산 점검 실패: {type(e).__name__}")
                     volume_md = '- ⚠️ 부피 환산을 두 번 한 곳을 찾는 중 오류가 나 건너뛰었습니다.'
                 if volume_md:
                     unit_costs = {'markdown': '\n\n'.join(x for x in (unit_costs['markdown'], volume_md) if x), 'ai': '\n\n'.join(x for x in (unit_costs['ai'], volume_md) if x)}
+                try:
+                    _dr_stage(job_id, "원가계산서를 다시 계산하는 중입니다")
+                    sheet_md = cost_sheet.analyze(estimate_inputs, code_check.get('compare'), cost_changes)
+                except Exception as e:
+                    print(f"[Design Review] 원가계산서 재계산 실패: {type(e).__name__}")
+                    sheet_md = '- ⚠️ 원가계산서를 다시 계산하는 중 오류가 나 건너뛰었습니다.'
+                if sheet_md:
+                    overhead = {'markdown': '\n\n'.join(x for x in (overhead['markdown'], sheet_md) if x),
+                                'ai': '\n\n'.join(x for x in (overhead['ai'], sheet_md, '총공사비의 변화는 위 표의 값만 쓰고 직접 계산하지 마십시오. 표에 없는 직접비 차이는 직접비라고만 적으십시오.') if x)}
             if drawing_inputs or quantity_inputs:
                 try:
                     drawing_check = drawing_pipeline.analyze_project(drawing_inputs, quantity_inputs, estimate_inputs, progress=lambda text: _dr_stage(job_id, text))
@@ -2774,7 +2785,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if code_check.get('markdown'):
             front.append("## 🧮 프로그램 검산·대조 결과 (AI 추정이 아닌 계산 결과)\n\n" + code_check['markdown'])
         if overhead['markdown']:
-            front.append("## 💰 제비율·법정 경비 대조 (프로그램 계산)\n\n" + overhead['markdown'])
+            front.append("## 💰 제비율·법정 경비 대조와 원가계산서 재계산 (프로그램 계산)\n\n" + overhead['markdown'])
         if unit_prices['markdown']:
             front.append("## 👷 노임단가·표준시장단가 대조 (프로그램 계산)\n\n" + unit_prices['markdown'])
         if unit_costs['markdown']:

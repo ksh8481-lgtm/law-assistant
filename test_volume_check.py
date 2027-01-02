@@ -77,6 +77,12 @@ class BookTest(unittest.TestCase):
     def test_unlinked_rows_are_listed(self):
         self.assertIn('그중 1개는 이름과 수량이 같은 내역서 항목(㎥)을 찾지 못해', self.run_it(qty=500))
 
+    def test_money_by_cost_kind(self):
+        got = []
+        with mock.patch.object(v, 'report', side_effect=lambda b, q, n: got.extend(v.money_changes(v.find_double(b, q))) or ''):
+            self.run_it()
+        self.assertEqual({k: round(x) for k, x in got[0]['change'].items()}, {'재료비': -85800, '노무비': -64350, '경비': -64350})      # 715 × 400 × 0.3 …, 합 -214,500
+
     def test_repeated_numbers_are_skipped(self):
         md = self.run_it(twice=True)
         self.assertIn('어느 단가인지 알 수 없어', md)

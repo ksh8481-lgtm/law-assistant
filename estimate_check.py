@@ -660,7 +660,7 @@ def aggregate(tables, skip_copies=False):
             a = agg.setdefault(k, {'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': 0.0, 'lines': 0, 'where': f'{t["sheet"]} {r["row"]}행'})
             a['qty'] += r['qty']
             a['lines'] += 1
-            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행', 'costs': _nonzero_costs(r), 'amount': (r.get('amount') or {}).get('합계'), 'file': t.get('file', '')})
+            a.setdefault('parts', []).append({'name': r['name'], 'spec': r['spec'], 'unit': r['unit'], 'qty': r['qty'], 'lines': 1, 'where': f'{t["sheet"]} {r["row"]}행', 'costs': _nonzero_costs(r), 'amount': (r.get('amount') or {}).get('합계'), 'split': {g: (r.get('amount') or {}).get(g) for g in ('재료비', '노무비', '경비')}, 'file': t.get('file', '')})
     marked = set()
     for a in agg.values():
         for bk, sheets in ((k, v) for k, v in by_bare.get(_bare_key(a), ()) if k not in marked):

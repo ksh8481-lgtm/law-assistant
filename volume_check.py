@@ -191,15 +191,15 @@ def find_double(books, quantities):
                 f = factors(b)
                 if f:
                     low = min(f, key=lambda x: x[1])
-                    price = uc.final_price(b).get('합계')
-                    costs.append((b, low[0], low[1], -r['qty'] * share * price * (1 - low[1]) if price else None))
+                    price = (uc.final_price(b) or {}).get('합계')
+                    costs.append((b, low[0], low[1], -r['qty'] * share * price * (1 - low[1]) if price else None, share))
             if costs:
                 used.add((r['where'], hit['where']))
                 out.append({'row': r, 'q': hit, 'costs': costs})
     return out
 
 
-def analyze(estimate_inputs, quantity_inputs):
+def analyze(estimate_inputs, quantity_inputs, changes=None):
     """-> 보고서에 붙일 글('' 이면 볼 것이 없음)."""
     ok = lambda p: (p.get('name') or p['path']).lower().endswith(('.xlsx', '.xlsm'))
     books, quantities, notes = [], [], []
@@ -217,7 +217,21 @@ def analyze(estimate_inputs, quantity_inputs):
                 quantities += quantity_rows(sheet, rows)
         except Exception as e:
             notes.append(f'산출서 "{ec._md_cell(p.get("name") or os.path.basename(p["path"]))}"를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
+    if changes is not None:                                  # 원가계산서 다시 계산(cost_sheet)에 넘길 비목별 차이
+        changes += money_changes(find_double(books, quantities))
     return report(books, quantities, notes)
+
+
+def money_changes(found):
+    out = []
+    for x in found:
+        r, change = x['row'], dict.fromkeys(('재료비', '노무비', '경비'), 0.0)
+        for b, _text_, f, _money, share in x['costs']:
+            for k in change:
+                change[k] -= r['qty'] * share * ((uc.final_price(b) or {}).get(k) or 0.0) * (1 - f)
+        if any(change.values()):
+            out.append({'label': f'부피 환산: {r["name"]} {ec.fmt(r["qty"])}㎥ 단가의 f 를 1로', 'where': r['where'], 'change': change})
+    return out
 
 
 def report(books, quantities, notes=()):
@@ -237,8 +251,8 @@ def report(books, quantities, notes=()):
         for x in found[:MAX_LIST]:
             r, q = x['row'], x['q']
             nm = r['name'] + (f' ({r["spec"]})' if r['spec'] else '')
-            money = [m for *_, m in x['costs'] if m is not None]
-            cost = ' / '.join(f'{uc._name(b)}: {ec._md_cell(f)} = {v:.3g}' for b, f, v, _m in x['costs'])
+            money = [m for *_, m, _s in x['costs'] if m is not None]
+            cost = ' / '.join(f'{uc._name(b)}: {ec._md_cell(f)} = {v:.3g}' for b, f, v, _m, _s in x['costs'])
             L.append(f'| {ec._md_cell(nm)} {ec.fmt(r["qty"])}㎥ ({ec._md_cell(r["where"])}) | 🟡 {ec._md_cell(q["formula"])} ({ec._md_cell(q["where"])}) | 🟡 {cost} | {f"{sum(money):+,.0f}원" if money else "-"} |')
         if len(found) > MAX_LIST:
             L.append(f'\n(앞의 {MAX_LIST}개만 표시, {len(found) - MAX_LIST}개 더 있음)')
