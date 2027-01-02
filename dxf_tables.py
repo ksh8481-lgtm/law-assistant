@@ -819,6 +819,37 @@ def take_specs(path):
     return _SPECS.pop(path, None)
 
 
+_LINES = {}
+
+
+def text_lines(texts, most=6000):
+    """도면 글자를 같은 높이에서 가까이 있는 것끼리 이어 줄로 만든다(같은 줄은 한 번만)."""
+    rows, out = [], {}
+    for t in sorted(texts, key=lambda t: (-t['y'], t['x'])):
+        if rows and abs(rows[-1][0]['y'] - t['y']) <= 0.4 * max(t['h'], 1e-9):
+            rows[-1].append(t)
+        else:
+            rows.append([t])
+    for r in rows:
+        cur, end = '', None
+        for t in sorted(r, key=lambda t: t['x']):
+            left = t['x'] - t['w'] / 2
+            if end is not None and left - end > 4 * t['h']:
+                out[cur] = 1
+                cur = ''
+            cur = (cur + ' ' + t['text'].replace('\n', ' ')).strip()
+            end = t['x'] + t['w'] / 2
+        out[cur] = 1
+        if len(out) > most:
+            break
+    return list(out)[:most]
+
+
+def take_lines(path):
+    """read_sheets 가 읽은 도면 글자 줄을 꺼내고 메모리에서 지운다."""
+    return _LINES.pop(path, [])
+
+
 def has_stations(path):
     """횡단면도의 측점별 면적표를 읽었는지(선으로 그린 표가 없어도 대조할 수 있다)."""
     s = _SPECS.get(path) or {}
@@ -859,6 +890,7 @@ def _read_pages(path, fallback_title):
     segs, texts = flatten(entities, blocks, layers)
     inserts = [((_first(e, 2, '') or '').strip(), _f(_first(e, 10)), _f(_first(e, 20)), max(1, int(_f(_first(e, 70), 1))) * max(1, int(_f(_first(e, 71), 1)))) for e in entities if e['type'] == 'INSERT']
     del entities, blocks
+    _LINES[path] = text_lines(texts)                                 # VE·심의 의견이 도면에 반영됐는지 찾을 때 쓴다(review_actions)
     import drawing_counts
     import drawing_specs
     _SPECS[path] = drawing_specs.extract(texts)                       # 표가 없는 도면(평면도 등)도 연장·천공 지름 표기는 쓴다

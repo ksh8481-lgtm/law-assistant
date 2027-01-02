@@ -320,6 +320,29 @@ class DesignReviewFlowTests(FlowBase):
         self.ai_text = '## 의견\n- 🔴 면적'
         self.assertIn('근거 목록을 내지 않아', self.run_review([('file_report', txt, '보고서.txt')])['result'])
 
+    def test_opinions_are_searched_in_the_other_documents(self):
+        from unittest import mock
+        rep, dxf = os.path.join(self.dir, 'op.txt'), os.path.join(self.dir, 'd.dxf')
+        with open(rep, 'w', encoding='utf-8') as f:
+            f.write('심의 의견 조치계획서 가상 공사')
+        with open(dxf, 'w') as f:
+            f.write('0\nEOF\n')
+        got = {}
+
+        def fake(docs, others, **k):
+            got.update(docs=[d['name'] for d in docs], others={o['name']: o['text'] for o in others}, there=all(os.path.exists(d['path']) for d in docs), paths=[d['path'] for d in docs])
+            return {'markdown': '| 의견 | 가짜 표 |'}
+        with mock.patch.object(appmod.review_actions, 'analyze', fake), mock.patch.object(appmod.dxf_tables, 'take_lines', lambda p: ['경관등 2개소']):
+            plan = self.xlsx('plan.xlsx', [['심의의견', None, '조치계획', 1, 1, 1]])
+            d = self.run_review([('file_report', rep, '보고서.txt'), ('file_report', plan, '조치계획.xlsx'), ('file_drawing', dxf, '평면도.dxf')] + self.files())
+        self.assertEqual(got['docs'], ['보고서.txt', '조치계획.xlsx'])
+        self.assertEqual(got['others']['평면도.dxf'], '경관등 2개소')
+        self.assertIn('터파기', got['others']['내역서.xlsx'])
+        self.assertTrue(got['there'])
+        self.assertFalse(any(os.path.exists(p) for p in got['paths']))                    # 올린 서류를 남기지 않는다
+        self.assertIn('## 🗂️ VE·심의·자문 의견이 반영됐는지', d['result'])
+        self.assertIn('가짜 표', self.prompts[0])
+
     def test_standard_check_runs_with_report_only(self):
         txt = os.path.join(self.dir, 's.txt')
         with open(txt, 'w', encoding='utf-8') as f:
