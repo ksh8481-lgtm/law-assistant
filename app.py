@@ -116,7 +116,8 @@ def upload_file_for_gemini(path, display_name=None, timeout_seconds=90, poll_int
     if str(path).lower().endswith(('.hwp', '.hwpx', '.xlsm')):          # 올려지더라도 답을 만들 때 400 오류로 호출 전체가 거절된다 -> 부르는 쪽이 글로 대신하게 한다
         raise ValueError("Gemini가 첨부로 받지 않는 형식입니다(글로 뽑아 전달)")
     client = google_genai_client.Client(api_key=GEMINI_KEY)
-    gfile = client.files.upload(file=path, config={'display_name': display_name} if display_name else None)
+    config = {'display_name': display_name, 'mime_type': review_input.mime_type(path, display_name)}
+    gfile = client.files.upload(file=path, config={k: v for k, v in config.items() if v} or None)
 
     elapsed = 0
     while gfile.state.name == "PROCESSING" and elapsed < timeout_seconds:
@@ -1933,7 +1934,6 @@ def analyze_status(job_id):
 
 
 import tempfile
-import werkzeug.utils
 
 
 def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists):
@@ -1983,8 +1983,8 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
                     except:
                         pass
             
-            if not uploaded_file and not file_text.strip():           # 한글 파일은 위 방법으로 읽지 못한다
-                file_text = extract_text_from_file(temp_path)
+            if review_input.is_book(temp_path) or not uploaded_file and not file_text.strip():           # 한글 파일은 위 방법으로 읽지 못하고, 엑셀은 일부 글자만 나온다
+                file_text = extract_text_from_file(temp_path) or ''
             # 파일 업로드가 실패했을 때만 프롬프트에 직접 텍스트 첨부
             if not uploaded_file and file_text.strip():
                 text_content += f"\n\n[첨부 문서 내용]\n{review_input.clip(file_text, review_input.LESS_TEXT)}"
@@ -2086,7 +2086,8 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
         
         contents_payload = [prompt]
         if uploaded_file:
-            contents_payload.append(gemini_file_part(uploaded_file))
+            attached, prompt, _dropped = review_input.fit_books([gemini_file_part(uploaded_file)], prompt, [file_text], gemini_client.count_tokens)
+            contents_payload = [prompt] + attached
 
         try:
             response, _used_model = gemini_client.generate_with_fallback(
@@ -2133,9 +2134,9 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
 def api_other_review():
     try:
         import tempfile
-        import werkzeug.utils
         import uuid
         import os
+        import re
         import threading
         
         if request.content_type and 'multipart/form-data' in request.content_type:
@@ -2155,9 +2156,10 @@ def api_other_review():
         
         if file_obj and file_obj.filename:
             file_obj_exists = True
-            filename = werkzeug.utils.secure_filename(file_obj.filename)
+            filename = os.path.basename(file_obj.filename.replace('\\', '/'))
+            ext = re.sub(r'[^.0-9A-Za-z]', '', os.path.splitext(filename)[1])          # secure_filename 은 한글 이름의 확장자까지 지운다('보고서.pdf' -> 'pdf')
             temp_dir = tempfile.gettempdir()
-            temp_path = os.path.join(temp_dir, f"{uuid.uuid4()}_{filename}")
+            temp_path = os.path.join(temp_dir, f"{uuid.uuid4()}{ext}")
             file_obj.save(temp_path)
             
         job_id = str(uuid.uuid4())
@@ -2807,8 +2809,9 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         ai_result = ""
         ai_error = None
         _dr_stage(job_id, "AI가 검토 보고서를 작성하는 중입니다 (보통 1~3분 걸립니다)")
-        for step, (limit, attach) in enumerate(review_input.STEPS):           # 서류가 너무 길거나 첨부가 거절되면 줄여서 다시 부른다
-            last = step == len(review_input.STEPS) - 1
+        steps = review_input.steps(review_docs)
+        for step, (limit, attach) in enumerate(steps):                       # 서류가 너무 길거나 첨부가 거절되면 줄여서 다시 부른다
+            last = step == len(steps) - 1
             doc_text, doc_files = review_input.build(review_docs, limit, attach)
             content_payload = [gemini_file_part(g) for g in doc_files] + [system_instruction + "\n\n" + prompt.replace('@@서류글@@', doc_text or '(글로 뽑은 서류 없음)')]
             if not last and (gemini_client.count_tokens(content_payload) or 0) > review_input.MAX_TOKENS:
@@ -3056,7 +3059,7 @@ def run_commencement_review(job_id, project_name, contract_amount, total_cost, a
     try:
         import os
 
-        extracted_text_combined = ""
+        extracted_text_combined, book_texts = "", []
         uploaded_genai_files = []
 
         for file_key, file_info in saved_files.items():
@@ -3070,17 +3073,13 @@ def run_commencement_review(job_id, project_name, contract_amount, total_cost, a
                     print(f"genai upload failed for {fname}: {e}")
 
                 try:
-                    if path.endswith('.xlsx') or path.endswith('.xls'):
-                        import openpyxl
-                        wb = openpyxl.load_workbook(path, data_only=True)
-                        for sheet in wb.sheetnames:
-                            ws = wb[sheet]
-                            extracted_text_combined += f"\n[엑셀 시트: {sheet}]\n"
-                            for row in ws.iter_rows(values_only=True):
-                                row_str = " | ".join([str(c) for c in row if c is not None])
-                                if row_str.strip():
-                                    extracted_text_combined += row_str + "\n"
-                    elif path.endswith('.pdf'):
+                    if path.lower().endswith(('.xlsx', '.xls')):             # 운영 서버에는 openpyxl 이 없다
+                        book = f"\n[엑셀: {fname}]\n{extract_text_from_file(path)}\n"
+                        extracted_text_combined += book
+                        book_texts.append(book)
+                    elif path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')):
+                        pass                                                 # 그림은 첨부로만 준다(글로 열면 깨진 글자가 들어간다)
+                    elif path.lower().endswith('.pdf'):
                         import fitz
                         doc = fitz.open(path)
                         for page in doc:
@@ -3238,10 +3237,9 @@ def run_commencement_review(job_id, project_name, contract_amount, total_cost, a
         위 자료를 바탕으로 착공신고서 검토 결과표와 종합 의견을 작성해 주십시오.
         """
 
-        content_payload = []
-        for gfile in uploaded_genai_files:
-            content_payload.append(gemini_file_part(gfile))
-        content_payload.append(system_instruction + "\n\n" + prompt)
+        ask = system_instruction + "\n\n" + prompt
+        attached, ask, _dropped = review_input.fit_books([gemini_file_part(g) for g in uploaded_genai_files], ask, book_texts, gemini_client.count_tokens)
+        content_payload = attached + [ask]
 
         ai_result = ""
         try:
@@ -3408,7 +3406,7 @@ def run_pq_extract(job_id, spec_id, project, bidder_name, saved_files):
         import os
         spec = pq_engine.load_spec(spec_id)
 
-        parts, texts = [], ""
+        parts, texts, book_texts = [], "", []
         for info in saved_files:
             path, fname = info['path'], info['name']
             if not os.path.exists(path):
@@ -3418,7 +3416,10 @@ def run_pq_extract(job_id, spec_id, project, bidder_name, saved_files):
             except Exception as e:
                 print(f"[PQ extract] 파일 업로드 실패 {fname}: {e}")
             try:
-                texts += f"\n[파일: {fname}]\n" + (extract_text_from_file(path) or "")[:60000]
+                text = extract_text_from_file(path) or ""
+                texts += f"\n[파일: {fname}]\n" + text[:60000]
+                if review_input.is_book(path):
+                    book_texts.append(f"\n[파일: {fname}]\n" + text)
             except Exception as e:
                 print(f"[PQ extract] 텍스트 추출 실패 {fname}: {e}")
             try:
@@ -3427,7 +3428,9 @@ def run_pq_extract(job_id, spec_id, project, bidder_name, saved_files):
                 pass
 
         prompt = pq_extract.build_prompt(spec, project, bidder_name)
-        payload = parts + [prompt + "\n\n[서류에서 추출한 텍스트(참고)]\n" + texts[:120000]]
+        pq_text = prompt + "\n\n[서류에서 추출한 텍스트(참고)]\n" + texts[:120000]
+        parts, pq_text, dropped = review_input.fit_books(parts, pq_text, book_texts, gemini_client.count_tokens)
+        payload = parts + [pq_text]
         try:
             response, _ = gemini_client.generate_with_fallback(
                 payload, models=[gemini_client.main_model(), gemini_client.fast_model()], temperature=0, json_mode=True, label="PQ 서류 추출")
@@ -3435,6 +3438,8 @@ def run_pq_extract(job_id, spec_id, project, bidder_name, saved_files):
             raise Exception(f"AI 추출에 실패했습니다: {e}")
 
         inputs, evidence, notes = pq_extract.parse_response(spec, project, response.text)
+        if dropped:
+            notes = list(notes or []) + ['엑셀이 너무 커서 앞부분만 글로 읽었습니다. 빠진 값이 있는지 확인해 주세요.']
         JOBS[job_id] = {"status": "completed", "result": {"inputs": inputs, "evidence": evidence, "notes": notes}}
     except Exception as e:
         print(f"[PQ extract] error: {type(e).__name__}: {e}")
