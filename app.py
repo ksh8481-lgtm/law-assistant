@@ -34,6 +34,7 @@ import award_engine
 import award_reverse
 from doc_extract import extract_text_from_file
 import estimate_check
+import evidence
 import doc_consistency
 import standard_check
 import drawing_pipeline
@@ -2750,6 +2751,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         @@서류글@@
 
         위 제공된 문서 파일들과 KCSC 국가건설기준, 업로드된 부처 지침, 프로그램의 제비율 대조 결과를 정밀 대조하여 4단계 등급화 판정 보고서를 마크다운 형식으로 작성해 주십시오.
+        {evidence.PROMPT}
         """
 
         ai_result = ""
@@ -2775,6 +2777,19 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 if last or getattr(e, 'kind', '') != 'bad_request':
                     break
 
+        evidence_md, proofs = '', []
+        if ai_result:                                                        # AI 가 든 근거를 원문과 대조한다. 실패해도 보고서는 그대로 낸다
+            try:
+                _dr_stage(job_id, "AI가 든 근거 문장을 서류에서 찾아 확인하는 중입니다")
+                ai_result, claims = evidence.split(ai_result)
+                made = '\n'.join(x or '' for x in (code_check.get('markdown'), overhead['markdown'], unit_prices['markdown'], unit_costs['markdown'], drawing_check.get('markdown'), earthwork_md, xsection_md, consistency_md, standard_md))
+                sources = [evidence.Source(d['name'], d['text']) for d in review_docs if d['text'].strip()] + [evidence.Source('프로그램 결과', made, True)]
+                proofs = None if claims is None else evidence.check(claims, sources)
+                evidence_md = '' if proofs is None and not any(c in ai_result for c in '🔴🟡') else evidence.report(proofs, [d['name'] for d in review_docs if d.get('file') and len(d['text'].strip()) < 10])
+            except Exception as e:
+                print(f"[Design Review] 근거 확인 실패: {type(e).__name__}")
+                evidence_md, proofs = '- ⚠️ AI가 든 근거를 확인하는 중 오류가 나 건너뛰었습니다. 지적마다 원본을 확인하십시오.', []
+
         if not ai_result:
             # 원인을 구분해 알린다(크레딧 소진·키 문제 등은 사용자가 바로 조치할 수 있다)
             reason = ai_error.user_message if isinstance(ai_error, gemini_client.GeminiError) else None
@@ -2793,8 +2808,11 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if not ai_result.startswith("🔴 [오류]"):
             final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', unit_prices['markdown'], unit_costs['markdown'], guide['context'], standard_md]))
             final_text += '\n\n' + guides.footer(guide['used']) if guide['used'] else ''
-        if read_range:
-            final_text = read_range + '\n\n' + final_text
+        if proofs:
+            final_text = evidence.mark(final_text, proofs)
+        if evidence_md:
+            evidence_md = '**AI 지적의 근거 확인** (원문 찾기와 계산은 프로그램)\n\n' + evidence_md + '\n\n---'
+        final_text = '\n\n'.join(x for x in (read_range, evidence_md, final_text) if x)
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):
