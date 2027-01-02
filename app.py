@@ -19,6 +19,7 @@ import overhead_rates
 import guides
 import price_check
 import report_date
+import review_input
 import unit_cost_check
 import volume_check
 import qa_grounding
@@ -108,6 +109,8 @@ def upload_file_for_gemini(path, display_name=None, timeout_seconds=90, poll_int
     import time
     from google import genai as google_genai_client
 
+    if str(path).lower().endswith(('.hwp', '.hwpx', '.xlsm')):          # 올려지더라도 답을 만들 때 400 오류로 호출 전체가 거절된다 -> 부르는 쪽이 글로 대신하게 한다
+        raise ValueError("Gemini가 첨부로 받지 않는 형식입니다(글로 뽑아 전달)")
     client = google_genai_client.Client(api_key=GEMINI_KEY)
     gfile = client.files.upload(file=path, config={'display_name': display_name} if display_name else None)
 
@@ -1976,9 +1979,11 @@ def run_other_review(job_id, text_content, temp_path, filename, file_obj_exists)
                     except:
                         pass
             
+            if not uploaded_file and not file_text.strip():           # 한글 파일은 위 방법으로 읽지 못한다
+                file_text = extract_text_from_file(temp_path)
             # 파일 업로드가 실패했을 때만 프롬프트에 직접 텍스트 첨부
-            if not uploaded_file and file_text:
-                text_content += f"\n\n[첨부 문서 내용]\n{file_text[:30000]}"
+            if not uploaded_file and file_text.strip():
+                text_content += f"\n\n[첨부 문서 내용]\n{review_input.clip(file_text, review_input.LESS_TEXT)}"
 
             try:
                 os.remove(temp_path)
@@ -2433,7 +2438,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         texts_by_category = {cat: "" for cat in DESIGN_DOC_LABELS}
         filenames_by_category = {cat: [] for cat in DESIGN_DOC_LABELS}
         extracted_text_combined = ""
-        uploaded_genai_files = []
+        review_docs = []                                                       # AI 에 줄 서류(파일째 첨부 또는 글) - review_input 참고
         estimate_inputs, quantity_inputs, drawing_inputs = [], [], []          # 코드 대조용 엑셀(내역서·물량산출서)과 도면 - 대조가 끝날 때까지 임시 파일을 지우지 않는다
         xsection_inputs = []                                                   # 도면 칸의 횡단면도 PDF(측점별 수량 표가 있는 것) - 토공량계산서와 대조한다
         report_inputs = []                                                     # 설계보고서·시방서 - 끝까지 나눠 읽어 서로 다른 값을 찾는다(doc_consistency)
@@ -2447,10 +2452,10 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
             _dr_stage(job_id, f"업로드한 문서를 읽는 중입니다 ({n}/{total_files}) - {fname}")
             if os.path.exists(path):
                 is_cad = fname.lower().endswith(('.dxf', '.dwg'))          # CAD 파일은 AI 에 보내지 않는다(표는 프로그램이 DXF 에서 직접 읽고, 수십 MB 의 글자 덩어리를 프롬프트에 넣지 않기 위해)
-                if not is_cad:
+                gfile = None
+                if review_input.can_attach(fname):
                     try:
                         gfile = upload_file_for_gemini(path, display_name=fname)
-                        uploaded_genai_files.append(gfile)
                     except Exception as e:
                         print(f"genai upload failed for {fname}: {e}")
 
@@ -2458,6 +2463,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
                 texts_by_category[category] = texts_by_category.get(category, "") + text
                 filenames_by_category.setdefault(category, []).append(fname)
                 extracted_text_combined += text
+                review_docs.append({'name': fname, 'label': DESIGN_DOC_LABELS.get(category, category), 'text': text, 'file': gfile})
 
                 if category == 'file_estimate' and fname.lower().endswith(('.xlsx', '.xlsm', '.xls')):
                     estimate_inputs.append({'path': path, 'name': fname})
@@ -2685,7 +2691,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if code_check.get('markdown'):
             code_check_block = f"""
         [프로그램이 직접 계산한 내역서·물량산출서 검산/대조 결과 - 사실로 취급]
-        {code_check['markdown'][:9000]}
+        {review_input.clip(code_check['markdown'])}
 
         위 결과의 숫자·차이·판정은 프로그램이 엑셀에서 읽어 계산한 값입니다. 다시 계산하거나 바꾸지 말고, 보고서의 등급 판정(🔴/🟡)에는 이 결과 중 중요한 항목을 그대로 인용해 반영하십시오.
         내역서 ↔ 물량산출서 표를 새로 만들지 말고, "📐 물량 대조 결과"에는 설계도면 기준의 대조만 쓰십시오(이 결과는 보고서 앞부분에 별도로 첨부됩니다).
@@ -2695,7 +2701,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if drawing_check.get('markdown'):
             drawing_check_block = f"""
         [프로그램이 직접 계산한 도면 대조 결과 - 사실로 취급(도면의 표 글자는 AI 가 옮겨 적었고 두 번 읽어 같은 값만 확정)]
-        {drawing_check['markdown'][:12000]}
+        {review_input.clip(drawing_check['markdown'])}
 
         위 결과의 숫자·차이·판정은 프로그램이 계산한 값입니다. 다시 계산하거나 바꾸지 말고, '판독 불확실'로 분류된 항목은 단정하지 말고 원본 도면 확인이 필요하다고 쓰십시오. ⑦(연장·천공 지름), ⑧(1m당·개당 재료표), ⑨(기호 개수)의 차이는 도면마다 보여 주는 구간, 천공 작업, 적용한 도면 줄, 적용률이 다를 수 있으므로 오류로 확정하지 말고 확인이 필요하다고만 쓰십시오.
         """
@@ -2704,7 +2710,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if consistency_md:
             consistency_block = f"""
         [서류끼리 다르게 적힌 값 - 원문에 실제로 있는 것을 프로그램이 확인함]
-        {consistency_md[:8000]}
+        {review_input.clip(consistency_md)}
 
         위 표의 '서로 다르게 적힌 값'은 🟡 판정에 값과 위치를 그대로 인용해 반영하십시오. 어느 쪽이 맞는지, 왜 다른지는 쓰지 마십시오. '확실하지 않은 값'은 지적으로 쓰지 마십시오.
         """
@@ -2713,7 +2719,7 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if '|' in standard_md:                                        # 표가 있을 때만(오류 안내문만 있으면 주지 않는다)
             standard_block = f"""
         [기준값 ↔ 설계값 대조 결과 - 프로그램이 기준 원문의 값과 견줌]
-        {standard_md[:8000]}
+        {review_input.clip(standard_md)}
 
         위 결과는 보고서 앞부분에 따로 붙습니다. 등급 판정을 이 결과와 어긋나게 쓰지 마십시오.
         - '확인 필요' 항목은 🟢(적정)로 쓰지 말고, 🟡에 값과 위치를 그대로 인용해 "확인 필요"로 쓰십시오. 적용 조건이 있으므로 "위반"·"위배"로 단정하지 마십시오.
@@ -2740,27 +2746,34 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
 
         {guideline_context}
 
-        [추출된 문서 요약/텍스트 일부 - 전체 결합]
-        {extracted_text_combined[:25000]}
+        [서류에서 뽑은 글]
+        @@서류글@@
 
         위 제공된 문서 파일들과 KCSC 국가건설기준, 업로드된 부처 지침, 프로그램의 제비율 대조 결과를 정밀 대조하여 4단계 등급화 판정 보고서를 마크다운 형식으로 작성해 주십시오.
         """
 
-        content_payload = []
-        for gfile in uploaded_genai_files:
-            content_payload.append(gemini_file_part(gfile))
-        content_payload.append(system_instruction + "\n\n" + prompt)
-        
         ai_result = ""
         ai_error = None
+        read_range = ""
         _dr_stage(job_id, "AI가 검토 보고서를 작성하는 중입니다 (보통 1~3분 걸립니다)")
-        try:
-            response, _used = gemini_client.generate_with_fallback(
-                content_payload, temperature=LEGAL_GEN_CONFIG["temperature"], label="설계도서 검토")
-            ai_result = response.text
-        except Exception as e:
-            ai_error = e
-            print(f"[Design Review] 모든 모델 실패: {e}")
+        for step, (limit, attach) in enumerate(review_input.STEPS):           # 서류가 너무 길거나 첨부가 거절되면 줄여서 다시 부른다
+            last = step == len(review_input.STEPS) - 1
+            doc_text, doc_notes, doc_files = review_input.build(review_docs, limit, attach)
+            content_payload = [gemini_file_part(g) for g in doc_files] + [system_instruction + "\n\n" + prompt.replace('@@서류글@@', doc_text or '(글로 뽑은 서류 없음)')]
+            if not last and (gemini_client.count_tokens(content_payload) or 0) > review_input.MAX_TOKENS:
+                print(f"[Design Review] 입력이 너무 길어 줄입니다(단계 {step + 1})")
+                continue
+            try:
+                response, _used = gemini_client.generate_with_fallback(
+                    content_payload, temperature=LEGAL_GEN_CONFIG["temperature"], label="설계도서 검토")
+                ai_result = response.text
+                read_range = review_input.coverage(doc_notes, review_docs)
+                break
+            except Exception as e:
+                ai_error = e
+                print(f"[Design Review] 모든 모델 실패(단계 {step + 1}): {e}")
+                if last or getattr(e, 'kind', '') != 'bad_request':
+                    break
 
         if not ai_result:
             # 원인을 구분해 알린다(크레딧 소진·키 문제 등은 사용자가 바로 조치할 수 있다)
@@ -2780,6 +2793,8 @@ def run_design_review(job_id, project_name, project_domain, review_modes, additi
         if not ai_result.startswith("🔴 [오류]"):
             final_text = kcsc_live.annotate(final_text, kcsc, '\n'.join([extracted_text_combined, additional_notes, drawing_check.get('markdown') or '', code_check.get('markdown') or '', overhead['markdown'] or '', unit_prices['markdown'], unit_costs['markdown'], guide['context'], standard_md]))
             final_text += '\n\n' + guides.footer(guide['used']) if guide['used'] else ''
+        if read_range:
+            final_text = read_range + '\n\n' + final_text
         # 프로그램 검산 결과는 AI가 건드리지 않은 채 보고서 맨 앞에 붙인다(AI 호출이 실패해도 이 결과는 남는다).
         front = []
         if code_check.get('markdown'):

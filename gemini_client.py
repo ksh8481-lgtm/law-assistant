@@ -273,6 +273,15 @@ def generate(contents, model=None, temperature=None, json_mode=False, search=Fal
     return resp
 
 
+def count_tokens(contents, model=None):
+    """입력 토큰 수. 세지 못하면 None(검토는 계속한다)."""
+    try:
+        return get_client().models.count_tokens(model=(model or main_model()).replace("models/", ""), contents=normalize_contents(contents)).total_tokens
+    except Exception as e:
+        print(f"[gemini] 토큰 세기 실패: {type(e).__name__}")
+        return None
+
+
 def generate_with_fallback(contents, models=None, temperature=None, label="", **kwargs):
     """models를 순서대로 시도해 처음 성공한 (응답, 사용한 모델)을 돌려준다. 전부 실패하면 마지막 예외를 올린다."""
     last = None
