@@ -4,6 +4,8 @@ python test_earthwork_check.py
 import os
 import tempfile
 import unittest
+
+from test_font import KOREAN
 import unicodedata
 
 import earthwork_check as ew
@@ -255,7 +257,7 @@ class ExcelTests(unittest.TestCase):
 
 class PdfTests(unittest.TestCase):
     def test_real_pdf_roundtrip(self):
-        font = 'C:/Windows/Fonts/malgun.ttf'
+        font = KOREAN
         if not os.path.exists(font):
             self.skipTest('한글 글꼴 없음')
         import pymupdf
@@ -277,6 +279,19 @@ class PdfTests(unittest.TestCase):
         self.assertTrue(r['recognized'])
         self.assertEqual(r['findings'], [], r['findings'])
         self.assertEqual(r['stats']['rows'], 5)
+        want = ew.analyze_pages(pages, 't.pdf')
+        self.assertEqual([p['key'] for s in r['_sections'] for p in s['pairs']], [p['key'] for s in want['_sections'] for p in s['pairs']])   # 글꼴이 줄표를 다른 글자로 바꿔도 묶음 이름을 읽는다
+
+    def test_lookalike_characters_are_read_as_space_and_hyphen(self):
+        from unittest import mock
+        page = mock.Mock()
+        page.get_text.return_value = '\u2011\u2011 토사 \u2010\xad\xa0\u22121.5'
+        doc = mock.MagicMock()
+        doc.__enter__.return_value = doc
+        doc.__len__.return_value = 1
+        doc.__iter__.return_value = iter([page])
+        with mock.patch('pymupdf.open', return_value=doc):
+            self.assertEqual(ew.read_pdf_pages('x.pdf'), (['-- 토사 -- -1.5'], 1))
 
 
 if __name__ == '__main__':

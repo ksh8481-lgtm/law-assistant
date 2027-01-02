@@ -49,12 +49,12 @@ Codex(OpenAI)는 **읽기 전용 검토 전용**이다. 이 컴퓨터(Windows)�
 - `app.py` — Flask 라우트 전체(`gunicorn app:app`, 설정은 `gunicorn.conf.py`)
 - `templates/` 화면, `static/` 화면 스크립트, `static/vendor/three/` three.js 0.160.0(오프라인용)
 - `tools/pdf_digest.py` — 글자·표·그림이 섞인 PDF를 토큰이 적게 드는 요약본(`digest.md` + `figs/`)으로 바꾸는 개발용 도구(앱과 무관). 큰 PDF를 검토할 때 먼저 이걸로 변환한 뒤 `digest.md`만 읽는다. 자세한 내용: `docs/작업기록/2026-11-14_pdf-요약본-도구.md`
-- 시험: `python test_*.py` (예: `python test_tomok_3d.py`). 법제처 접속 시험을 건너뛰려면 `SKIP_ONLINE_TESTS=1`
+- 시험: `python test_*.py` (예: `python test_tomok_3d.py`). **법제처 접속 시험도 건너뛰지 않는다**(사용자 지시 2027-01-02). `SKIP_ONLINE_TESTS=1`은 GitHub 자동 점검용이다. 끝나면 `skipped` 개수와 까닭을 보고한다
 - 운영 주소: https://port-0-law-assistant-mpgbhts4cec2050f.sel3.cloudtype.app/
 
 ## 지금 진행 상황 (마지막 갱신: 2027-01-02)
 ### 최근 완료
-- **2027-01-02**: VE·심의·자문 의견이 내역서·산출서·도면·보고서에 반영됐는지 찾음(보고서 🗂️, `review_actions.py`, `docs/작업기록/2027-01-02_VE·심의-의견이-반영됐는지-찾기.md`) → 브랜치 `claude/review-actions`에 로컬 커밋, **push·PR 전**. 지어낸 서류로만 AI 시험을 했다.
+- **2027-01-02**: VE·심의·자문 의견이 내역서·산출서·도면·보고서에 반영됐는지 찾음(보고서 🗂️, `review_actions.py`, `docs/작업기록/2027-01-02_VE·심의-의견이-반영됐는지-찾기.md`) → PR #44, 병합·배포 전. 같은 브랜치에 건너뛰던 시험에서 찾은 오류 수정(`docs/작업기록/2027-01-02_건너뛰던-시험에서-찾은-오류.md`). 지어낸 서류로만 AI 시험을 했다.
 - **2027-01-02**: AI 지적의 근거 문장을 서류에서 찾고 계산을 다시 해 표시함(`evidence.py`, `docs/작업기록/2027-01-02_AI-지적의-근거를-프로그램이-확인.md`) → PR #43 병합·운영 배포·확인(✅).
 - **2027-01-02**: 한글 파일을 끝까지 AI 에 주고 읽은 범위를 보고서에 적음(`review_input.py`, `docs/작업기록/2027-01-02_한글-파일을-끝까지-AI에-주기.md`) → PR #42 병합·운영 배포·확인(✅). AI 에 첨부하는 새 코드는 `review_input.can_attach`를 쓸 것(.hwp·.xlsm 은 호출 전체가 거절됨).
 - **2027-01-02**: 원가계산서를 적힌 식 그대로 다시 계산하고 총공사비 영향을 적음(`cost_sheet.py`, `docs/작업기록/2027-01-02_원가계산서-다시-계산하기.md`) → PR #41 병합·운영 배포·확인(✅).

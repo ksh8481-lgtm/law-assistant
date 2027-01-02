@@ -15,6 +15,7 @@ import requests
 
 import app as appmod
 import doc_extract
+from test_font import KOREAN
 import gemini_client as gc
 from test_estimate_check import SIMPLE_HEAD, TWO_ROW_HEAD, make_xlsx
 
@@ -503,7 +504,7 @@ class DrawingFlowTests(FlowBase):
 class EarthworkFlowTests(FlowBase):
     """물량산출서 칸에 토공량계산서 PDF 를 올리면 프로그램이 검산해 보고서 앞쪽에 붙인다. 계산 자체는 test_earthwork_check.py 에서 시험한다."""
 
-    FONT = 'C:/Windows/Fonts/malgun.ttf'
+    FONT = KOREAN
 
     def setUp(self):
         super().setUp()

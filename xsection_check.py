@@ -366,7 +366,10 @@ def markdown(r):
         if len(r['differences']) > 60:
             out.append(f'| … | 앞 60건만 표시 | | | | |')
     elif st['confirmed'] and not foreign:
-        out.append('\n- ✅ 읽어서 확정한 칸에서는 계산서와 다른 곳을 찾지 못했습니다(읽지 못한 표·칸은 위 안내 참고).')
+        out.append('\n- ⚠️ 계산서와 견준 칸이 하나도 없습니다. **맞다는 뜻이 아니니** 측점과 항목 이름을 직접 확인해 주세요.' if not st['same'] and not st['diff'] else '\n- ✅ 읽어서 확정한 칸에서는 계산서와 다른 곳을 찾지 못했습니다(읽지 못한 표·칸은 위 안내 참고).')
+    blank = [n for n, pf in r['per_file'].items() if pf['found'] and not pf['cells']]
+    if blank and (st['same'] or st['diff'] or foreign):                          # 다른 도면은 견줬어도 이 도면은 한 칸도 못 견줬다
+        out.append('- ⚠️ 측점은 있지만 항목이 맞지 않아 **한 칸도 견주지 못한 도면**: ' + ', '.join(blank[:10]) + (' …' if len(blank) > 10 else ''))
     if r['missing']:
         out.append(f'- 계산서에 없는 측점의 표 {len(r["missing"])}개(대조 안 함): ' + ', '.join(f'{show_station(t["station"])}({t["file"]})' for t in r['missing'][:10]) + (' …' if len(r['missing']) > 10 else ''))
     for f, why in r['unread'][:5]:
