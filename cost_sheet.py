@@ -344,8 +344,8 @@ def _split(items):
     return out if whole and abs(sum(out.values()) - whole) <= max(5, 1e-4 * abs(whole)) else None
 
 
-def quantity_changes(compare):
-    """수량이 다른 항목 -> ([{'label','where','change'}], 비목별 금액을 몰라 뺀 수)"""
+def quantity_changes(compare, left=None):
+    """수량이 다른 항목 -> ([{'label','where','change'}], 비목별 금액을 몰라 뺀 수). left: 뺀 항목의 (이름, 위치, 합계 금액으로만 구한 차이 또는 None)을 담을 목록"""
     import estimate_pairing as ep
     out, lost = [], 0
     by = {it['where']: it for it in compare['items'][0]}
@@ -360,13 +360,18 @@ def quantity_changes(compare):
     for E, Q in (more.get('diff') or []) + (more.get('groups') or []):
         e, q = ep._sum(E), ep._sum(Q)
         pairs.append(([l.it for l in E], e, q, E[0].it['unit'], ep._nm(E[0].it) + (f' 외 {len(E) - 1}줄' if len(E) > 1 else ''), E[0].it['where']))
+    def skip(items, e, q, unit, name, where):
+        money = sum(it.get('amount') or 0 for it in items)
+        if left is not None:
+            left.append((f'수량: {name} {ec.fmt(e)} → {ec.fmt(q)} {unit}', where, money * (q / e - 1) if money and e else None, bool(e) and not 1 / FAR <= q / e <= FAR))
+        return 1
     for items, e, q, unit, name, where in pairs:
         if not any(p.get('amount') for it in items for p in it.get('parts') or [it]):
-            lost += 1                                             # 금액이 없는 줄(관급자재 등)
+            lost += skip(items, e, q, unit, name, where)          # 금액이 없는 줄(관급자재 등)
             continue
         money = _split(items)
         if not money or not e:
-            lost += 1
+            lost += skip(items, e, q, unit, name, where)
             continue
         out.append({'label': f'수량: {name} {ec.fmt(e)} → {ec.fmt(q)} {unit}', 'where': where, 'change': {k: v * (q / e - 1) for k, v in money.items()}, 'far': not 1 / FAR <= q / e <= FAR})
     return out, lost
@@ -377,7 +382,7 @@ def _won(v):
     return f'{v:+,.0f}원'
 
 
-def analyze(estimate_inputs, compare=None, extra=()):
+def analyze(estimate_inputs, compare=None, extra=(), finds=None):
     """-> 보고서에 붙일 글('' 이면 볼 것이 없음). compare = estimate_check 의 대조 결과, extra = 다른 점검이 찾은 직접비 차이."""
     sheets, notes, seen = [], [], set()
     for p in estimate_inputs:
@@ -397,6 +402,10 @@ def analyze(estimate_inputs, compare=None, extra=()):
                         sheets.append(s)
         except Exception as e:
             notes.append(f'내역서 "{ec._md_cell(fname)}"의 원가계산서를 읽는 중 오류가 나 건너뛰었습니다({type(e).__name__})')
+    try:
+        collect(finds, sheets, compare, list(extra))
+    except Exception as e:                                      # 모으지 못해도 아래 결과는 남긴다
+        notes.append(f'보고서 맨 앞의 📌에 원가계산서와 수량 차이를 넣는 중 오류가 나 빠졌습니다({type(e).__name__})')
     if not sheets and not notes:
         return ''
     L = ['**원가계산서 다시 계산하기** (서류에 적힌 식 그대로 계산)', '']
@@ -406,6 +415,33 @@ def analyze(estimate_inputs, compare=None, extra=()):
     if sheets:
         L += impact_report(sheets, compare, list(extra))
     return '\n'.join(L)
+
+
+def collect(finds, sheets, compare, extra):
+    """보고서 맨 앞 '먼저 볼 것'에 넣을 것(findings). 원가계산서가 없어도 수량 차이의 직접비는 적는다."""
+    import findings
+    if finds is None:
+        return
+    s = sheets[0] if len(sheets) == 1 and can_recalculate(sheets[0]) else None
+    left = []
+    rows = quantity_changes(compare, left)[0] if compare else []
+    for r in rows + extra:
+        qty = r['label'].startswith('수량')
+        findings.add(finds, '🧮' if qty else '🧾', '수량이 산출서와 다름' if qty else '부피 환산을 두 번 함', text=r['label'], where=r['where'], won=sum(r['change'].values()),
+                     total=total_change(s, r['change']) if s else None, doubt=f'{FAR}배 넘게 다름(구간이나 단위부터 확인)' if r.get('far') else '')
+    for text, where, won, far in left:                            # 재료비·노무비·경비로 나뉘지 않은 줄은 합계 금액만으로 어림한다(총공사비 영향은 모른다)
+        findings.add(finds, '🧮', '수량이 산출서와 다름', text=text, where=where, won=won, doubt=f'{FAR}배 넘게 다름(구간이나 단위부터 확인)' if far else '')
+    for s in sheets:
+        name = lambda i: s['lines'][i]['name']
+        for i, x in check(s)['wrong']:
+            findings.add(finds, '💰', '원가계산서의 계산', text=f'원가계산서 계산: {name(i)}', where=f'{s["where"]} {s["lines"][i]["row"]}행', won=x - (s['lines'][i]['amount'] or 0))
+        for i, k, rn, a in s['grids'][1]:
+            findings.add(finds, '💰', '원가계산서와 다른 시트의 금액이 다름', text=name(i), where=f'{k} {rn}행')
+        v = coverage(s)
+        for i, sign in [(i, 1) for i in v['missing']] + [(i, -1) for i in v['twice']]:
+            findings.add(finds, '💰', '총공사비에서 빠지거나 두 번 든 비목', text=f'총공사비에 {"더하지 않음" if sign > 0 else "두 번 더함"}: {name(i)}', where=f'{s["where"]} {s["lines"][i]["row"]}행', won=sign * (s['lines'][i]['amount'] or 0) or None)
+        for i, gone in v['out']:
+            findings.add(finds, '💰', '비목의 식에서 빠진 것', len(gone), name(gone[0]) if gone else '', s['where'])
 
 
 def sheet_report(s):

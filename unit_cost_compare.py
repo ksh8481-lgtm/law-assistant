@@ -231,7 +231,7 @@ def compare(blocks):
 
 
 # ---------- 보고서 ----------
-def report(blocks, name, cell, limit, tag=''):
+def report(blocks, name, cell, limit, tag='', finds=None):
     """-> 보고서 줄. 견줄 것이 없으면 []. name(산근)·cell(글)은 unit_cost_check 의 것을 쓴다."""
     r = compare(blocks)
     if not (r['keys'] or r['shared'] or r['odd']):
@@ -249,6 +249,9 @@ def report(blocks, name, cell, limit, tag=''):
     def more(rows):
         return rows[:limit] + ([f'- 이 밖에 {len(rows) - limit}개가 더 있습니다.'] if len(rows) > limit else [])
     lone = sum(x[5] for x in r['steps'])
+    import findings
+    findings.add(finds, '🧾', '단가산출서의 설명과 식의 숫자가 다름', len(r['odd']), name(r['odd'][0][0]) if r['odd'] else '')
+    findings.add(finds, '🧾', '비슷한 단가끼리 조건이 다름', len(r['loads']) + len(r['costs']) + len(r['steps']) + len(r['scattered']))
     L = [f'**비슷한 단가끼리 조건 비교**{tag}', '',
          f"- 둘 이상의 산근에 나오는 같은 작업의 조건 {r['keys']}가지를 견주어 {len(r['steps']) + len(r['scattered'])}가지가 서로 다릅니다." + (f' 이 중 {lone}가지는 한 산근만 다릅니다(🟡).' if lone else ''),
          f"- 같은 장비·직종의 금액 {r['shared']}가지를 견주어 {len(r['costs'])}가지가 서로 다릅니다.",

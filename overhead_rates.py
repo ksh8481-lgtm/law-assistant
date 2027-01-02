@@ -362,7 +362,7 @@ def judge(item, hit, rows, kind='토목'):
     return '표에 있음', '조건: ' + ' / '.join(conds[:3]) + (f' 외 {len(conds) - 3}개' if len(conds) > 3 else '')
 
 
-def analyze(estimate_inputs, domain='', law_key=''):
+def analyze(estimate_inputs, domain='', law_key='', finds=None):
     """-> {'markdown': 보고서에 붙일 글, 'ai': AI 에 줄 글}"""
     kind = '건축' if domain == 'building' else '토목'
     found, notes = scan(estimate_inputs)
@@ -399,7 +399,12 @@ def analyze(estimate_inputs, domain='', law_key=''):
     if rows:
         L += ['', '| 항목 | 내역서 | 판정 | 표의 조건 | 위치 |', '|---|---|---|---|---|']
         L += ['| ' + ' | '.join(str(x).replace('|', '/') for x in r) + ' |' for r in sorted(rows, key=lambda r: '확인 필요' not in r[2])]
+        import findings
+        for r in rows:
+            if '확인 필요' in r[2]:
+                findings.add(finds, '💰', '제비율이 조달청 표와 다름', text=f'{r[0]} {r[1]}', where=r[4])
         lost = [n for n, *_ in ITEMS if n not in found and n in ('산재보험료', '고용보험료', '산업안전보건관리비', '환경보전비', '퇴직공제부금비')]
+        findings.add(finds, '💰', '내역서에서 찾지 못한 법정 경비', len(lost), ', '.join(lost))
         if lost:
             L += ['', '내역서에서 찾지 못한 항목: ' + ', '.join(lost) + '. 빠진 것인지, 적용 대상이 아닌지 확인해 주세요.']
     else:

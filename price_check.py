@@ -4,6 +4,7 @@
 - 엔지니어링기술자 노임: 대한건설협회 거래가격(cmpi.or.kr)의 표를 그때그때 받는다. 내역서에 그런 줄이 있을 때만 접속한다.
 - 표준시장단가: 국토교통부 공고(data/guides.zip 의 unit_price). 공종코드가 적힌 줄만 견준다. 조달청 단가는 코드가 달라 견주지 않는다.
 """
+import findings
 import html
 import os
 import re
@@ -145,7 +146,7 @@ def engineers():
         return hit
 
 
-def _engineer_report(found):
+def _engineer_report(found, finds=None):
     """[(등급, 숫자들, 곳)] -> 보고서 줄. 분야(건설·환경…)를 알 수 없어, 그 등급의 어느 분야 단가와 같으면 맞는 것으로 본다."""
     book = engineers()
     now, old, odd = set(), OrderedDict(), OrderedDict()
@@ -164,6 +165,9 @@ def _engineer_report(found):
                 odd.setdefault((grade, near.pop()), []).append(where)
     if not (now or old or odd):
         return []
+    for kind, xs in (('엔지니어링 노임이 옛 단가', old), ('엔지니어링 노임이 공표 값과 다름', odd)):
+        for (g, p), w in xs.items():
+            findings.add(finds, '👷', kind, text=f'{g} {p:,.0f}원', where=w[0])
     L = [f"**엔지니어링기술자 노임** (대한건설협회 거래가격, {book['date']} 적용)", '', f'- 단가 {len(now) + len(old) + len(odd)}개를 견주어 {len(now)}개가 지금 단가와 같습니다(분야는 가리지 않고 견줌).']
     if old or odd:
         L += ['', '| 등급 | 내역서 단가 | 살펴볼 점 | 위치 |', '|---|--:|---|---|']
@@ -260,7 +264,7 @@ def _places(x):
     return ', '.join(x[:3]) + (f' 외 {len(x) - 3}곳' if len(x) > 3 else '')
 
 
-def analyze(estimate_inputs):
+def analyze(estimate_inputs, finds=None):
     """-> {'markdown': 보고서에 붙일 글, 'ai': AI 에 줄 글}. 견줄 것이 없으면 둘 다 ''."""
     notes, book = [], {'dates': [], 'rows': {}, 'title': ''}
     if not any((p.get('name') or p['path']).lower().endswith(('.xlsx', '.xlsm')) for p in estimate_inputs):
@@ -280,6 +284,9 @@ def analyze(estimate_inputs):
             row = book['rows'][job]
             k = next((i for i, v in enumerate(row) if v == price), None)
             (now if k == 0 else odd if k is None else old).append((job, price, row[0], k, where))
+        for kind, xs in (('노임단가가 옛 공표 값', old), ('노임단가가 공표 값과 다름', odd)):
+            for j, p, _n, _k, w in xs:
+                findings.add(finds, '👷', kind, text=f'{j} {p:,.0f}원', where=w[0])
         L += [f"**노임단가** (대한건설협회 {book['title']} 적용 건설업 임금실태조사 보고서, {book['dates'][0]} 공표)", '',
               f'- 직종 {len({j for j, _ in jobs})}개를 견주어 {len(now)}개가 지금 단가와 같습니다.']
         if old or odd:
@@ -289,12 +296,14 @@ def analyze(estimate_inputs):
             L += ['', '옛 단가라고 모두 잘못은 아닙니다. 설계한 날에 적용되던 단가인지, 발주 전에 새 단가로 바꿔야 하는지 확인하십시오.']
     if techs:
         try:
-            got = _engineer_report(techs)
+            got = _engineer_report(techs, finds)
             L += ([''] if L and got else []) + got
         except PriceError as e:
             notes.append(f'엔지니어링기술자 노임은 견주지 못했습니다: {e}')
     if prices:
         bad = [(c, w) for (c, p), w in prices.items() if p is None]
+        for c, w in bad:
+            findings.add(finds, '👷', '표준시장단가와 다름', text=codes[c][0][0], where=w[0])
         L += ([''] if L else []) + [f'**표준시장단가** ({edition})', '', f'- 공종코드 {len({c for c, _ in prices})}개를 견주어 {len({c for c, p in prices if p is not None})}개가 공고 단가와 같습니다.']
         if bad:
             L += ['', '| 공종코드 | 공종 | 공고 단가 | 살펴볼 점 | 위치 |', '|---|---|--:|---|---|']

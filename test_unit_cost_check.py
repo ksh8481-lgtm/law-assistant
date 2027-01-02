@@ -138,6 +138,13 @@ class FileTest(unittest.TestCase):
             self.assertIn(x, r['markdown'])
         self.assertIn('추가 금액을 새로 계산하지 마십시오', r['ai'])
 
+    def test_price_gap_goes_to_the_summary_once(self):
+        finds = []
+        with tempfile.TemporaryDirectory() as d:
+            u.analyze([{'path': self.book(d), 'name': '가상.xlsx'}], finds=finds)
+        gap = [x['won'] for x in finds if x['kind'] == '단가산출서와 내역서의 단가가 다름']
+        self.assertEqual(gap, [-15000])                                        # (200-250)원 x 300㎡. 합계와 노무비를 더해 두 배로 세지 않는다
+
     def test_total_cost_in_another_file_decides_the_scope(self):
         with tempfile.TemporaryDirectory() as d:
             files = [{'path': self.book(d), 'name': '가상.xlsx'}]

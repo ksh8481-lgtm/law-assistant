@@ -127,7 +127,8 @@ class DesignReviewFlowTests(FlowBase):
         d = self.run_review(self.files())
         self.assertEqual(d['status'], 'completed', d)
         res = d['result']
-        self.assertTrue(res.startswith('## 📂 서류를 어디까지 읽었나'))
+        self.assertTrue(res.startswith('## 📌 먼저 볼 것'))
+        self.assertLess(res.index('## 📌 먼저 볼 것'), res.index('## 📂 서류를 어디까지 읽었나'))
         self.assertLess(res.index('## 🧮 프로그램 검산·대조 결과'), res.index('🤖 AI 설계도서 검토 의견'))
         self.assertIn('수량 차이 1개', res)
         self.assertIn('방수', res)                                           # 내역서에만 있는 항목
@@ -161,7 +162,7 @@ class DesignReviewFlowTests(FlowBase):
     def test_overhead_rates_are_checked_only_when_asked(self):
         orig, calls = appmod.overhead_rates.analyze, []
 
-        def fake(inputs, domain='', law_key=''):
+        def fake(inputs, domain='', law_key='', finds=None):
             calls.append(domain)
             if len(calls) > 1:
                 raise RuntimeError('x')
@@ -194,12 +195,12 @@ class DesignReviewFlowTests(FlowBase):
 
     def test_unit_cost_check_goes_to_report_and_prompt(self):
         orig = appmod.unit_cost_check.analyze
-        appmod.unit_cost_check.analyze = lambda inputs, text='': {'markdown': '시험 산근 표', 'ai': '시험 산근 AI'}
+        appmod.unit_cost_check.analyze = lambda inputs, text='', finds=None: {'markdown': '시험 산근 표', 'ai': '시험 산근 AI'}
         try:
             self.assertNotIn('시험 산근', self.run_review(self.files())['result'])
             self.assertIn('시험 산근 표', self.run_review(self.files(), modes='["cost"]')['result'])
             self.assertIn('시험 산근 AI', self.prompts[-1])
-            appmod.unit_cost_check.analyze = lambda inputs, text='': 1 / 0
+            appmod.unit_cost_check.analyze = lambda inputs, text='', finds=None: 1 / 0
             d = self.run_review(self.files(), modes='["cost"]')
             self.assertEqual(d['status'], 'completed')
             self.assertIn('산근) 점검 중 오류', d['result'])
@@ -208,11 +209,11 @@ class DesignReviewFlowTests(FlowBase):
 
     def test_volume_check_goes_to_report_and_prompt(self):
         orig = appmod.volume_check.analyze
-        appmod.volume_check.analyze = lambda est, qty, changes=None: '시험 부피 표'
+        appmod.volume_check.analyze = lambda est, qty, changes=None, finds=None: '시험 부피 표'
         try:
             self.assertIn('시험 부피 표', self.run_review(self.files(), modes='["cost"]')['result'])
             self.assertIn('시험 부피 표', self.prompts[-1])
-            appmod.volume_check.analyze = lambda est, qty, changes=None: 1 / 0
+            appmod.volume_check.analyze = lambda est, qty, changes=None, finds=None: 1 / 0
             d = self.run_review(self.files(), modes='["cost"]')
             self.assertEqual(d['status'], 'completed')
             self.assertIn('부피 환산을 두 번 한 곳을 찾는 중 오류', d['result'])
@@ -221,16 +222,31 @@ class DesignReviewFlowTests(FlowBase):
 
     def test_cost_sheet_goes_to_report_and_prompt(self):
         orig = appmod.cost_sheet.analyze
-        appmod.cost_sheet.analyze = lambda est, compare=None, extra=(): '시험 원가 표'
+        appmod.cost_sheet.analyze = lambda est, compare=None, extra=(), finds=None: '시험 원가 표'
         try:
             self.assertIn('시험 원가 표', self.run_review(self.files(), modes='["cost"]')['result'])
             self.assertIn('시험 원가 표', self.prompts[-1])
-            appmod.cost_sheet.analyze = lambda est, compare=None, extra=(): 1 / 0
+            appmod.cost_sheet.analyze = lambda est, compare=None, extra=(), finds=None: 1 / 0
             d = self.run_review(self.files(), modes='["cost"]')
             self.assertEqual(d['status'], 'completed')
             self.assertIn('원가계산서를 다시 계산하는 중 오류', d['result'])
         finally:
             appmod.cost_sheet.analyze = orig
+
+    def test_quantity_difference_stays_in_the_summary_when_cost_sheet_fails(self):
+        orig = appmod.cost_sheet.analyze
+
+        def fail(est, compare=None, extra=(), finds=None):
+            finds.append({'bad': 1})                                           # 적다가 고장 난 점검의 것은 버린다
+            raise RuntimeError('x')
+        appmod.cost_sheet.analyze = fail
+        try:
+            res = self.run_review(self.files(), modes='["cost"]')['result']
+        finally:
+            appmod.cost_sheet.analyze = orig
+        top = res[:res.index('## 📂')]
+        self.assertIn('수량: 터파기 10 → 12 m3', top)
+        self.assertIn('건너뛴 점검이 있습니다: 💰', top)
 
     def test_hangul_report_is_given_to_the_end(self):
         body = ''.join(f'{i}. 가상 사면 정비 계획을 검토하였다.\n' for i in range(3000)) + '마지막 줄 표시 7.77'
@@ -474,7 +490,7 @@ class DrawingFlowTests(FlowBase):
         res = d['result']
         self.assertIn('## 🧮 프로그램 검산·대조 결과', res)
         self.assertIn('## 📐 도면 ↔ 물량산출서 ↔ 내역서 대조', res)
-        self.assertTrue(res.index('🧮') < res.index('📐') < res.index('AI 설계도서 검토 의견') < res.index('## AI 의견'))
+        self.assertTrue(res.index('## 🧮') < res.index('## 📐') < res.index('AI 설계도서 검토 의견') < res.index('## AI 의견'))
         self.assertIn('본수 표기 9 / 표 21', res)                                              # 도면 안 불일치(두 번 읽어 확정)
         self.assertEqual(self.reads, [0])
         prompt = self.prompts[0]
@@ -577,7 +593,7 @@ class EarthworkFlowTests(FlowBase):
         res = d['result']
         self.assertIn('## 🏗️ 토공량·토량운반 계산서 검산', res)
         self.assertIn('0+05.8000', res)                                       # 틀린 줄이 사실(숫자 차이)로 나온다
-        self.assertTrue(res.index('🧮') < res.index('🏗️') < res.index('AI 설계도서 검토 의견'))
+        self.assertTrue(res.index('## 🧮') < res.index('## 🏗️') < res.index('AI 설계도서 검토 의견'))
         self.assertTrue(any('토공량계산서를 프로그램으로 검산' in s for s in self.stages), self.stages)
         time.sleep(0.2)
         self.assertEqual([p for p in self.temp_paths if os.path.exists(p)], [])

@@ -676,7 +676,7 @@ def conflicts(markdown, ai_text):
     return list(dict.fromkeys(found))
 
 
-def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None, store=None):
+def analyze(docs, names=None, project_name='', other_text='', progress=None, ask_image=None, store=None, finds=None):
     """docs: [{'path','name'}] 보고서·계산서·시방서. names: 국가건설기준 목록(없으면 번호 확인을 건너뛴다). store: 앞에서 이미 옮겨 적은 그림(image_tables.read). -> 마크다운(볼 것이 없으면 '')"""
     end, pages, notes, pictures = time.time() + MAX_SECONDS, [], [], []
     for i, d in enumerate(docs, 1):
@@ -716,6 +716,13 @@ def analyze(docs, names=None, project_name='', other_text='', progress=None, ask
         notes.append('대조하지 못한 항목: ' + ', '.join(dict.fromkeys(missed)))
     if not names:
         notes.append('국가건설기준 목록을 받지 못해 기준 번호와 판은 확인하지 않았습니다')
+    import findings
+    for r in rows:
+        if r[3] == SEE:
+            findings.add(finds, '📏', '기준값과 설계값', text=r[0], where=r[1])
+    for k, kind in (('missing', '지금 없는 기준 번호'), ('older', '옛 판 기준을 인용'), ('agency', '옛 기관 이름'), ('spec', '옛 시방서 이름')):
+        first = next(iter(old[k]), '')
+        findings.add(finds, '📏', kind, len(old[k]), first if isinstance(first, str) else first[0])
     L = []
     if rows:
         L += ['### 기준값과 설계값', '', '| 항목 | 서류에 적힌 값과 위치 | 기준 원문의 값 | 결과 | 확인할 것 |', '|---|---|---|---|---|']
